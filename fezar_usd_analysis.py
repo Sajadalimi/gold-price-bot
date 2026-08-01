@@ -19,7 +19,7 @@ warnings.filterwarnings('ignore')
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 
-START_DATE = '1398-01-01'  # شروع ثابت، پایان همیشه خودکار = امروز شمسی
+START_DATE = '1402-01-01'  # شروع ثابت، پایان همیشه خودکار = امروز شمسی
 
 
 def get_today_jalali():
