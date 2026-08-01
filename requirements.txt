@@ -1,6 +1,9 @@
 yfinance
 pandas
 numpy
-plotly
-kaleido
+matplotlib
+scikit-learn
+statsmodels
+scipy
+seaborn
 requests
