@@ -36,6 +36,66 @@ plt.rcParams['legend.fontsize'] = 12
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 
+# ============================================================
+# لایه پروکسی خودکار: چون سرورهای GitHub Actions به TSETMC
+# دسترسی مستقیم ندارن، این بخش لیست پروکسی‌های ایرانی رایگان
+# رو می‌گیره و امتحان می‌کنه تا یکی جواب بده.
+# ============================================================
+_PROXY_LIST_URLS = [
+    "https://www.proxy-list.download/api/v1/get?type=http&country=IR",
+    "https://api.proxyscrape.com/v2/?request=getproxies&protocol=http&country=IR",
+]
+_working_proxy = {"url": None}
+_original_get = requests.get
+
+
+def _fetch_proxy_candidates():
+    candidates = []
+    for source in _PROXY_LIST_URLS:
+        try:
+            resp = _original_get(source, timeout=10)
+            lines = [line.strip() for line in resp.text.splitlines() if line.strip()]
+            candidates.extend(lines)
+        except Exception:
+            continue
+    return candidates
+
+
+def _resilient_get(*args, **kwargs):
+    kwargs.setdefault("timeout", 15)
+
+    # اول با آخرین پروکسی سالم امتحان کن
+    if _working_proxy["url"]:
+        try:
+            proxies = {"http": f"http://{_working_proxy['url']}", "https": f"http://{_working_proxy['url']}"}
+            return _original_get(*args, proxies=proxies, **kwargs)
+        except Exception:
+            _working_proxy["url"] = None
+
+    # بدون پروکسی امتحان کن (اگه شبکه مستقیم باز بود)
+    try:
+        return _original_get(*args, **kwargs)
+    except Exception:
+        pass
+
+    # پروکسی‌های تازه بگیر و یکی‌یکی تست کن
+    print("Direct connection failed, trying Iran proxy list...")
+    for candidate in _fetch_proxy_candidates():
+        try:
+            proxies = {"http": f"http://{candidate}", "https": f"http://{candidate}"}
+            response = _original_get(*args, proxies=proxies, **kwargs)
+            _working_proxy["url"] = candidate
+            print(f"Connected via proxy: {candidate}")
+            return response
+        except Exception:
+            continue
+
+    raise ConnectionError("هیچ پروکسی کارآمدی برای دسترسی به TSETMC پیدا نشد")
+
+
+requests.get = _resilient_get
+# ============================================================
+
 # تاریخ ثابت شروع، تاریخ پایان همیشه خودکار = امروز شمسی
 START_DATE = '1400-01-01'
 
