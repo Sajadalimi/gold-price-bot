@@ -6,3 +6,7 @@ scipy
 scikit-learn
 jdatetime
 requests
+cot_reports
+pandas
+requests
+beautifulsoup4
