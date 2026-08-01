@@ -1,9 +1,8 @@
-yfinance
+finpy_tse
 pandas
-numpy
 matplotlib
-scikit-learn
-statsmodels
+numpy
 scipy
-seaborn
+scikit-learn
+jdatetime
 requests
