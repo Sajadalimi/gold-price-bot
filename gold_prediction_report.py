@@ -486,7 +486,7 @@ class GoldPricePredictor:
         # Adjust layout and save (no plt.show() — headless server)
         plt.tight_layout(rect=[0, 0.03, 1, 0.95])
         plt.savefig('SA_INVEST_Gold_Analysis.png',
-                   dpi=300, bbox_inches='tight',
+                   dpi=100, bbox_inches='tight',
                    facecolor='white', edgecolor='none')
 
 
