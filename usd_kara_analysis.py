@@ -46,6 +46,7 @@ _PROXY_LIST_URLS = [
     "https://api.proxyscrape.com/v2/?request=getproxies&protocol=http&country=IR",
 ]
 _working_proxy = {"url": None}
+_bad_proxies = set()
 _original_get = requests.get
 
 
@@ -58,7 +59,8 @@ def _fetch_proxy_candidates():
             candidates.extend(lines)
         except Exception:
             continue
-    return candidates
+    # حذف پروکسی‌هایی که قبلاً امتحان شده و بی‌فایده بودن
+    return [c for c in candidates if c not in _bad_proxies]
 
 
 def _resilient_get(*args, **kwargs):
@@ -109,33 +111,52 @@ def get_today_jalali():
 def fetch_and_process_data():
     """
     Fetch and process USD/RIAL and Kara stock data
+    (with retry across different proxies if data comes back empty)
     """
     end_date = get_today_jalali()
     print(f"Fetching data from {START_DATE} to {end_date} (today, Jalali)...")
 
-    print("Fetching USD/RIAL data...")
-    usd_rial_data = fpy.Get_USD_RIAL(
-        start_date=START_DATE,
-        end_date=end_date,
-        ignore_date=False,
-        show_weekday=False,
-        double_date=False
-    )
+    max_attempts = 4
+    usd_df = None
+    kara_df = None
 
-    print("Fetching Kara stock price data...")
-    kara_data = fpy.Get_Price_History(
-        stock="کارا",
-        start_date=START_DATE,
-        end_date=end_date,
-        ignore_date=False,
-        adjust_price=True,
-        show_weekday=False,
-        double_date=False
-    )
+    for attempt in range(1, max_attempts + 1):
+        print(f"--- Attempt {attempt}/{max_attempts} ---")
 
-    # Convert to DataFrames
-    usd_df = pd.DataFrame(usd_rial_data) if not isinstance(usd_rial_data, pd.DataFrame) else usd_rial_data.copy()
-    kara_df = pd.DataFrame(kara_data) if not isinstance(kara_data, pd.DataFrame) else kara_data.copy()
+        print("Fetching USD/RIAL data...")
+        usd_rial_data = fpy.Get_USD_RIAL(
+            start_date=START_DATE,
+            end_date=end_date,
+            ignore_date=False,
+            show_weekday=False,
+            double_date=False
+        )
+
+        print("Fetching Kara stock price data...")
+        kara_data = fpy.Get_Price_History(
+            stock="کارا",
+            start_date=START_DATE,
+            end_date=end_date,
+            ignore_date=False,
+            adjust_price=True,
+            show_weekday=False,
+            double_date=False
+        )
+
+        usd_df = pd.DataFrame(usd_rial_data) if not isinstance(usd_rial_data, pd.DataFrame) else usd_rial_data.copy()
+        kara_df = pd.DataFrame(kara_data) if not isinstance(kara_data, pd.DataFrame) else kara_data.copy()
+
+        if not kara_df.empty and not usd_df.empty:
+            break
+
+        print(f"Empty data on attempt {attempt} (likely a bad proxy response for this request).")
+        if _working_proxy["url"]:
+            print(f"Blacklisting proxy: {_working_proxy['url']}")
+            _bad_proxies.add(_working_proxy["url"])
+        _working_proxy["url"] = None
+
+    if kara_df is None or kara_df.empty or usd_df is None or usd_df.empty:
+        raise RuntimeError("داده معتبر بعد از چند بار تلاش با پروکسی‌های مختلف دریافت نشد")
 
     print(f"USD data shape: {usd_df.shape}")
     print(f"Kara data shape: {kara_df.shape}")
