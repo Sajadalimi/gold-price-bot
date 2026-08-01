@@ -1,12 +1,12 @@
-name: Gold Price to Telegram
+name: Hormuz Risk Index to Telegram
 
 on:
   schedule:
-    - cron: "0 * * * *"  # هر یک ساعت
-  workflow_dispatch: {}   # امکان اجرای دستی هم برای تست
+    - cron: "0 */2 * * *"  # هر ۲ ساعت
+  workflow_dispatch: {}
 
 jobs:
-  send-price:
+  send-risk-index:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,4 +23,4 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-        run: python gold_price.py
+        run: python hormuz_risk.py
