@@ -37,7 +37,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 
 # تاریخ ثابت شروع، تاریخ پایان همیشه خودکار = امروز شمسی
-START_DATE = '1400-01-01'
+START_DATE = '1402-01-01'
 
 
 def get_today_jalali():
