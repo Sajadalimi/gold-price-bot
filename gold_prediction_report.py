@@ -55,10 +55,17 @@ class GoldPricePredictor:
         self.data = self._fetch_data(start_date, end_date)
         self.scaler = StandardScaler()
 
-    def _fetch_data(self, start_date, end_date):
+       def _fetch_data(self, start_date, end_date):
         """Fetch gold price data from Yahoo Finance"""
-        gold = yf.download(self.symbol, start=start_date, end=end_date)
+        try:
+            gold = yf.download(self.symbol, start=start_date, end=end_date, multi_level_index=False)
+        except TypeError:
+            gold = yf.download(self.symbol, start=start_date, end=end_date)
+            if isinstance(gold.columns, pd.MultiIndex):
+                gold.columns = gold.columns.get_level_values(0)
+        gold.dropna(inplace=True)
         return gold
+
 
     def calculate_garman_klass_volatility(self, window=20):
         """
