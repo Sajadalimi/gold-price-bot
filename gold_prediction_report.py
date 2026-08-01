@@ -39,7 +39,7 @@ CHAT_ID = os.environ["CHAT_ID"]
 
 
 class GoldPricePredictor:
-    def __init__(self, symbol="GC=F", start_date=None, end_date=None):
+       def __init__(self, symbol="GC=F", start_date=None, end_date=None):
         """
         Initialize the Gold Price Predictor
         :param symbol: Yahoo Finance symbol for Gold (default: GC=F)
@@ -55,7 +55,7 @@ class GoldPricePredictor:
         self.data = self._fetch_data(start_date, end_date)
         self.scaler = StandardScaler()
 
-       def _fetch_data(self, start_date, end_date):
+    def _fetch_data(self, start_date, end_date):
         """Fetch gold price data from Yahoo Finance"""
         try:
             gold = yf.download(self.symbol, start=start_date, end=end_date, multi_level_index=False)
@@ -65,7 +65,6 @@ class GoldPricePredictor:
                 gold.columns = gold.columns.get_level_values(0)
         gold.dropna(inplace=True)
         return gold
-
 
     def calculate_garman_klass_volatility(self, window=20):
         """
