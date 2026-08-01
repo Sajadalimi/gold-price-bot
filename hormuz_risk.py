@@ -70,20 +70,15 @@ def main():
     label_fa, label_en = risk_label(composite)
     now = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
 
-    lines_detail = ""
-    for d in details:
-        arrow = "▲" if d["pct_change"] >= 0 else "▼"
-        lines_detail += f"• {d['name']}: {d['pct_change']:+.2f}% {arrow} (z={d['z']:+.2f})\n"
-
     message = (
         f"🌊 <b>شاخص ریسک ژئوپلیتیک تنگه هرمز</b>\n\n"
         f"📊 امتیاز ترکیبی: <b>{composite:+.2f}</b>\n"
         f"⚠️ سطح ریسک: <b>{label_fa}</b>\n\n"
-        f"<b>مؤلفه‌ها:</b>\n{lines_detail}\n"
         f"🕐 {now}\n\n"
         f"📢 <a href='https://t.me/GoldSAinvest'>t.me/GoldSAinvest</a>"
     )
     send_to_telegram(message)
+
 
 if __name__ == "__main__":
     main()
