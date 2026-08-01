@@ -57,12 +57,11 @@ class GoldPricePredictor:
 
     def _fetch_data(self, start_date, end_date):
         """Fetch gold price data from Yahoo Finance"""
-        try:
-            gold = yf.download(self.symbol, start=start_date, end=end_date, multi_level_index=False)
-        except TypeError:
-            gold = yf.download(self.symbol, start=start_date, end=end_date)
-            if isinstance(gold.columns, pd.MultiIndex):
-                gold.columns = gold.columns.get_level_values(0)
+        gold = yf.download(self.symbol, start=start_date, end=end_date, progress=False)
+        # Always flatten columns if they came back as MultiIndex,
+        # regardless of yfinance version behavior
+        if isinstance(gold.columns, pd.MultiIndex):
+            gold.columns = gold.columns.get_level_values(0)
         gold.dropna(inplace=True)
         return gold
 
