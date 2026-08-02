@@ -14,3 +14,4 @@ feedparser
 requests
 yfinance
 statsmodels
+seaborn
