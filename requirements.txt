@@ -16,3 +16,9 @@ yfinance
 statsmodels
 seaborn
 plotly
+yfinance
+pandas
+numpy
+plotly
+kaleido==0.2.1
+requests
