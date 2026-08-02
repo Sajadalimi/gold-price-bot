@@ -9,14 +9,14 @@ import requests
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 
-# 1. Fetch 10 Years of XAUUSD Data
+# 1. Fetch 2 Years of XAUUSD Data
 ticker = "GC=F"
 print(f"Downloading 10 years of data for {ticker}...")
 
 try:
-    df = yf.download(ticker, period="10y", interval="1d", multi_level_index=False)
+    df = yf.download(ticker, period="2y", interval="1d", multi_level_index=False)
 except TypeError:
-    df = yf.download(ticker, period="10y", interval="1d")
+    df = yf.download(ticker, period="2y", interval="1d")
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
