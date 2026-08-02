@@ -10,3 +10,5 @@ cot_reports
 pandas
 requests
 beautifulsoup4
+feedparser
+requests
