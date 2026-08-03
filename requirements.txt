@@ -32,3 +32,5 @@ numpy
 scipy
 ta
 requests
+feedparser
+requests
