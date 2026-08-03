@@ -26,3 +26,9 @@ yfinance
 pandas
 numpy
 requests
+yfinance
+pandas
+numpy
+scipy
+ta
+requests
