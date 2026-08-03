@@ -2,8 +2,9 @@ name: Gold Full Technical Analysis 4H to Telegram
 
 on:
   schedule:
-    - cron: "45 8 * * *"   # 12:15 ظهر تهران (UTC+3:30) = 08:45 UTC
-    - cron: "30 14 * * *"  # 18:00 عصر تهران (UTC+3:30) = 14:30 UTC
+  - cron: "45 8 * * 1-5"   # 12:15 ظهر تهران، فقط دوشنبه تا جمعه
+  - cron: "30 14 * * 1-5"  # 18:00 عصر تهران، فقط دوشنبه تا جمعه
+
   workflow_dispatch: {}
 
 jobs:
