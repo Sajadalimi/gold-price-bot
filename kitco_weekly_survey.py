@@ -1,4 +1,5 @@
 import os
+import re
 import requests
 import feedparser
 from datetime import datetime, timedelta, timezone
@@ -47,10 +48,19 @@ def find_latest_survey_article():
     return candidates[0]
 
 
+def strip_html(text):
+    """حذف هر تگ HTML (مثل <font>, <a> که گوگل نیوز اضافه می‌کند و تلگرام پشتیبانی نمی‌کند)"""
+    if not text:
+        return ""
+    clean = re.sub(r"<[^>]+>", "", text)
+    clean = clean.replace("&nbsp;", " ").replace("&amp;", "&").replace("&#39;", "'").replace("&quot;", '"')
+    return clean.strip()
+
+
 def build_message(entry):
-    title = entry.get("title", "بدون عنوان")
+    title = strip_html(entry.get("title", "بدون عنوان"))
     link = entry.get("link", "")
-    summary = entry.get("summary", "").strip()
+    summary = strip_html(entry.get("summary", ""))
     published = entry.get("published", "")
 
     message = (
