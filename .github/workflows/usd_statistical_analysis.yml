@@ -24,4 +24,5 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-        run: python usd_statistical_analysis.py
+          NAVASAN_API_KEY: ${{ secrets.NAVASAN_API_KEY }}
+        run: python usd_statistical_analysis_v2.py
