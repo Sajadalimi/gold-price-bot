@@ -34,3 +34,7 @@ ta
 requests
 feedparser
 requests
+pandas
+numpy
+scipy
+requests
