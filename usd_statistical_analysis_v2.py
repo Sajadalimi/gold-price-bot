@@ -171,6 +171,9 @@ def format_ma_zone_section(ma_result, title):
         f"صدک ۱۰: {ma_result['empirical_cheap']:+.1f}%): {ma_result['empirical_zone']}"
     )
     return "\n".join(lines) + "\n"
+
+
+def statistical_diagnostics(prices):
     returns = prices.pct_change().dropna()
     diagnostics = {
         "mean_daily_return_pct": returns.mean() * 100,
@@ -274,3 +277,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
