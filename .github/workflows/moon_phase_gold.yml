@@ -1,0 +1,32 @@
+name: Moon Phase Gold Report
+
+on:
+  schedule:
+    # 05:00 UTC = 08:30 Tehran time (Iran Standard Time, UTC+3:30)
+    # Runs every Sunday
+    - cron: "0 5 * * 0"
+  workflow_dispatch: {}   # allows manual run from the Actions tab for testing
+
+jobs:
+  run-agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install yfinance pandas numpy scipy ephem requests
+
+      - name: Run moon phase gold agent
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python moon_phase_gold_agent.py
