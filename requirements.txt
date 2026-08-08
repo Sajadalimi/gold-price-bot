@@ -38,3 +38,11 @@ pandas
 numpy
 scipy
 requests
+pandas
+numpy
+scipy
+requests
+pandas
+numpy
+scipy
+requests
