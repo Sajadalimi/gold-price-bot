@@ -62,8 +62,8 @@ FORWARD_DAYS = 5          # forward return window in trading days
 MIN_SAMPLES_PER_BUCKET = 15
 ALPHA = 0.10              # significance threshold we're willing to flag (soft, not strict 0.05)
 
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
+TELEGRAM_BOT_TOKEN = os.environ.get("BOT_TOKEN")
+TELEGRAM_CHAT_ID = os.environ.get("CHAT_ID")
 
 PHASE_BUCKETS = [
     "New Moon", "Waxing Crescent", "First Quarter", "Waxing Gibbous",
@@ -224,7 +224,7 @@ def build_verdict(current_bucket: str, stats_res: dict) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 def send_telegram(message: str) -> None:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        log.error("Missing TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID env vars.")
+        log.error("Missing BOT_TOKEN / CHAT_ID env vars.")
         sys.exit(1)
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
