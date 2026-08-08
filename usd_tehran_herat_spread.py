@@ -69,8 +69,10 @@ def build_merged_dataset():
 
 def compute_spread_stats(spread_series, label):
     """
-    z-score و رتبه صدکی اسپرد فعلی نسبت به کل تاریخچه، برای تشخیص
-    اینکه اسپرد فعلی نسبت به میانگین تاریخی خودش بالاتر یا پایین‌تر است
+    تحلیل آماری کامل‌تر اسپرد:
+    - z-score و رتبه صدکی نسبت به کل تاریخچه
+    - بازه‌های عددی دقیق کف/سقف بر پایه صدک‌های ۵، ۱۰، ۹۰، ۹۵ تاریخچه
+    - مومنتوم کوتاه‌مدت (مقایسه با میانگین ۳۰ روز اخیر خود اسپرد)
     """
     current = spread_series.iloc[-1]
     mean = spread_series.mean()
@@ -78,16 +80,38 @@ def compute_spread_stats(spread_series, label):
     z_score = (current - mean) / std if std > 0 else 0.0
     percentile_rank = float((spread_series <= current).mean() * 100)
 
-    if z_score >= 2:
-        interpretation = "🔴 بسیار بالاتر از میانگین تاریخی (نزدیک سقف اسپرد)"
-    elif z_score >= 1:
-        interpretation = "🟠 بالاتر از میانگین تاریخی"
-    elif z_score <= -2:
-        interpretation = "🟢 بسیار پایین‌تر از میانگین تاریخی (نزدیک کف اسپرد)"
-    elif z_score <= -1:
-        interpretation = "🟡 پایین‌تر از میانگین تاریخی"
+    # بازه‌های عددی دقیق بر پایه صدک‌های تاریخی
+    p05 = float(np.percentile(spread_series, 5))
+    p10 = float(np.percentile(spread_series, 10))
+    p25 = float(np.percentile(spread_series, 25))
+    p75 = float(np.percentile(spread_series, 75))
+    p90 = float(np.percentile(spread_series, 90))
+    p95 = float(np.percentile(spread_series, 95))
+
+    if current >= p95:
+        zone = f"🔴 سقف افراطی (بالای صدک ۹۵ = {p95:+.2f}%)"
+    elif current >= p90:
+        zone = f"🟠 نزدیک سقف (بین صدک ۹۰ و ۹۵ = {p90:+.2f}% تا {p95:+.2f}%)"
+    elif current <= p05:
+        zone = f"🟢 کف افراطی (زیر صدک ۵ = {p05:+.2f}%)"
+    elif current <= p10:
+        zone = f"🟢 نزدیک کف (بین صدک ۵ و ۱۰ = {p05:+.2f}% تا {p10:+.2f}%)"
+    elif p25 <= current <= p75:
+        zone = f"⚪ محدوده مرکزی/عادی (بین صدک ۲۵ و ۷۵ = {p25:+.2f}% تا {p75:+.2f}%)"
+    elif current > p75:
+        zone = f"🟡 بالاتر از میانه، ولی هنوز به سقف نرسیده (بین صدک ۷۵ و ۹۰ = {p75:+.2f}% تا {p90:+.2f}%)"
     else:
-        interpretation = "⚪ نزدیک به میانگین تاریخی (محدوده عادی)"
+        zone = f"🟡 پایین‌تر از میانه، ولی هنوز به کف نرسیده (بین صدک ۱۰ و ۲۵ = {p10:+.2f}% تا {p25:+.2f}%)"
+
+    # مومنتوم کوتاه‌مدت: مقایسه اسپرد فعلی با میانگین ۳۰ روز اخیر خودش
+    recent_window = min(30, len(spread_series))
+    recent_mean = spread_series.tail(recent_window).mean()
+    if current > recent_mean * 1.02:
+        momentum = "🔺 در حال گسترش نسبت به میانگین ۳۰ روز اخیر"
+    elif current < recent_mean * 0.98:
+        momentum = "🔻 در حال کاهش نسبت به میانگین ۳۰ روز اخیر"
+    else:
+        momentum = "➖ نسبتاً پایدار نسبت به میانگین ۳۰ روز اخیر"
 
     return {
         "label": label,
@@ -96,7 +120,9 @@ def compute_spread_stats(spread_series, label):
         "std": std,
         "z_score": z_score,
         "percentile_rank": percentile_rank,
-        "interpretation": interpretation,
+        "p05": p05, "p10": p10, "p25": p25, "p75": p75, "p90": p90, "p95": p95,
+        "zone": zone,
+        "momentum": momentum,
     }
 
 
@@ -105,8 +131,15 @@ def format_spread_section(stats_dict, unit="%"):
         f"<b>{stats_dict['label']}</b>\n"
         f"مقدار فعلی: {stats_dict['current']:+.2f}{unit}\n"
         f"میانگین تاریخی: {stats_dict['mean']:+.2f}{unit} | انحراف معیار: {stats_dict['std']:.2f}{unit}\n"
-        f"z-score: {stats_dict['z_score']:+.2f} | رتبه صدکی: {stats_dict['percentile_rank']:.1f}٪\n"
-        f"وضعیت: {stats_dict['interpretation']}\n"
+        f"z-score: {stats_dict['z_score']:+.2f} | رتبه صدکی: {stats_dict['percentile_rank']:.1f}٪\n\n"
+        f"📐 <u>بازه‌های دقیق کف و سقف (بر پایه صدک‌های تاریخی):</u>\n"
+        f"   کف افراطی (صدک ۵): زیر {stats_dict['p05']:+.2f}{unit}\n"
+        f"   نزدیک کف (صدک ۵ تا ۱۰): {stats_dict['p05']:+.2f}{unit} تا {stats_dict['p10']:+.2f}{unit}\n"
+        f"   محدوده عادی (صدک ۲۵ تا ۷۵): {stats_dict['p25']:+.2f}{unit} تا {stats_dict['p75']:+.2f}{unit}\n"
+        f"   نزدیک سقف (صدک ۹۰ تا ۹۵): {stats_dict['p90']:+.2f}{unit} تا {stats_dict['p95']:+.2f}{unit}\n"
+        f"   سقف افراطی (صدک ۹۵): بالای {stats_dict['p95']:+.2f}{unit}\n\n"
+        f"📍 وضعیت فعلی: {stats_dict['zone']}\n"
+        f"📈 مومنتوم کوتاه‌مدت: {stats_dict['momentum']}\n"
     )
 
 
