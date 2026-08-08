@@ -104,11 +104,10 @@ def markov_chain_prediction(prices, n_states=5, n_days=7):
     return predicted[1:]
 
 
-def moving_average_zone_analysis(prices, window, traditional_ceiling_pct=None, traditional_floor_pct=None):
+def moving_average_19_zone_analysis(prices, window=19, very_expensive_pct=20, caution_pct=10, floor_pct=-10):
     """
-    فاصله قیمت از میانگین متحرک (window روزه) به درصد را محاسبه می‌کند،
-    و بر اساس کل تاریخچه موجود، صدک‌های واقعی (empirical) برای تشخیص
-    مناطق «معمولاً گران» و «معمولاً ارزان» به دست می‌آورد.
+    فاصله قیمت از میانگین متحرک ۱۹ روزه به درصد، با آستانه‌های اختصاصی طلای ۱۸ عیار:
+    بالای ۲۰٪ خیلی گران، بین ۱۰٪ تا ۲۰٪ منطقه احتیاط، زیر ۱۰-٪ نزدیک کف قیمتی
     """
     ma_series = prices.rolling(window).mean()
     distance_pct_series = ((prices - ma_series) / ma_series * 100).dropna()
@@ -118,58 +117,113 @@ def moving_average_zone_analysis(prices, window, traditional_ceiling_pct=None, t
 
     current_distance_pct = distance_pct_series.iloc[-1]
 
-    # صدک‌های تاریخی: ۹۰ام به‌عنوان مرز منطقه گران، ۱۰ام به‌عنوان مرز منطقه ارزان
-    empirical_expensive = float(np.percentile(distance_pct_series, 90))
-    empirical_cheap = float(np.percentile(distance_pct_series, 10))
-
-    if current_distance_pct >= empirical_expensive:
-        empirical_zone = "🔴 در منطقه گران تاریخی (صدک ۹۰ به بالا)"
-    elif current_distance_pct <= empirical_cheap:
-        empirical_zone = "🟢 در منطقه ارزان تاریخی (صدک ۱۰ به پایین)"
+    if current_distance_pct >= very_expensive_pct:
+        zone_label = f"🔴 خیلی گران (بالای +{very_expensive_pct:.0f}٪)"
+    elif current_distance_pct >= caution_pct:
+        zone_label = f"🟠 منطقه احتیاط (بین +{caution_pct:.0f}٪ تا +{very_expensive_pct:.0f}٪)"
+    elif current_distance_pct <= floor_pct:
+        zone_label = f"🟢 نزدیک کف قیمتی (زیر {floor_pct:.0f}٪)"
     else:
-        empirical_zone = "⚪ خارج از مناطق افراطی تاریخی"
+        zone_label = "⚪ بازه عادی"
 
-    result = {
+    return {
         "window": window,
         "current_distance_pct": current_distance_pct,
-        "empirical_expensive": empirical_expensive,
-        "empirical_cheap": empirical_cheap,
-        "empirical_zone": empirical_zone,
+        "zone_label": zone_label,
+        "very_expensive_pct": very_expensive_pct,
+        "caution_pct": caution_pct,
+        "floor_pct": floor_pct,
     }
 
-    if traditional_ceiling_pct is not None and traditional_floor_pct is not None:
-        if current_distance_pct >= traditional_ceiling_pct:
-            traditional_zone = f"🔴 بالای سقف قاعده کلاسیک (+{traditional_ceiling_pct:.0f}%)"
-        elif current_distance_pct <= traditional_floor_pct:
-            traditional_zone = f"🟢 پایین کف قاعده کلاسیک ({traditional_floor_pct:.0f}%)"
-        else:
-            traditional_zone = "⚪ داخل بازه عادی (قاعده کلاسیک)"
-        result["traditional_ceiling_pct"] = traditional_ceiling_pct
-        result["traditional_floor_pct"] = traditional_floor_pct
-        result["traditional_zone"] = traditional_zone
 
-    return result
-
-
-def format_ma_zone_section(ma_result, title):
+def format_ma19_section(ma_result):
     if ma_result is None:
-        return f"{title}: داده کافی برای محاسبه وجود ندارد\n"
+        return "📏 فاصله از میانگین ۱۹ روزه: داده کافی برای محاسبه وجود ندارد\n"
+
+    return (
+        "<b>📏 فاصله از میانگین ۱۹ روزه</b>\n"
+        f"فاصله فعلی: {ma_result['current_distance_pct']:+.2f}%\n"
+        f"وضعیت: {ma_result['zone_label']}\n"
+        f"(آستانه‌ها: کف {ma_result['floor_pct']:.0f}٪ | احتیاط +{ma_result['caution_pct']:.0f}٪ | خیلی گران +{ma_result['very_expensive_pct']:.0f}٪)\n"
+    )
+
+
+def advanced_valuation_analysis(prices, window=19, forward_days=30, similarity_tolerance=3.0):
+    """
+    تحلیل آماری پیشرفته برای تشخیص گران/ارزان بودن قیمت فعلی:
+    ۱) z-score فاصله از میانگین نسبت به کل تاریخچه
+    ۲) رتبه صدکی قیمت فعلی در کل تاریخچه قیمت
+    ۳) بک‌تست بازده آینده: در تاریخچه، وقتی فاصله از MA در محدوده فعلی بوده،
+       طی forward_days روز بعد به‌طور میانگین چقدر تغییر کرده و چند درصد اوقات مثبت بوده
+    """
+    ma_series = prices.rolling(window).mean()
+    distance_pct_series = ((prices - ma_series) / ma_series * 100)
+
+    valid_distance = distance_pct_series.dropna()
+    if valid_distance.empty:
+        return None
+
+    current_distance = valid_distance.iloc[-1]
+    current_price = float(prices.iloc[-1])
+
+    z_score = (current_distance - valid_distance.mean()) / valid_distance.std()
+    price_percentile = float((prices <= current_price).mean() * 100)
+
+    df_bt = pd.DataFrame({"distance": distance_pct_series, "price": prices})
+    df_bt["fwd_return_pct"] = (df_bt["price"].shift(-forward_days) - df_bt["price"]) / df_bt["price"] * 100
+    df_bt = df_bt.dropna()
+
+    similar_mask = (df_bt["distance"] >= current_distance - similarity_tolerance) & \
+                   (df_bt["distance"] <= current_distance + similarity_tolerance)
+    similar_days = df_bt[similar_mask]
+
+    if len(similar_days) >= 10:
+        avg_fwd_return = float(similar_days["fwd_return_pct"].mean())
+        win_rate = float((similar_days["fwd_return_pct"] > 0).mean() * 100)
+        sample_size = int(len(similar_days))
+    else:
+        avg_fwd_return = None
+        win_rate = None
+        sample_size = int(len(similar_days))
+
+    return {
+        "z_score": z_score,
+        "price_percentile": price_percentile,
+        "avg_fwd_return_pct": avg_fwd_return,
+        "win_rate_pct": win_rate,
+        "sample_size": sample_size,
+        "forward_days": forward_days,
+    }
+
+
+def format_advanced_valuation_section(result):
+    if result is None:
+        return "📐 تحلیل آماری پیشرفته: داده کافی وجود ندارد\n"
+
+    if abs(result["z_score"]) >= 2:
+        z_note = "⚠️ انحراف شدید از میانگین تاریخی (خارج از بازه ۲ انحراف معیار)"
+    elif abs(result["z_score"]) >= 1:
+        z_note = "انحراف قابل‌توجه از میانگین تاریخی"
+    else:
+        z_note = "در بازه نوسان عادی نسبت به میانگین تاریخی"
 
     lines = [
-        f"<b>{title}</b>",
-        f"فاصله فعلی از میانگین: {ma_result['current_distance_pct']:+.2f}%",
+        "<b>📐 تحلیل آماری پیشرفته (گران/ارزان بودن)</b>",
+        f"z-score فاصله از MA19: {result['z_score']:+.2f} — {z_note}",
+        f"رتبه صدکی قیمت فعلی در کل تاریخچه: {result['price_percentile']:.1f}٪ "
+        f"(یعنی قیمت فعلی از {result['price_percentile']:.0f}٪ روزهای تاریخچه بالاتر بوده)",
     ]
 
-    if "traditional_zone" in ma_result:
+    if result["avg_fwd_return_pct"] is not None:
+        arrow = "🔺" if result["avg_fwd_return_pct"] > 0 else "🔻"
         lines.append(
-            f"طبق قاعده کلاسیک (سقف +{ma_result['traditional_ceiling_pct']:.0f}% / "
-            f"کف {ma_result['traditional_floor_pct']:.0f}%): {ma_result['traditional_zone']}"
+            f"بک‌تست تاریخی: در {result['sample_size']} مورد مشابه (فاصله نزدیک به وضعیت فعلی از MA19)، "
+            f"طی {result['forward_days']} روز بعد میانگین تغییر قیمت {arrow} {result['avg_fwd_return_pct']:+.2f}٪ "
+            f"بوده (در {result['win_rate_pct']:.0f}٪ موارد، قیمت رشد کرده است)"
         )
+    else:
+        lines.append(f"بک‌تست تاریخی: نمونه کافی ({result['sample_size']} مورد) برای این وضعیت خاص در تاریخچه موجود نیست")
 
-    lines.append(
-        f"طبق آمار تاریخی همین دارایی (صدک ۹۰: {ma_result['empirical_expensive']:+.1f}% / "
-        f"صدک ۱۰: {ma_result['empirical_cheap']:+.1f}%): {ma_result['empirical_zone']}"
-    )
     return "\n".join(lines) + "\n"
 
 
@@ -190,7 +244,7 @@ def statistical_diagnostics(prices):
     return diagnostics
 
 
-def build_caption(prices, mc_mean, mc_lower, mc_upper, markov_pred, diagnostics, ma200_result, ma20_result):
+def build_caption(prices, mc_mean, mc_lower, mc_upper, markov_pred, diagnostics, ma19_result, advanced_result):
     current_price = float(prices.iloc[-1])
     today_g = datetime.now().strftime("%Y-%m-%d")
 
@@ -210,15 +264,15 @@ def build_caption(prices, mc_mean, mc_lower, mc_upper, markov_pred, diagnostics,
         else:
             normality_note = "توزیع بازده‌ها نسبتاً نرمال است"
 
-    ma200_section = format_ma_zone_section(ma200_result, "📏 فاصله از میانگین ۲۰۰ روزه")
-    ma20_section = format_ma_zone_section(ma20_result, "📏 فاصله از میانگین ۲۰ روزه")
+    ma19_section = format_ma19_section(ma19_result)
+    advanced_section = format_advanced_valuation_section(advanced_result)
 
     caption = (
         "🟡 <b>تحلیل آماری طلای ۱۸ عیار (هر گرم)</b>\n"
         f"منبع: Navasan API | تاریخ گزارش: {today_g}\n\n"
         f"💰 قیمت فعلی: {current_price:,.0f} تومان (هر گرم)\n\n"
-        f"{ma200_section}\n"
-        f"{ma20_section}\n"
+        f"{ma19_section}\n"
+        f"{advanced_section}\n"
         "📊 <b>پیش‌بینی ۷ روز آینده:</b>\n"
         f"• مونت‌کارلو: {mc_7day:,.0f} تومان (هر گرم) ({mc_change_pct:+.2f}%)\n"
         f"   بازه اطمینان ۹۵٪: {mc_lower[-1]:,.0f} تا {mc_upper[-1]:,.0f}\n"
@@ -230,7 +284,7 @@ def build_caption(prices, mc_mean, mc_lower, mc_upper, markov_pred, diagnostics,
         f"• نوسان سالانه‌شده: {diagnostics['annualized_vol_pct']:.1f}%\n"
         f"• چولگی: {diagnostics['skewness']:.2f} | کشیدگی: {diagnostics['kurtosis']:.2f}\n"
         f"• {normality_note}\n\n"
-        "⚠️ این تحلیل صرفاً بر پایه مدل‌های آماری ساده (مونت‌کارلو و زنجیره مارکوف) روی داده تاریخی است و توصیه سرمایه‌گذاری محسوب نمی‌شود.\n\n"
+        "⚠️ این تحلیل صرفاً بر پایه مدل‌های آماری روی داده تاریخی است و توصیه سرمایه‌گذاری محسوب نمی‌شود.\n\n"
         "📢 <a href='https://t.me/GoldSAinvest'>t.me/GoldSAinvest</a>"
     )
     return caption
@@ -264,13 +318,13 @@ def main():
     print("Computing statistical diagnostics...")
     diagnostics = statistical_diagnostics(prices)
 
-    print("Computing moving average zone analysis (200d and 20d)...")
-    ma200_result = moving_average_zone_analysis(
-        prices, window=200, traditional_ceiling_pct=25, traditional_floor_pct=-10
-    )
-    ma20_result = moving_average_zone_analysis(prices, window=20)
+    print("Computing MA19 zone analysis...")
+    ma19_result = moving_average_19_zone_analysis(prices)
 
-    caption = build_caption(prices, mc_mean, mc_lower, mc_upper, markov_pred, diagnostics, ma200_result, ma20_result)
+    print("Computing advanced valuation analysis (z-score, percentile, backtest)...")
+    advanced_result = advanced_valuation_analysis(prices)
+
+    caption = build_caption(prices, mc_mean, mc_lower, mc_upper, markov_pred, diagnostics, ma19_result, advanced_result)
     send_message_to_telegram(caption)
     print("Sent to Telegram successfully.")
 
