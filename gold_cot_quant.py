@@ -41,6 +41,15 @@ def fetch_gold_cot_history():
     if gold_df.empty:
         raise RuntimeError("داده‌ای برای طلا در گزارش COT پیدا نشد")
 
+    # ممکن است چند نسخه از گزارش طلا وجود داشته باشد (مثلاً فقط-فیوچرز در کنار فیوچرز+آپشن ترکیبی)
+    # که هر دو شامل عبارت جستجو هستند. برای جلوگیری از قاطی‌شدن هفته‌ها، فقط پرتکرارترین
+    # نام دقیق را نگه می‌داریم تا در کل بازه زمانی از یک نسخه‌ی ثابت استفاده شود.
+    name_counts = gold_df["Market_and_Exchange_Names"].value_counts()
+    dominant_name = name_counts.idxmax()
+    print(f"Market name variants found: {dict(name_counts)}")
+    print(f"Using dominant variant: {dominant_name}")
+    gold_df = gold_df[gold_df["Market_and_Exchange_Names"] == dominant_name].copy()
+
     date_col = None
     for candidate in ["Report_Date_as_YYYY-MM-DD", "Report_Date_as_MM_DD_YYYY", "As_of_Date_In_Form_YYMMDD"]:
         if candidate in gold_df.columns:
@@ -50,10 +59,70 @@ def fetch_gold_cot_history():
         raise RuntimeError("ستون تاریخ گزارش پیدا نشد؛ ساختار داده تغییر کرده")
 
     gold_df[date_col] = pd.to_datetime(gold_df[date_col], errors="coerce")
-    gold_df = gold_df.dropna(subset=[date_col]).sort_values(date_col).drop_duplicates(subset=date_col)
+    gold_df = gold_df.dropna(subset=[date_col]).sort_values(date_col).drop_duplicates(subset=date_col, keep="last")
     gold_df = gold_df.reset_index(drop=True)
 
+    print(f"Gold COT rows found: {len(gold_df)}")
+    print("Available columns in dataset:")
+    print(list(gold_df.columns))
+
     return gold_df, date_col
+
+
+def find_column(columns, must_include, must_exclude=None):
+    """
+    جستجوی هوشمند اسم ستون: به‌جای هاردکد کردن اسم دقیق، دنبال ستونی می‌گردد
+    که همه کلیدواژه‌های must_include را (بدون حساسیت به حروف بزرگ/کوچک) داشته باشد
+    """
+    must_exclude = must_exclude or []
+    for col in columns:
+        col_lower = col.lower()
+        if all(kw.lower() in col_lower for kw in must_include) and \
+           not any(kw.lower() in col_lower for kw in must_exclude):
+            return col
+    return None
+
+
+def resolve_category_columns(columns):
+    """
+    برای هر دسته، اسم واقعی ستون‌های Long/Short/Spread را در دیتافریم پیدا می‌کند
+    """
+    resolved = []
+    definitions = [
+        {"key": "prod_merc", "label": "🏭 تولیدکنندگان/مصرف‌کنندگان صنعتی",
+         "long_kw": ["prod_merc", "positions_long"], "short_kw": ["prod_merc", "positions_short"], "spread_kw": None},
+        {"key": "swap", "label": "🏦 معامله‌گران سواپ (بانک‌ها)",
+         "long_kw": ["swap", "positions_long"], "short_kw": ["swap", "positions_short"],
+         "spread_kw": ["swap", "positions_spread"]},
+        {"key": "managed_money", "label": "💼 صندوق‌های مدیریت‌شده (سفته‌بازان بزرگ)",
+         "long_kw": ["m_money", "positions_long"], "short_kw": ["m_money", "positions_short"],
+         "spread_kw": ["m_money", "positions_spread"]},
+        {"key": "other_rept", "label": "📊 سایر معامله‌گران بزرگ",
+         "long_kw": ["other_rept", "positions_long"], "short_kw": ["other_rept", "positions_short"],
+         "spread_kw": ["other_rept", "positions_spread"]},
+        {"key": "nonrept", "label": "👤 معامله‌گران خرد (غیرگزارش‌دهنده)",
+         "long_kw": ["nonrept", "positions_long"], "short_kw": ["nonrept", "positions_short"], "spread_kw": None},
+    ]
+
+    for d in definitions:
+        long_col = find_column(columns, d["long_kw"])
+        short_col = find_column(columns, d["short_kw"])
+        spread_col = find_column(columns, d["spread_kw"]) if d["spread_kw"] else None
+
+        resolved.append({
+            "key": d["key"],
+            "label": d["label"],
+            "long": long_col,
+            "short": short_col,
+            "spread": spread_col,
+        })
+        print(f"Resolved {d['key']}: long={long_col}, short={short_col}, spread={spread_col}")
+
+    return resolved
+
+
+def resolve_open_interest_column(columns):
+    return find_column(columns, ["open_interest", "all"]) or find_column(columns, ["open_interest"])
 
 
 def safe_col(row, col):
@@ -64,6 +133,8 @@ def safe_col(row, col):
 
 
 def compute_net(row, long_col, short_col):
+    if long_col is None or short_col is None:
+        return None
     long_val = safe_col(row, long_col)
     short_val = safe_col(row, short_col)
     if long_val is None or short_val is None:
@@ -71,56 +142,18 @@ def compute_net(row, long_col, short_col):
     return long_val - short_val
 
 
-CATEGORIES = [
-    {
-        "key": "prod_merc",
-        "label": "🏭 تولیدکنندگان/مصرف‌کنندگان صنعتی",
-        "long": "Prod_Merc_Positions_Long_ALL",
-        "short": "Prod_Merc_Positions_Short_ALL",
-        "spread": None,
-    },
-    {
-        "key": "swap",
-        "label": "🏦 معامله‌گران سواپ (بانک‌ها)",
-        "long": "Swap_Positions_Long_ALL",
-        "short": "Swap__Positions_Short_ALL",
-        "spread": "Swap__Positions_Spread_ALL",
-    },
-    {
-        "key": "managed_money",
-        "label": "💼 صندوق‌های مدیریت‌شده (سفته‌بازان بزرگ)",
-        "long": "M_Money_Positions_Long_ALL",
-        "short": "M_Money_Positions_Short_ALL",
-        "spread": "M_Money_Positions_Spread_ALL",
-    },
-    {
-        "key": "other_rept",
-        "label": "📊 سایر معامله‌گران بزرگ",
-        "long": "Other_Rept_Positions_Long_ALL",
-        "short": "Other_Rept_Positions_Short_ALL",
-        "spread": "Other_Rept_Positions_Spread_ALL",
-    },
-    {
-        "key": "nonrept",
-        "label": "👤 معامله‌گران خرد (غیرگزارش‌دهنده)",
-        "long": "NonRept_Positions_Long_ALL",
-        "short": "NonRept_Positions_Short_ALL",
-        "spread": None,
-    },
-]
-
-
-def build_category_table(gold_df):
+def build_category_table(gold_df, categories, oi_col):
     """
     برای هر دسته: پوزیشن خالص فعلی، درصد از Open Interest، تغییر ۱ هفته و ۴ هفته
     """
     latest = gold_df.iloc[-1]
-    open_interest = safe_col(latest, "Open_Interest_All")
+    open_interest = safe_col(latest, oi_col) if oi_col else None
 
     results = []
-    for cat in CATEGORIES:
+    for cat in categories:
         net_now = compute_net(latest, cat["long"], cat["short"])
         if net_now is None:
+            print(f"Skipping {cat['key']}: could not resolve columns or compute net position")
             continue
 
         net_1w_ago = None
@@ -209,26 +242,28 @@ def fetch_gold_price_change():
         return None
 
 
-def build_message(gold_df, date_col):
+def build_message(gold_df, date_col, categories, oi_col):
     latest = gold_df.iloc[-1]
     latest_date = latest[date_col]
     prev_date = gold_df.iloc[-2][date_col] if len(gold_df) >= 2 else None
 
-    category_results, open_interest = build_category_table(gold_df)
+    category_results, open_interest = build_category_table(gold_df, categories, oi_col)
 
-    mm_cat = next(c for c in CATEGORIES if c["key"] == "managed_money")
-    mm_analysis = compute_cot_index_and_zscore(gold_df, mm_cat["long"], mm_cat["short"])
-
-    mm_long = safe_col(latest, "M_Money_Positions_Long_ALL")
-    mm_short = safe_col(latest, "M_Money_Positions_Short_ALL")
-    mm_ls_ratio = (mm_long / mm_short) if (mm_long and mm_short and mm_short > 0) else None
+    mm_cat = next((c for c in categories if c["key"] == "managed_money"), None)
+    mm_analysis = None
+    mm_long = mm_short = mm_ls_ratio = None
+    if mm_cat and mm_cat["long"] and mm_cat["short"]:
+        mm_analysis = compute_cot_index_and_zscore(gold_df, mm_cat["long"], mm_cat["short"])
+        mm_long = safe_col(latest, mm_cat["long"])
+        mm_short = safe_col(latest, mm_cat["short"])
+        mm_ls_ratio = (mm_long / mm_short) if (mm_long and mm_short and mm_short > 0) else None
 
     conc_top4_long = safe_col(latest, "Conc_Gross_LE_4_TDR_Long_All")
     conc_top4_short = safe_col(latest, "Conc_Gross_LE_4_TDR_Short_All")
     conc_top8_long = safe_col(latest, "Conc_Gross_LE_8_TDR_Long_All")
     conc_top8_short = safe_col(latest, "Conc_Gross_LE_8_TDR_Short_All")
 
-    oi_1w_ago = safe_col(gold_df.iloc[-2], "Open_Interest_All") if len(gold_df) >= 2 else None
+    oi_1w_ago = safe_col(gold_df.iloc[-2], oi_col) if (len(gold_df) >= 2 and oi_col) else None
     oi_change_pct = ((open_interest - oi_1w_ago) / oi_1w_ago * 100) if (open_interest and oi_1w_ago) else None
 
     price_info = fetch_gold_price_change()
@@ -329,7 +364,12 @@ def send_message_to_telegram(text):
 def main():
     print("🚀 Starting weekly Gold COT Quant analysis...")
     gold_df, date_col = fetch_gold_cot_history()
-    message = build_message(gold_df, date_col)
+
+    categories = resolve_category_columns(gold_df.columns)
+    oi_col = resolve_open_interest_column(gold_df.columns)
+    print(f"Resolved open interest column: {oi_col}")
+
+    message = build_message(gold_df, date_col, categories, oi_col)
     send_message_to_telegram(message)
     print("Sent to Telegram successfully.")
 
