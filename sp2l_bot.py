@@ -4,7 +4,7 @@ import numpy as np
 import mplfinance as mpf
 import requests
 import os
-from numba import njit   # اگر نصب نبود، می‌تونی حذفش کنی
+اگر نصب نبود، می‌تونی حذفش کنی
 
 # ==================== تنظیمات ====================
 BOT_TOKEN = os.getenv('BOT_TOKEN')
