@@ -1,0 +1,28 @@
+name: Daily SP2L XAUUSD Bot
+
+on:
+  schedule:
+    # این کرون جاب هر روز ساعت 02:00 بامداد به وقت جهانی (UTC) اجرا می‌شود
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+jobs:
+  run-trading-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v3
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.10'
+
+      - name: Install Requirements
+        run: pip install -r requirements.txt
+
+      - name: Execute Trading Strategy
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python sp2l_bot.py
