@@ -17,12 +17,21 @@ LEVERAGE = 500
 def fetch_data():
     try:
         print("Fetching data from Yahoo Finance...")
-        # دریافت دیتای 5 روز اخیر برای جلوگیری از خطای روزهای تعطیل
-        df = yf.download("GC=F", period="5d", interval="1m")
+        df = yf.download("GC=F", period="5d", interval="1m", progress=False)
+        
         if df.empty:
             return df
-            
+
+        # ★★★ مهم‌ترین اصلاح: صاف کردن ستون‌های MultiIndex ★★★
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+
+        # حذف ستون‌های تکراری احتمالی (گاهی پیش می‌آید)
+        df = df.loc[:, ~df.columns.duplicated()]
+
         # تنظیم تایم‌زون به ساعت نیویورک
+        if df.index.tz is None:
+            df.index = df.index.tz_localize('UTC')
         df.index = df.index.tz_convert('America/New_York')
         
         # پیدا کردن آخرین روز معاملاتی کامل (روز قبل)
@@ -37,6 +46,13 @@ def fetch_data():
         
         # فیلتر کردن سشن نیویورک (08:00 صبح تا 17:00 عصر به وقت نیویورک)
         df = df.between_time('08:00', '17:00')
+        
+        # اطمینان از اینکه ستون‌های مورد نیاز وجود دارند
+        required_cols = ['Open', 'High', 'Low', 'Close']
+        if not all(col in df.columns for col in required_cols):
+            print(f"Missing columns. Available: {df.columns.tolist()}")
+            return pd.DataFrame()
+            
         return df
     except Exception as e:
         print(f"Error fetching data: {e}")
@@ -57,13 +73,15 @@ def run_sp2l_strategy(df):
         # ==========================================
         if (df['Close'].iloc[i-2] > df['Open'].iloc[i-2] and 
             df['Close'].iloc[i-1] > df['Open'].iloc[i-1] and 
-            df['Close'].iloc[i] > df['Open'].iloc[i]):
+            df['Close'].iloc[i]   > df['Open'].iloc[i]):
             
             spike_origin = df['Low'].iloc[i-2] 
             
-            if df['Low'].iloc[i+1] < df['Low'].iloc[i] and df['Low'].iloc[i+1] > spike_origin:
-                entry_price = df['Close'].iloc[i+1]
-                sl_price = spike_origin
+            if (df['Low'].iloc[i+1] < df['Low'].iloc[i] and 
+                df['Low'].iloc[i+1] > spike_origin):
+                
+                entry_price = float(df['Close'].iloc[i+1])
+                sl_price = float(spike_origin)
                 
                 risk_distance = abs(entry_price - sl_price)
                 if risk_distance > 0:
@@ -82,13 +100,15 @@ def run_sp2l_strategy(df):
         # ==========================================
         elif (df['Close'].iloc[i-2] < df['Open'].iloc[i-2] and 
               df['Close'].iloc[i-1] < df['Open'].iloc[i-1] and 
-              df['Close'].iloc[i] < df['Open'].iloc[i]):
+              df['Close'].iloc[i]   < df['Open'].iloc[i]):
             
             spike_origin = df['High'].iloc[i-2] 
             
-            if df['High'].iloc[i+1] > df['High'].iloc[i] and df['High'].iloc[i+1] < spike_origin:
-                entry_price = df['Close'].iloc[i+1]
-                sl_price = spike_origin
+            if (df['High'].iloc[i+1] > df['High'].iloc[i] and 
+                df['High'].iloc[i+1] < spike_origin):
+                
+                entry_price = float(df['Close'].iloc[i+1])
+                sl_price = float(spike_origin)
                 
                 risk_distance = abs(entry_price - sl_price)
                 if risk_distance > 0:
@@ -128,7 +148,7 @@ def generate_chart_and_report(df, buy_signals, sell_signals, trades):
     report_text += f"📌 تعداد موقعیت‌های یافت شده: {len(trades)}\n\n"
     
     if len(trades) > 0:
-        for idx, t in enumerate(trades):
+        for t in trades:
             report_text += f"{t['Type']} | ساعت (نیویورک): {t['Time']}\n"
             report_text += f"ورود: {t['Entry']:.2f} | حد ضرر: {t['SL']:.2f} | حد سود: {t['TP']:.2f}\n"
             report_text += "-------------------\n"
