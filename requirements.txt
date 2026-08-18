@@ -46,3 +46,7 @@ pandas
 numpy
 scipy
 requests
+pandas
+yfinance
+mplfinance
+requests
