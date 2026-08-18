@@ -11,15 +11,17 @@ CHAT_ID = os.getenv('CHAT_ID')
 
 ACCOUNT_BALANCE = 1000.0
 MAX_RISK_PER_TRADE = 100.0
-LEVERAGE = 500
 
-# --- پارامترهای استخراج‌شده از ویدیوی SP2L پورصمدی ---
-MIN_SPIKE_CANDLES = 3          # حداقل تعداد کندل اسپایک
-MAX_SPIKE_CANDLES = 6          # حداکثر عرض اسپایک
-MIN_SPIKE_SIZE = 2.5           # حداقل ارتفاع اسپایک (دلار)
-SL_BUFFER = 0.6                # بافر پشت مبدأ اسپایک
-MAX_BARS_TO_HOLD = 90          # حداکثر نگهداری معامله (دقیقه)
-RISK_REWARD_FALLBACK = 1.5     # اگر measured move غیرعادی بود
+# --- پارامترهای سخت‌گیرانه بر اساس ویدیو ---
+MIN_SPIKE_CANDLES = 3
+MAX_SPIKE_CANDLES = 5
+MIN_SPIKE_SIZE = 5.0              # افزایش قابل توجه
+MIN_BODY_RATIO = 0.55             # بدنه آخرین کندل اسپایک باید قوی باشد
+SL_BUFFER = 0.8
+MAX_BARS_TO_HOLD = 60
+MIN_RISK_DISTANCE = 2.0
+MAX_RISK_DISTANCE = 8.0
+PULLBACK_MAX_BARS = 6             # حداکثر انتظار برای پولبک
 
 def fetch_data():
     try:
@@ -45,7 +47,6 @@ def fetch_data():
         
         required = ['Open', 'High', 'Low', 'Close']
         if not all(c in df.columns for c in required):
-            print("Missing OHLC columns")
             return pd.DataFrame()
             
         return df
@@ -81,16 +82,9 @@ def simulate_trade(df, entry_idx, entry_price, sl_price, tp_price, direction):
     return last_close, last_idx, 'EOD', pnl
 
 def is_strong_bullish_spike(df, end_idx):
-    """
-    تشخیص اسپایک صعودی قوی:
-    - حداقل ۳ کندل صعودی
-    - Higher Lows متوالی
-    - ارتفاع مناسب
-    - عرض کنترل‌شده
-    """
     for length in range(MIN_SPIKE_CANDLES, MAX_SPIKE_CANDLES + 1):
         start = end_idx - length + 1
-        if start < 0:
+        if start < 1:
             continue
             
         window = df.iloc[start:end_idx + 1]
@@ -101,7 +95,14 @@ def is_strong_bullish_spike(df, end_idx):
             
         # Higher Lows
         lows = window['Low'].values
-        if not all(lows[i] > lows[i-1] for i in range(1, len(lows))):
+        if not all(lows[i] >= lows[i-1] * 0.999 for i in range(1, len(lows))):  # کمی نرم
+            continue
+            
+        # آخرین کندل باید بدنه قوی داشته باشد
+        last = window.iloc[-1]
+        body = last['Close'] - last['Open']
+        full_range = last['High'] - last['Low']
+        if full_range == 0 or (body / full_range) < MIN_BODY_RATIO:
             continue
             
         spike_high = window['High'].max()
@@ -116,10 +117,9 @@ def is_strong_bullish_spike(df, end_idx):
     return False, None, None, None, None
 
 def is_strong_bearish_spike(df, end_idx):
-    """اسپایک نزولی قوی با Lower Highs"""
     for length in range(MIN_SPIKE_CANDLES, MAX_SPIKE_CANDLES + 1):
         start = end_idx - length + 1
-        if start < 0:
+        if start < 1:
             continue
             
         window = df.iloc[start:end_idx + 1]
@@ -128,7 +128,13 @@ def is_strong_bearish_spike(df, end_idx):
             continue
             
         highs = window['High'].values
-        if not all(highs[i] < highs[i-1] for i in range(1, len(highs))):
+        if not all(highs[i] <= highs[i-1] * 1.001 for i in range(1, len(highs))):
+            continue
+            
+        last = window.iloc[-1]
+        body = last['Open'] - last['Close']
+        full_range = last['High'] - last['Low']
+        if full_range == 0 or (body / full_range) < MIN_BODY_RATIO:
             continue
             
         spike_high = window['High'].max()
@@ -147,42 +153,54 @@ def run_sp2l_strategy(df):
     buy_signals = [np.nan] * len(df)
     sell_signals = [np.nan] * len(df)
     
-    if len(df) < 15:
+    if len(df) < 20:
         return df, buy_signals, sell_signals, trades
 
-    i = 5
-    while i < len(df) - 10:
+    i = 6
+    last_trade_idx = -10
+
+    while i < len(df) - 12:
         
+        # جلوگیری از معاملات خیلی نزدیک به هم
+        if i - last_trade_idx < 8:
+            i += 1
+            continue
+
         # ========== اسپایک صعودی ==========
         is_spike, start_idx, end_idx, origin, spike_size = is_strong_bullish_spike(df, i)
         
         if is_spike:
-            found_entry = False
-            for j in range(end_idx + 1, min(end_idx + 8, len(df) - 5)):
-                # پولبک معتبر: Low پایین‌تر از آخرین کندل اسپایک ولی بالاتر از مبدأ
-                if (df['Low'].iloc[j] < df['Low'].iloc[end_idx] and 
-                    df['Low'].iloc[j] > origin):
+            # بعد از اسپایک حداقل یک کندل صبر می‌کنیم
+            for j in range(end_idx + 2, min(end_idx + 2 + PULLBACK_MAX_BARS, len(df) - 5)):
+                
+                # پولبک واقعی: کندل اصلاحی بسته‌شده
+                pullback_candle = df.iloc[j]
+                prev_low = df['Low'].iloc[end_idx]
+                
+                if (pullback_candle['Low'] < prev_low and 
+                    pullback_candle['Low'] > origin and
+                    pullback_candle['Close'] < pullback_candle['Open']):   # کندل نزولی برای پولبک
                     
-                    entry_price = float(df['Close'].iloc[j])
+                    entry_price = float(pullback_candle['Close'])
                     sl_price = origin - SL_BUFFER
-                    
                     risk = entry_price - sl_price
-                    if risk < 1.0:
-                        break
-                        
-                    # Target = Measured Move (لگ ۲ ≈ لگ ۱)
-                    tp_price = entry_price + spike_size
                     
-                    # محدودیت اگر measured move خیلی بزرگ شد
-                    if (tp_price - entry_price) > risk * 3:
-                        tp_price = entry_price + risk * RISK_REWARD_FALLBACK
+                    if not (MIN_RISK_DISTANCE <= risk <= MAX_RISK_DISTANCE):
+                        break
+                    
+                    # Measured Move
+                    tp_price = entry_price + spike_size * 0.9   # کمی محافظه‌کارانه
+                    
+                    # محدودیت اضافی
+                    if (tp_price - entry_price) > risk * 2.5:
+                        tp_price = entry_price + risk * 1.8
                     
                     exit_price, exit_idx, result, pnl_points = simulate_trade(
                         df, j, entry_price, sl_price, tp_price, 'Buy'
                     )
                     
                     size = calculate_position_size(entry_price, sl_price)
-                    pnl_dollar = pnl_points * size
+                    pnl_dollar = round(pnl_points * size, 2)
                     
                     buy_signals[j] = entry_price
                     
@@ -196,17 +214,14 @@ def run_sp2l_strategy(df):
                         'Exit': round(exit_price, 2),
                         'Result': result,
                         'SpikeSize': round(spike_size, 2),
-                        'PnL_Points': round(pnl_points, 2),
-                        'Size': size,
-                        'PnL_$': round(pnl_dollar, 2),
-                        'Risk_$': MAX_RISK_PER_TRADE
+                        'RiskDist': round(risk, 2),
+                        'PnL_$': pnl_dollar
                     })
                     
+                    last_trade_idx = exit_idx
                     i = exit_idx + 1
-                    found_entry = True
                     break
-            
-            if not found_entry:
+            else:
                 i += 1
             continue
 
@@ -214,29 +229,33 @@ def run_sp2l_strategy(df):
         is_spike, start_idx, end_idx, origin, spike_size = is_strong_bearish_spike(df, i)
         
         if is_spike:
-            found_entry = False
-            for j in range(end_idx + 1, min(end_idx + 8, len(df) - 5)):
-                if (df['High'].iloc[j] > df['High'].iloc[end_idx] and 
-                    df['High'].iloc[j] < origin):
+            for j in range(end_idx + 2, min(end_idx + 2 + PULLBACK_MAX_BARS, len(df) - 5)):
+                
+                pullback_candle = df.iloc[j]
+                prev_high = df['High'].iloc[end_idx]
+                
+                if (pullback_candle['High'] > prev_high and 
+                    pullback_candle['High'] < origin and
+                    pullback_candle['Close'] > pullback_candle['Open']):   # کندل صعودی برای پولبک
                     
-                    entry_price = float(df['Close'].iloc[j])
+                    entry_price = float(pullback_candle['Close'])
                     sl_price = origin + SL_BUFFER
-                    
                     risk = sl_price - entry_price
-                    if risk < 1.0:
-                        break
-                        
-                    tp_price = entry_price - spike_size
                     
-                    if (entry_price - tp_price) > risk * 3:
-                        tp_price = entry_price - risk * RISK_REWARD_FALLBACK
+                    if not (MIN_RISK_DISTANCE <= risk <= MAX_RISK_DISTANCE):
+                        break
+                    
+                    tp_price = entry_price - spike_size * 0.9
+                    
+                    if (entry_price - tp_price) > risk * 2.5:
+                        tp_price = entry_price - risk * 1.8
                     
                     exit_price, exit_idx, result, pnl_points = simulate_trade(
                         df, j, entry_price, sl_price, tp_price, 'Sell'
                     )
                     
                     size = calculate_position_size(entry_price, sl_price)
-                    pnl_dollar = pnl_points * size
+                    pnl_dollar = round(pnl_points * size, 2)
                     
                     sell_signals[j] = entry_price
                     
@@ -250,17 +269,14 @@ def run_sp2l_strategy(df):
                         'Exit': round(exit_price, 2),
                         'Result': result,
                         'SpikeSize': round(spike_size, 2),
-                        'PnL_Points': round(pnl_points, 2),
-                        'Size': size,
-                        'PnL_$': round(pnl_dollar, 2),
-                        'Risk_$': MAX_RISK_PER_TRADE
+                        'RiskDist': round(risk, 2),
+                        'PnL_$': pnl_dollar
                     })
                     
+                    last_trade_idx = exit_idx
                     i = exit_idx + 1
-                    found_entry = True
                     break
-            
-            if not found_entry:
+            else:
                 i += 1
             continue
             
@@ -325,85 +341,77 @@ def generate_chart_and_report(df, buy_signals, sell_signals, trades):
     
     apds = []
     if any(pd.notna(sell_signals)):
-        apds.append(mpf.make_addplot(sell_signals, type='scatter', markersize=110, marker='v', color='red'))
+        apds.append(mpf.make_addplot(sell_signals, type='scatter', markersize=120, marker='v', color='red'))
     if any(pd.notna(buy_signals)):
-        apds.append(mpf.make_addplot(buy_signals, type='scatter', markersize=110, marker='^', color='green'))
+        apds.append(mpf.make_addplot(buy_signals, type='scatter', markersize=120, marker='^', color='green'))
 
     target_date_str = df.index[0].strftime('%Y-%m-%d') if not df.empty else "Unknown"
 
     if not df.empty:
         mpf.plot(df, type='candle', style='yahoo', addplot=apds, 
-                 title=f"XAUUSD SP2L (Improved) - NY Session ({target_date_str})", 
+                 title=f"XAUUSD SP2L Strict - NY ({target_date_str})", 
                  savefig=chart_filename, figsize=(14, 7), tight_layout=True)
     
     metrics = calculate_metrics(trades)
     
-    report = f"📊 **بک‌تست SP2L بهبودیافته (بر اساس ویدیوی پورصمدی)**\n"
+    report = f"📊 **بک‌تست SP2L نسخه سخت‌گیرانه**\n"
     report += f"📅 تاریخ: `{target_date_str}` | سشن نیویورک\n\n"
     
-    report += f"💰 **مدیریت سرمایه**\n"
-    report += f"• بالانس: `{ACCOUNT_BALANCE}$` | ریسک هر معامله: `{MAX_RISK_PER_TRADE}$`\n"
-    report += f"• روش تارگت: Measured Move (لگ ۲ ≈ لگ ۱)\n\n"
+    report += f"💰 بالانس: `{ACCOUNT_BALANCE}$` | ریسک: `{MAX_RISK_PER_TRADE}$`\n"
+    report += f"📏 حداقل اسپایک: `{MIN_SPIKE_SIZE}$` | ریسک مجاز: {MIN_RISK_DISTANCE}–{MAX_RISK_DISTANCE}$\n\n"
     
     report += f"📈 **نتایج**\n"
-    report += f"• معاملات: `{metrics['total_trades']}` (برد: {metrics['wins']} | باخت: {metrics['losses']})\n"
+    report += f"• معاملات: `{metrics['total_trades']}` (برد {metrics['wins']} | باخت {metrics['losses']})\n"
     report += f"• Win Rate: `{metrics['win_rate']}%`\n"
-    report += f"• سود/ضرر کل: `{metrics['total_pnl']}$` | بازدهی: `{metrics['return_pct']}%`\n"
+    report += f"• سود/ضرر کل: `{metrics['total_pnl']}$` ({metrics['return_pct']}%)\n"
     report += f"• بالانس نهایی: `{metrics['final_balance']}$`\n\n"
     
     report += f"⚠️ **ریسک**\n"
     report += f"• Profit Factor: `{metrics['profit_factor']}`\n"
     report += f"• متوسط سود: `{metrics['avg_win']}$` | متوسط ضرر: `{metrics['avg_loss']}$`\n"
-    report += f"• Max Drawdown: `{metrics['max_dd']}$`\n"
+    report += f"• Max DD: `{metrics['max_dd']}$`\n"
     report += f"• Expectancy: `{metrics['expectancy']}$`\n\n"
     
     if trades:
-        report += f"📋 **جزئیات معاملات**\n"
+        report += f"📋 **جزئیات**\n"
         for idx, t in enumerate(trades, 1):
             emoji = "✅" if t['PnL_$'] > 0 else "❌"
-            report += f"{idx}. {t['Type']} | {t['EntryTime']}→{t['ExitTime']} | {t['Result']} | Spike:{t['SpikeSize']}\n"
-            report += f"   ورود:{t['Entry']} SL:{t['SL']} TP:{t['TP']} → {emoji} **{t['PnL_$']}$**\n"
+            report += f"{idx}. {t['Type']} {t['EntryTime']}→{t['ExitTime']} {t['Result']} | Spike {t['SpikeSize']} | Risk {t.get('RiskDist', '-')}\n"
+            report += f"   {t['Entry']} → SL {t['SL']} TP {t['TP']} | {emoji} **{t['PnL_$']}$**\n"
     else:
-        report += "هیچ موقعیت با کیفیت طبق فیلترهای جدید یافت نشد.\n"
+        report += "هیچ موقعیت با کیفیت یافت نشد (فیلترها سخت‌گیرانه‌اند).\n"
 
     return chart_filename, report
 
 def send_to_telegram(image_path, text):
     if not BOT_TOKEN or not CHAT_ID:
-        print("Telegram credentials missing. Printing report:\n")
         print(text)
         return
         
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
     try:
         with open(image_path, 'rb') as photo:
             caption = text[:1000] + ("..." if len(text) > 1000 else "")
-            payload = {'chat_id': CHAT_ID, 'caption': caption, 'parse_mode': 'Markdown'}
-            files = {'photo': photo}
-            r = requests.post(url, data=payload, files=files)
-            if r.status_code == 200:
-                print("✅ گزارش با موفقیت ارسال شد.")
-            else:
-                print("خطا در ارسال عکس:", r.text)
-                # ارسال متن کامل جداگانه
+            requests.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
+                data={'chat_id': CHAT_ID, 'caption': caption, 'parse_mode': 'Markdown'},
+                files={'photo': photo}
+            )
+            if len(text) > 1000:
                 requests.post(
                     f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
                     data={'chat_id': CHAT_ID, 'text': text, 'parse_mode': 'Markdown'}
                 )
+        print("✅ ارسال شد")
     except Exception as e:
-        print(f"Error sending to Telegram: {e}")
+        print("Error:", e)
 
 if __name__ == "__main__":
     df = fetch_data()
     if not df.empty:
-        print(f"داده دریافت شد: {len(df)} کندل")
+        print(f"داده: {len(df)} کندل")
         df, buys, sells, trades = run_sp2l_strategy(df)
         chart_file, report = generate_chart_and_report(df, buys, sells, trades)
-        
-        print("\n" + "="*60)
-        print(report)
-        print("="*60)
-        
+        print("\n" + report)
         send_to_telegram(chart_file, report)
     else:
-        print("No valid market data found.")
+        print("No data")
