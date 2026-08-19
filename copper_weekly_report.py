@@ -49,10 +49,15 @@ def fetch_data() -> dict[str, pd.DataFrame]:
 
     data = {}
     for name, symbol in TICKERS.items():
-        df = yf.download(symbol, start=start, end=end, progress=False)
+        df = yf.download(symbol, start=start, end=end, progress=False, auto_adjust=True)
         if df.empty:
             print(f"[WARN] no data returned for {name} ({symbol})")
             continue
+        # Newer yfinance versions return MultiIndex columns (Price, Ticker)
+        # even for a single symbol. Flatten so df["Close"] is a plain Series.
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        df = df.loc[:, ~df.columns.duplicated()]
         df = df.dropna()
         data[name] = df
     return data
