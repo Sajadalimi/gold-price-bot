@@ -1,0 +1,39 @@
+# Save this file as: .github/workflows/copper_weekly_report.yml
+
+name: Weekly Copper Report
+
+on:
+  schedule:
+    # Every Monday 06:00 UTC — adjust to your preferred day/time
+    - cron: "0 6 * * 1"
+  workflow_dispatch: {}   # allows manual trigger from the Actions tab
+
+jobs:
+  run-report:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install yfinance pandas numpy requests
+
+      - name: Run copper weekly report
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python copper_weekly_report_v2.py
+
+      - name: Commit generated report to repo
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add reports/ || true
+          git commit -m "Weekly copper report $(date -u +%Y-%m-%d)" || echo "No changes to commit"
+          git push
