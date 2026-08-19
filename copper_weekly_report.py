@@ -1,17 +1,15 @@
 """
-Weekly Copper Market Report Agent
-==================================
+Weekly Copper Market Report Agent (No AI model — rule-based report writer)
+===========================================================================
 Fetches copper + related macro data, runs a technical/fundamental
-analysis pass, then asks Claude to write a professional written report
-(e.g. for LinkedIn / Telegram / SAINVEST_ distribution).
+analysis pass, then builds a written report using pure Python logic
+(templated sentences driven by the computed numbers — no LLM call).
 
-Designed to run on GitHub Actions (free tier) on a weekly cron,
-matching the pattern of Saji's existing gold/silver/WTI/BTC pipeline.
+Designed to run on GitHub Actions (free tier) on a weekly cron.
 
 ENV VARS REQUIRED:
-  ANTHROPIC_API_KEY      -> Anthropic API key
-  TELEGRAM_BOT_TOKEN     -> Telegram bot token (optional, for delivery)
-  TELEGRAM_CHAT_ID       -> Telegram channel/chat id (optional)
+  BOT_TOKEN     -> Telegram bot token
+  CHAT_ID       -> Telegram channel/chat id
 """
 
 import os
@@ -36,11 +34,8 @@ TICKERS = {
 
 LOOKBACK_DAYS = 400  # enough for MA200 + YoY comparisons
 
-ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
-
-ANTHROPIC_MODEL = "claude-sonnet-4-6"  # keep in sync with latest available model
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+CHAT_ID = os.environ.get("CHAT_ID")
 
 
 # ---------------------------------------------------------------------
@@ -86,9 +81,18 @@ def analyze_copper(df: pd.DataFrame) -> dict:
     daily_returns = close.pct_change().dropna()
     realized_vol_annualized = float(daily_returns.tail(20).std() * np.sqrt(252) * 100)
 
-    trend = "bullish" if last_price > ma50 > (ma200 or 0) else (
-        "bearish" if last_price < ma50 < (ma200 or 1e9) else "mixed"
-    )
+    # 52-week range
+    lookback = close.tail(252) if len(close) > 252 else close
+    week52_high = float(lookback.max())
+    week52_low = float(lookback.min())
+    pct_off_high = (last_price / week52_high - 1) * 100
+
+    if last_price > ma50 and ma50 > (ma200 or 0):
+        trend = "bullish"
+    elif last_price < ma50 and ma50 < (ma200 or 1e9):
+        trend = "bearish"
+    else:
+        trend = "mixed"
 
     return {
         "last_price": round(last_price, 4),
@@ -99,7 +103,20 @@ def analyze_copper(df: pd.DataFrame) -> dict:
         "ma50": round(ma50, 4),
         "ma200": round(ma200, 4) if ma200 else None,
         "realized_vol_annualized_pct": round(realized_vol_annualized, 2),
+        "week52_high": round(week52_high, 4),
+        "week52_low": round(week52_low, 4),
+        "pct_off_high": round(pct_off_high, 2),
         "trend": trend,
+    }
+
+
+def analyze_cross_asset(df: pd.DataFrame) -> dict:
+    close = df["Close"]
+    last = float(close.iloc[-1])
+    week_ago = float(close.iloc[-6]) if len(close) > 6 else float(close.iloc[0])
+    return {
+        "last": round(last, 3),
+        "weekly_change_pct": round((last / week_ago - 1) * 100, 2),
     }
 
 
@@ -109,66 +126,94 @@ def build_context(data: dict[str, pd.DataFrame]) -> dict:
         context["copper"] = analyze_copper(data["copper"])
     for name in ("dxy", "us10y", "sp500", "gold"):
         if name in data:
-            df = data[name]
-            close = df["Close"]
-            last = float(close.iloc[-1])
-            week_ago = float(close.iloc[-6]) if len(close) > 6 else float(close.iloc[0])
-            context[name] = {
-                "last": round(last, 3),
-                "weekly_change_pct": round((last / week_ago - 1) * 100, 2),
-            }
+            context[name] = analyze_cross_asset(data[name])
     context["report_date"] = dt.datetime.utcnow().strftime("%Y-%m-%d")
     return context
 
 
 # ---------------------------------------------------------------------
-# 4. REPORT GENERATION (Claude)
+# 4. RULE-BASED REPORT WRITER (no AI model calls)
 # ---------------------------------------------------------------------
 
-REPORT_SYSTEM_PROMPT = """You are a senior commodities analyst writing a concise,
-professional weekly copper market report in the style of a bank CIO note
-(e.g. UBS CIO GWM). Use precise numbers from the data provided, avoid
-hedging filler language, and structure the report as:
+def _direction_word(pct: float) -> str:
+    if pct > 0.05:
+        return "up"
+    if pct < -0.05:
+        return "down"
+    return "flat"
 
-1. One-line headline takeaway
-2. 3-4 bullet points with key data-driven observations
-3. A short paragraph on supply/demand or macro context implied by the
-   moves in copper, the dollar index, yields, and gold
-4. A one-line forward-looking stance (bullish/bearish/neutral) with reasoning
 
-Keep it under 220 words. Do not invent facts not implied by the data.
-Write in professional English suitable for LinkedIn or a Telegram
-research channel."""
+def _trend_sentence(trend: str) -> str:
+    return {
+        "bullish": "Price is trading above both its 50-day and 200-day moving averages, a technically bullish structure.",
+        "bearish": "Price is trading below both its 50-day and 200-day moving averages, a technically bearish structure.",
+        "mixed": "Price is positioned inconsistently relative to its moving averages, pointing to a mixed/consolidating trend.",
+    }[trend]
+
+
+def _macro_read(context: dict) -> str:
+    lines = []
+    if "dxy" in context:
+        d = context["dxy"]["weekly_change_pct"]
+        lines.append(
+            f"The US Dollar Index moved {_direction_word(d)} {abs(d):.2f}% this week, "
+            f"{'a headwind' if d > 0 else 'a tailwind' if d < 0 else 'a neutral factor'} for dollar-denominated metals."
+        )
+    if "us10y" in context:
+        y = context["us10y"]["weekly_change_pct"]
+        lines.append(
+            f"US 10-year yields were {_direction_word(y)} {abs(y):.2f}% on the week, "
+            f"consistent with {'tightening' if y > 0 else 'easing' if y < 0 else 'stable'} financial conditions."
+        )
+    if "sp500" in context:
+        s = context["sp500"]["weekly_change_pct"]
+        lines.append(
+            f"Broader risk sentiment (S&P 500) was {_direction_word(s)} {abs(s):.2f}%, "
+            f"{'supportive of' if s > 0 else 'a drag on' if s < 0 else 'neutral for'} industrial-metal demand expectations."
+        )
+    if "gold" in context:
+        g = context["gold"]["weekly_change_pct"]
+        lines.append(
+            f"Gold moved {_direction_word(g)} {abs(g):.2f}%, useful context for whether metals moves are broad-based or copper-specific."
+        )
+    return " ".join(lines)
 
 
 def generate_report(context: dict) -> str:
-    if not ANTHROPIC_API_KEY:
-        raise RuntimeError("ANTHROPIC_API_KEY not set")
+    c = context.get("copper")
+    if not c:
+        return "No copper data available this week."
 
-    user_prompt = (
-        "Here is this week's copper and cross-asset data (JSON). "
-        "Write the weekly report.\n\n" + json.dumps(context, indent=2)
+    headline = (
+        f"Copper Weekly — {context['report_date']}: "
+        f"{'Copper extends gains' if c['weekly_change_pct'] > 0 else 'Copper pulls back' if c['weekly_change_pct'] < 0 else 'Copper trades flat'} "
+        f"({c['weekly_change_pct']:+.2f}% w/w) to ${c['last_price']:.3f}/lb."
     )
 
-    resp = requests.post(
-        "https://api.anthropic.com/v1/messages",
-        headers={
-            "x-api-key": ANTHROPIC_API_KEY,
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-        },
-        json={
-            "model": ANTHROPIC_MODEL,
-            "max_tokens": 700,
-            "system": REPORT_SYSTEM_PROMPT,
-            "messages": [{"role": "user", "content": user_prompt}],
-        },
-        timeout=60,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    text_parts = [b["text"] for b in data.get("content", []) if b.get("type") == "text"]
-    return "\n".join(text_parts).strip()
+    bullets = [
+        f"- Weekly: {c['weekly_change_pct']:+.2f}% | Monthly: {c['monthly_change_pct']:+.2f}% | YoY: {c['yoy_change_pct']:+.2f}%",
+        f"- 52-week range: ${c['week52_low']:.3f} - ${c['week52_high']:.3f} (currently {c['pct_off_high']:+.2f}% off the high)",
+        f"- MA20: ${c['ma20']:.3f} | MA50: ${c['ma50']:.3f}"
+        + (f" | MA200: ${c['ma200']:.3f}" if c["ma200"] else ""),
+        f"- 20-day annualized realized volatility: {c['realized_vol_annualized_pct']:.2f}%",
+    ]
+
+    trend_line = _trend_sentence(c["trend"])
+    macro_line = _macro_read(context)
+
+    stance = {
+        "bullish": "Bias: constructive. Trend and momentum both favor buyers; pullbacks toward the moving averages would be the areas to watch for entries.",
+        "bearish": "Bias: cautious. Trend and momentum both favor sellers; rallies into the moving averages would be the areas to watch for resistance.",
+        "mixed": "Bias: neutral. No clear trend edge this week; range-bound conditions favor waiting for a decisive break of recent highs/lows.",
+    }[c["trend"]]
+
+    report = "\n\n".join([
+        headline,
+        "\n".join(bullets),
+        trend_line + (" " + macro_line if macro_line else ""),
+        stance,
+    ])
+    return report
 
 
 # ---------------------------------------------------------------------
@@ -176,16 +221,15 @@ def generate_report(context: dict) -> str:
 # ---------------------------------------------------------------------
 
 def send_to_telegram(text: str) -> None:
-    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+    if not (BOT_TOKEN and CHAT_ID):
         print("[INFO] Telegram not configured, skipping send.")
         return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     r = requests.post(
         url,
         json={
-            "chat_id": TELEGRAM_CHAT_ID,
+            "chat_id": CHAT_ID,
             "text": text,
-            "parse_mode": "Markdown",
             "disable_web_page_preview": True,
         },
         timeout=30,
@@ -214,7 +258,7 @@ def main():
     context = build_context(data)
     print(json.dumps(context, indent=2))
 
-    print("[3/4] Generating report with Claude...")
+    print("[3/4] Generating report (rule-based, no AI model)...")
     report_text = generate_report(context)
     print("\n--- REPORT ---\n")
     print(report_text)
