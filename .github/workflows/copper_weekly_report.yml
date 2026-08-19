@@ -8,6 +8,9 @@ on:
     - cron: "0 6 * * 1"
   workflow_dispatch: {}   # allows manual trigger from the Actions tab
 
+permissions:
+  contents: write   # required to let the workflow git-push the generated report
+
 jobs:
   run-report:
     runs-on: ubuntu-latest
