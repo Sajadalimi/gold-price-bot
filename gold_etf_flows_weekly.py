@@ -14,15 +14,36 @@ GLD_CSV_URL = "https://www.spdrgoldshares.com/assets/dynamic/GLD/GLD_US_archive_
 
 def fetch_gld_holdings():
     print("Fetching GLD holdings history from SPDR (State Street)...")
-    r = requests.get(GLD_CSV_URL, timeout=30)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/csv,text/plain,*/*",
+    }
+    r = requests.get(GLD_CSV_URL, headers=headers, timeout=30)
+    print(f"Response status: {r.status_code}, content-type: {r.headers.get('content-type')}")
     r.raise_for_status()
 
-    # این فایل چند خط توضیحات/دیسکلیمر در ابتدا و انتها دارد، پس با skip مناسب می‌خوانیم
     from io import StringIO
     raw_text = r.text
-
     lines = raw_text.splitlines()
-    header_idx = next(i for i, line in enumerate(lines) if line.strip().startswith("Date,"))
+
+    print(f"Total lines received: {len(lines)}")
+    print("First 10 lines of response:")
+    for line in lines[:10]:
+        print(repr(line))
+
+    header_idx = None
+    for i, line in enumerate(lines):
+        if line.strip().lower().startswith("date,"):
+            header_idx = i
+            break
+
+    if header_idx is None:
+        raise RuntimeError(
+            "خط هدر CSV (Date,...) پیدا نشد. احتمالاً پاسخ سرور HTML یا خطا بوده، نه فایل CSV واقعی. "
+            f"چند خط اول پاسخ: {lines[:5]}"
+        )
+
     csv_text = "\n".join(lines[header_idx:])
 
     df = pd.read_csv(StringIO(csv_text), on_bad_lines="skip")
