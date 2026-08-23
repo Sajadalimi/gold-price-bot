@@ -1,4 +1,4 @@
-name: Gold Technical Chart to Telegram
+name: Gold Statistical Analysis to Telegram
 
 on:
   schedule:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch: {}
 
 jobs:
-  send-chart:
+  send-analysis:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,4 +23,4 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-        run: python gold_technical_chart.py
+        run: python xauusd_statistical_analysis.py
