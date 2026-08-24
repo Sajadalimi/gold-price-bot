@@ -401,6 +401,24 @@ def build_report(today_row, final_model, adf_result, half_life, analog_results,
         "⚠️ این گزارش تحلیل آماری بر پایه مدل رگرسیون چندمتغیره روی ۱۱ متغیر کلان است "
         "و توصیه سرمایه‌گذاری قطعی محسوب نمی‌شود."
     )
+
+    # --- Simple plain-language summary ---
+    over_under = "گران‌تر" if resid > 0 else "ارزان‌تر"
+    prob_line_parts = []
+    for h in FORWARD_HORIZONS:
+        r = analog_results[h]
+        if r.get("n", 0) >= 8:
+            prob_line_parts.append(f"{h} روزه {r['win_rate_up']*100:.0f}%")
+    prob_line = " | ".join(prob_line_parts) if prob_line_parts else "داده کافی نیست"
+
+    lines.append("")
+    lines.append("<b>📌 خلاصه ساده</b>")
+    lines.append(
+        f"طلا در حال حاضر <b>{abs(dev_pct)*100:.1f}%</b> (<b>${abs(resid):,.0f}</b>) "
+        f"از ارزش منصفانه {over_under} است."
+    )
+    lines.append(f"احتمال رشد قیمت (بر اساس نمونه‌های تاریخی مشابه): {prob_line}")
+
     return "\n".join(lines)
 
 
