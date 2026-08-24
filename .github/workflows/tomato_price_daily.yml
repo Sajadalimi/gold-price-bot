@@ -1,0 +1,26 @@
+name: Tomato Paste Price - Daily
+
+on:
+  schedule:
+    # 09:00 Iran time (UTC+3:30) -> 05:30 UTC
+    - cron: "30 5 * * *"
+  workflow_dispatch: {}   # lets you run it manually from the Actions tab to test
+
+jobs:
+  fetch-and-send:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run price agent
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python tomato_price_agent.py
