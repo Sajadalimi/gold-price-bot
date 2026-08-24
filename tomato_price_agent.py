@@ -152,7 +152,25 @@ def get_cheapest_listing():
         matches.append({"name": name, "price": price, "vendor": vendor})
 
     if not matches:
-        raise ScrapeError("no matching 'چین چین 800 گرمی' listings found on the page")
+        # Diagnostic dump: show a sample of whatever candidates WERE found,
+        # so we can see the real field names/shape and fix the filter.
+        sample_lines = []
+        for c in candidates[:15]:
+            name = c.get("name") or c.get("title") or "(no name field)"
+            price = (
+                c.get("price")
+                or c.get("primary_price")
+                or c.get("primaryPrice")
+                or c.get("unit_price")
+                or "(no price field)"
+            )
+            keys = ", ".join(list(c.keys())[:12])
+            sample_lines.append(f"- name={name!r} price={price!r} keys=[{keys}]")
+        sample_text = "\n".join(sample_lines) if sample_lines else "(no candidate dicts found at all)"
+        raise ScrapeError(
+            "no matching 'چین چین 800 گرمی' listings found on the page.\n"
+            f"Found {len(candidates)} raw candidate(s). Sample:\n{sample_text}"
+        )
 
     matches.sort(key=lambda x: x["price"])
     return matches
