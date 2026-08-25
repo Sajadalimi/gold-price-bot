@@ -3,7 +3,7 @@ name: Gold Fair Value Daily Report
 on:
   schedule:
     # 18:30 UTC = 22:00 Tehran (UTC+3:30, no DST since 1401)
-    - cron: "30 18 * * 1-5"
+    - cron: "45 6 * * *"
   workflow_dispatch: {}
 
 jobs:
