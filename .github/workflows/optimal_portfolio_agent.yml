@@ -1,0 +1,41 @@
+name: Optimal Portfolio Agent
+
+on:
+  schedule:
+    # 07:30 UTC = 11:00 Tehran (UTC+3:30) -> comfortably before 12:00 Tehran, every day
+    - cron: "30 7 * * *"
+  workflow_dispatch: {}
+
+jobs:
+  run-agent:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install numpy pandas requests matplotlib scipy statsmodels
+
+      - name: Run optimal portfolio agent
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          NAVASAN_API_KEY: ${{ secrets.NAVASAN_API_KEY }}
+        run: python scripts/optimal_portfolio_agent.py
+
+      # Persist the growing price-history cache so future runs only need
+      # 1 Navasan request/asset/day instead of re-pulling full history.
+      - name: Commit updated data cache
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add scripts/data/*.csv || true
+          git diff --cached --quiet || git commit -m "chore: update portfolio agent price cache [skip ci]"
+          git push || true
+
