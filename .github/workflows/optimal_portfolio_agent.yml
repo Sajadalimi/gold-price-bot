@@ -20,7 +20,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install numpy pandas requests matplotlib scipy statsmodels
+          pip install numpy pandas requests matplotlib scipy statsmodels jdatetime
 
       - name: Run optimal portfolio agent
         env:
@@ -38,4 +38,3 @@ jobs:
           git add scripts/data/*.csv || true
           git diff --cached --quiet || git commit -m "chore: update portfolio agent price cache [skip ci]"
           git push || true
-
