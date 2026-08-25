@@ -72,8 +72,8 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 NAVASAN_API_KEY = os.environ["NAVASAN_API_KEY"]
 
-NAVASAN_USD_SYMBOL = "usd_sell"     # verify against your existing USD/IRR agent
-NAVASAN_GOLD18_SYMBOL = "geram18"   # verify against your existing 18k-gold agent
+NAVASAN_USD_SYMBOL = "usd_sell"     # confirmed valid symbol on this Navasan account
+NAVASAN_GOLD18_SYMBOL = "18ayar"    # corrected: confirmed valid symbol (was "geram18", which doesn't exist)
 
 LOOKBACK_YEARS = 8
 FIXED_INCOME_ANNUAL_RETURN = 0.40   # صندوق درآمد ثابت, ~risk-free
@@ -143,30 +143,57 @@ def fetch_navasan_full_history(symbol: str) -> pd.DataFrame:
     if isinstance(raw, dict) and "error" in raw:
         raise NavasanSymbolError(f"Navasan API error for symbol '{symbol}': {raw['error']}")
 
-    if isinstance(raw, list):
-        entries = raw
-    elif isinstance(raw, dict):
-        entries = raw.get(symbol, raw.get("value", []))
-    else:
-        entries = []
+    def _num(v):
+        try:
+            return float(str(v).replace(",", ""))
+        except (TypeError, ValueError):
+            return None
 
     rows = []
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        date_val = entry.get("date") or entry.get("day") or entry.get("time")
-        price_val = entry.get("close") or entry.get("value") or entry.get("price")
-        if date_val is None or price_val is None:
-            continue
-        rows.append({"date": date_val, "price": price_val})
+
+    # Schema A: top-level list of {date/day/time, open/high/low/close/value}
+    if isinstance(raw, list):
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            date_val = entry.get("date") or entry.get("day") or entry.get("time")
+            price_val = entry.get("close") or entry.get("value") or entry.get("price")
+            if date_val is not None and _num(price_val) is not None:
+                rows.append({"date": date_val, "price": _num(price_val)})
+
+    # Schema B: dict keyed by symbol -> list of records (as originally assumed)
+    elif isinstance(raw, dict) and isinstance(raw.get(symbol), list):
+        for entry in raw[symbol]:
+            if not isinstance(entry, dict):
+                continue
+            date_val = entry.get("date") or entry.get("day") or entry.get("time")
+            price_val = entry.get("close") or entry.get("value") or entry.get("price")
+            if date_val is not None and _num(price_val) is not None:
+                rows.append({"date": date_val, "price": _num(price_val)})
+
+    # Schema C: dict keyed directly by date string -> {open/high/low/close/value} or scalar
+    elif isinstance(raw, dict):
+        for date_val, entry in raw.items():
+            if isinstance(entry, dict):
+                price_val = entry.get("close") or entry.get("value") or entry.get("price")
+            else:
+                price_val = entry
+            n = _num(price_val)
+            if n is not None:
+                rows.append({"date": date_val, "price": n})
 
     if not rows:
-        available = _discover_available_symbols()
-        hint = f" Symbols available on this account: {available}" if available else \
-               " Could not auto-discover available symbols either -- check NAVASAN_API_KEY validity."
+        if isinstance(raw, dict):
+            sample_key = next(iter(raw), None)
+            structure_info = (f"dict with {len(raw)} keys, e.g. {list(raw.keys())[:5]}; "
+                               f"sample value for '{sample_key}': {repr(raw.get(sample_key))[:300]}")
+        elif isinstance(raw, list):
+            structure_info = f"list with {len(raw)} items; first item: {repr(raw[0])[:300] if raw else 'EMPTY LIST'}"
+        else:
+            structure_info = f"unexpected top-level type {type(raw)}: {repr(raw)[:300]}"
         raise NavasanSymbolError(
-            f"No usable history rows returned for symbol '{symbol}' from {NAVASAN_HISTORY_URL}. "
-            f"This almost always means the symbol key is wrong for this account." + hint
+            f"Could not parse any history rows for symbol '{symbol}' from {NAVASAN_HISTORY_URL}. "
+            f"Raw response structure: {structure_info}"
         )
 
     df = pd.DataFrame(rows)
