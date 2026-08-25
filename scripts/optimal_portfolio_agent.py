@@ -55,6 +55,7 @@ import os
 import datetime as dt
 from pathlib import Path
 
+import jdatetime
 import numpy as np
 import pandas as pd
 import requests
@@ -133,8 +134,9 @@ def fetch_navasan_full_history(symbol: str) -> pd.DataFrame:
     params = {
         "api_key": NAVASAN_API_KEY,
         "item": symbol,
-        "start": START_DATE.strftime("%Y-%m-%d"),
-        "end": TODAY.strftime("%Y-%m-%d"),
+        # Navasan's ohlcSearch expects Jalali (Persian) calendar dates, e.g. "1398-05-17"
+        "start": jdatetime.date.fromgregorian(date=START_DATE).strftime("%Y-%m-%d"),
+        "end": jdatetime.date.fromgregorian(date=TODAY).strftime("%Y-%m-%d"),
     }
     r = requests.get(NAVASAN_HISTORY_URL, params=params, timeout=30)
     r.raise_for_status()
@@ -198,7 +200,22 @@ def fetch_navasan_full_history(symbol: str) -> pd.DataFrame:
 
     df = pd.DataFrame(rows)
     df["price"] = df["price"].astype(str).str.replace(",", "").astype(float)
-    df["date"] = pd.to_datetime(df["date"])
+
+    def _jalali_to_gregorian(s):
+        s = str(s).strip()
+        try:
+            y, m, d = (int(x) for x in s.split("-"))
+            return jdatetime.date(y, m, d).togregorian()
+        except (ValueError, TypeError):
+            return pd.NaT  # already-Gregorian or unparseable -> let pd.to_datetime try next
+
+    converted = df["date"].apply(_jalali_to_gregorian)
+    if converted.notna().all():
+        df["date"] = pd.to_datetime(converted)
+    else:
+        # Fallback: dates weren't Jalali after all (schema-dependent) -> parse directly
+        df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    df = df.dropna(subset=["date"])
     return df.set_index("date").sort_index()
 
 
