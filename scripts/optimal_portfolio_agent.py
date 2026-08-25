@@ -109,6 +109,26 @@ def _save_cache(df: pd.DataFrame, path: Path):
     df.reset_index().rename(columns={"index": "date"}).to_csv(path, index=False)
 
 
+class NavasanSymbolError(Exception):
+    """Raised when a configured Navasan symbol key doesn't exist on this account."""
+    pass
+
+
+def _discover_available_symbols() -> list:
+    """Hit /latest/ (cheap, always works) and return the real symbol keys
+    available on this Navasan account -- used to build a helpful error
+    message when a configured symbol name is wrong."""
+    try:
+        r = requests.get(NAVASAN_LATEST_URL, params={"api_key": NAVASAN_API_KEY}, timeout=15)
+        r.raise_for_status()
+        raw = r.json()
+        if isinstance(raw, dict):
+            return sorted(raw.keys())
+    except Exception:
+        pass
+    return []
+
+
 def fetch_navasan_full_history(symbol: str) -> pd.DataFrame:
     params = {
         "api_key": NAVASAN_API_KEY,
@@ -119,11 +139,38 @@ def fetch_navasan_full_history(symbol: str) -> pd.DataFrame:
     r = requests.get(NAVASAN_HISTORY_URL, params=params, timeout=30)
     r.raise_for_status()
     raw = r.json()
+
+    if isinstance(raw, dict) and "error" in raw:
+        raise NavasanSymbolError(f"Navasan API error for symbol '{symbol}': {raw['error']}")
+
+    if isinstance(raw, list):
+        entries = raw
+    elif isinstance(raw, dict):
+        entries = raw.get(symbol, raw.get("value", []))
+    else:
+        entries = []
+
     rows = []
-    for entry in raw if isinstance(raw, list) else raw.get(symbol, []):
-        rows.append({"date": entry.get("date") or entry.get("day"),
-                      "price": float(entry.get("close") or entry.get("value"))})
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        date_val = entry.get("date") or entry.get("day") or entry.get("time")
+        price_val = entry.get("close") or entry.get("value") or entry.get("price")
+        if date_val is None or price_val is None:
+            continue
+        rows.append({"date": date_val, "price": price_val})
+
+    if not rows:
+        available = _discover_available_symbols()
+        hint = f" Symbols available on this account: {available}" if available else \
+               " Could not auto-discover available symbols either -- check NAVASAN_API_KEY validity."
+        raise NavasanSymbolError(
+            f"No usable history rows returned for symbol '{symbol}' from {NAVASAN_HISTORY_URL}. "
+            f"This almost always means the symbol key is wrong for this account." + hint
+        )
+
     df = pd.DataFrame(rows)
+    df["price"] = df["price"].astype(str).str.replace(",", "").astype(float)
     df["date"] = pd.to_datetime(df["date"])
     return df.set_index("date").sort_index()
 
@@ -131,7 +178,14 @@ def fetch_navasan_full_history(symbol: str) -> pd.DataFrame:
 def fetch_navasan_latest(symbol: str) -> float:
     r = requests.get(NAVASAN_LATEST_URL, params={"api_key": NAVASAN_API_KEY}, timeout=15)
     r.raise_for_status()
-    entry = r.json()[symbol]
+    raw = r.json()
+    if symbol not in raw:
+        available = sorted(raw.keys()) if isinstance(raw, dict) else []
+        raise NavasanSymbolError(
+            f"Symbol '{symbol}' not found in /latest/ response. "
+            f"Symbols available on this account: {available}"
+        )
+    entry = raw[symbol]
     val = entry["value"] if isinstance(entry, dict) else entry
     return float(str(val).replace(",", ""))
 
