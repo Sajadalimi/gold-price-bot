@@ -1,0 +1,74 @@
+name: Test AlgoTik TSE Connectivity
+
+on:
+  workflow_dispatch:  # دستی از تب Actions اجرا کن
+
+jobs:
+  test-algotik:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install algotik-tse
+        run: pip install algotik-tse
+
+      - name: Test get_symbols (TSETMC - symbol list)
+        continue-on-error: true
+        run: |
+          python -c "
+          import algotik_tse as att
+          try:
+              df = att.get_symbols(progress=False)
+              print('✅ get_symbols OK - shape:', df.shape)
+              print(df.head())
+          except Exception as e:
+              print('❌ get_symbols FAILED:', type(e).__name__, str(e))
+          "
+
+      - name: Test get_history (TSETMC - price history)
+        continue-on-error: true
+        run: |
+          python -c "
+          import algotik_tse as att
+          try:
+              df = att.get_history('شتران', limit=5, progress=False)
+              print('✅ get_history OK')
+              print(df)
+          except Exception as e:
+              print('❌ get_history FAILED:', type(e).__name__, str(e))
+          "
+
+      - name: Test get_market_snapshot (TSETMC - live market watch)
+        continue-on-error: true
+        run: |
+          python -c "
+          import algotik_tse as att
+          try:
+              data = att.get_market_snapshot(progress=False)
+              print('✅ get_market_snapshot OK - shape:', data['stocks'].shape)
+              print('market_time:', data['market_time'])
+          except Exception as e:
+              print('❌ get_market_snapshot FAILED:', type(e).__name__, str(e))
+          "
+
+      - name: Test get_currency (TGJU - dollar/gold)
+        continue-on-error: true
+        run: |
+          python -c "
+          import algotik_tse as att
+          try:
+              df = att.get_currency('dollar', limit=5, progress=False)
+              print('✅ get_currency OK')
+              print(df)
+          except Exception as e:
+              print('❌ get_currency FAILED:', type(e).__name__, str(e))
+          "
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "بالا رو چک کن: هر تابعی که ❌ خورد یعنی TSETMC/TGJU از IP رنج GitHub Actions بلاکش کرده."
+          echo "اگه get_currency (TGJU) پاس شد ولی بقیه (TSETMC) فیل شدن، یعنی فقط TSETMC بلاکه - نتیجه‌ای که با finpy_tse هم قبلاً دیدیم."
