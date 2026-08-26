@@ -60,10 +60,10 @@ def get_data(name):
 def load_market_data():
 
     dollar = get_data("dollar")
-    derham = get_data("derham")
+    derham = get_data("dirham")
 
-    sekeh = get_data("sekeh")
-    rob = get_data("rob_sekeh")
+    sekeh = get_data("seke")
+    rob = get_data("rob-seke")
 
     data = pd.concat(
         [
