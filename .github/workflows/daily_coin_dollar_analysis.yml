@@ -7,13 +7,10 @@ on:
   workflow_dispatch:
 
 jobs:
-
   analysis:
-
     runs-on: ubuntu-latest
 
     steps:
-
       - name: Checkout
         uses: actions/checkout@v4
 
