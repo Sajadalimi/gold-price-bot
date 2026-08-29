@@ -223,28 +223,29 @@ class GoldPricePredictor:
             'State': state_predictions
         })
     def sarima_prediction(self, n_days=7):
-    """
-    Perform SARIMA prediction for gold price
-    :param n_days: Number of days to predict
-    :return: DataFrame with prediction results
-    """
-    # از .values استفاده می‌کنیم تا ایندکس تاریخ (که فرکانس مشخصی نداره) 
-    # باعث خطای "No supported index is available" نشه.
-    close_values = self.data['Close'].values
+        """
+        Perform SARIMA prediction for gold price
+        :param n_days: Number of days to predict
+        :return: DataFrame with prediction results
+        """
+        # از .values استفاده می‌کنیم تا ایندکس تاریخ (که فرکانس مشخصی نداره)
+        # باعث خطای "No supported index is available" نشه.
+        close_values = self.data['Close'].values
 
-    model = SARIMAX(close_values, order=(1, 1, 1), seasonal_order=(1, 1, 1, 5))
-    results = model.fit(disp=False)
+        model = SARIMAX(close_values, order=(1, 1, 1), seasonal_order=(1, 1, 1, 5))
+        results = model.fit(disp=False)
 
-    forecast_res = results.get_forecast(steps=n_days)
-    forecast = forecast_res.predicted_mean
-    conf_int = forecast_res.conf_int()
+        forecast_res = results.get_forecast(steps=n_days)
+        forecast = forecast_res.predicted_mean
+        conf_int = forecast_res.conf_int()
 
-    return pd.DataFrame({
-        'Date': [(datetime.now() + timedelta(days=i+1)).strftime('%Y-%m-%d') for i in range(n_days)],
-        'Predicted_Price': forecast,
-        'CI_Lower': conf_int[:, 0],
-        'CI_Upper': conf_int[:, 1]
-    })
+        return pd.DataFrame({
+            'Date': [(datetime.now() + timedelta(days=i+1)).strftime('%Y-%m-%d') for i in range(n_days)],
+            'Predicted_Price': forecast,
+            'CI_Lower': conf_int[:, 0],
+            'CI_Upper': conf_int[:, 1]
+        })
+
 
 
     def ensemble_prediction(self, n_days=7):
