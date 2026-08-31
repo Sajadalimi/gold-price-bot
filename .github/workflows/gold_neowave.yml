@@ -30,10 +30,14 @@ jobs:
         run: |
           pip install -r requirements.txt
 
+      - name: Create reports directory
+        run: |
+          mkdir -p reports
+
       - name: Run Gold NeoWave Agent
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.CHAT_ID }}
         run: |
           python main.py
 
