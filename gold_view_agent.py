@@ -29,6 +29,7 @@ first calibration, not a reverse-engineered match.
 import os
 import sys
 import datetime as dt
+import calendar
 import warnings
 
 import numpy as np
@@ -132,10 +133,24 @@ def pct_rank_last(series: pd.Series) -> float:
     return float((s < s.iloc[-1]).mean() * 100)
 
 
+def normalize_tnx(series: pd.Series) -> pd.Series:
+    """
+    Yahoo has, at different times, quoted ^TNX both as the raw yield
+    (e.g. 4.15) and as yield-times-10 (e.g. 41.5, the historical CBOE
+    convention). Detect which convention is currently in effect from the
+    median level rather than hard-coding a /10, so this doesn't silently
+    break again if the feed changes.
+    """
+    med = series.median()
+    if med > 20:  # only plausible if still using the x10 convention
+        return series / 10.0
+    return series
+
+
 def build_macro_features():
     gold = fetch_yf_series(TICKERS["gold"])
     dxy = fetch_yf_series(TICKERS["dxy"])
-    us10y = fetch_yf_series(TICKERS["us10y"]) / 10.0  # ^TNX quoted x10
+    us10y = normalize_tnx(fetch_yf_series(TICKERS["us10y"]))
     us2y = fetch_yf_series(TICKERS["us2y"])
     vix = fetch_yf_series(TICKERS["vix"])
 
@@ -237,47 +252,131 @@ def composite_view(macro, price_conf, fair_val, positioning):
 
 
 # ---------------------------------------------------------------------------
-# Simplified Fed rate-probability table (from Fed Funds futures)
+# Fed rate-probability table
 # ---------------------------------------------------------------------------
+# Methodology: the same "day-weighted stripping" approach CME FedWatch uses.
+#   - A given Fed Funds futures contract for month M settles at 100 - price,
+#     which equals the *average daily effective fed funds rate* for that
+#     whole month.
+#   - If a meeting falls on day D of month M (days_in_month = L days), the
+#     month's average blends the pre-meeting rate (R_prev, in effect for the
+#     first D-1 days) and the post-meeting rate (R_post, in effect for the
+#     remaining L-D+1 days):
+#         avg_M = ((D-1)*R_prev + (L-D+1)*R_post) / L
+#     Solve for R_post, and the implied move for that meeting is
+#     (R_post - R_prev), assumed to land in 25bp increments.
+#   - The result of one meeting becomes R_prev for the next (sequential
+#     stripping across meetings), so probabilities compound correctly.
+#   - Probability of a 25bp move = |implied_bps| / 25, clipped to [0,1];
+#     this is the standard single-step approximation (realistic as long as
+#     more than one hike/cut per meeting isn't in play, which matches the
+#     current environment).
+# Data risk: Yahoo's coverage of individual CME Fed Funds (ZQ) contract
+# months is inconsistent. Meetings without a fetchable contract are marked
+# "insufficient data" rather than guessed at.
+
+_MONTH_CODES = "FGHJKMNQUVXZ"  # CME futures month codes, Jan..Dec
+
+
+def _zq_symbol_candidates(year: int, month: int):
+    code = _MONTH_CODES[month - 1]
+    yy = str(year)[-2:]
+    return [f"ZQ{code}{yy}.CBT", f"ZQ{code}{yy}=F"]
+
+
+def fetch_zq_contract_price(year: int, month: int):
+    for sym in _zq_symbol_candidates(year, month):
+        try:
+            s = fetch_yf_series(sym, days=25)
+            if len(s):
+                return float(s.iloc[-1])
+        except Exception:
+            continue
+    return None
+
+
+def compute_meeting_probabilities(meeting_dates, eff_now: float):
+    results = []
+    r_prev = eff_now
+    for ds in meeting_dates:
+        d = dt.date.fromisoformat(ds)
+        price = fetch_zq_contract_price(d.year, d.month)
+        if price is None:
+            results.append({"date": ds, "status": "no_data"})
+            continue
+
+        avg_month = 100 - price
+        days_in_month = calendar.monthrange(d.year, d.month)[1]
+        day = d.day
+        remaining = days_in_month - day + 1
+        if remaining <= 0:
+            results.append({"date": ds, "status": "no_data"})
+            continue
+
+        r_post = (avg_month * days_in_month - (day - 1) * r_prev) / remaining
+        implied_bps = (r_post - r_prev) * 100
+        # sanity clip: single-meeting moves beyond +-50bps are almost always
+        # a data/contract-liquidity artifact, not a real market signal
+        implied_bps = float(np.clip(implied_bps, -50, 50))
+
+        move_prob = float(np.clip(abs(implied_bps) / 25.0, 0, 1))
+        if implied_bps > 3:
+            hike_prob, cut_prob, hold_prob = move_prob, 0.0, 1 - move_prob
+        elif implied_bps < -3:
+            hike_prob, cut_prob, hold_prob = 0.0, move_prob, 1 - move_prob
+        else:
+            hike_prob, cut_prob, hold_prob = 0.0, 0.0, 1.0
+
+        results.append({
+            "date": ds,
+            "status": "ok",
+            "implied_bps": round(implied_bps, 1),
+            "hold_pct": round(hold_prob * 100, 1),
+            "hike_pct": round(hike_prob * 100, 1),
+            "cut_pct": round(cut_prob * 100, 1),
+        })
+        r_prev = r_post  # cascade into next meeting's baseline
+    return results
+
 
 def build_rate_probability_table():
     try:
-        fut = fetch_yf_series(TICKERS["fedfunds_fut"])
-        implied_rate_now = 100 - float(fut.iloc[-1])
-    except Exception:
-        return []
-
-    try:
         eff_now = float(fetch_fred_series(FRED_SERIES["fedfunds_eff"]).iloc[-1])
     except Exception:
-        eff_now = implied_rate_now
+        return [], None
 
-    drift_bps = (implied_rate_now - eff_now) * 100  # rough cumulative drift signal
-
-    rows = []
     today = dt.date.today()
-    for i, ds in enumerate(FED_MEETING_DATES_2026_2027):
-        meeting = dt.date.fromisoformat(ds)
-        if meeting < today:
-            continue
-        # crude linear-in-time allocation of the observed futures drift
-        # across upcoming meetings -- illustrative, not a real term-structure model
-        weight = 1.0 / (i + 1)
-        implied_move_bps = drift_bps * weight
-        if implied_move_bps < -3:
-            probable = "کاهش نرخ (Cut)"
-        elif implied_move_bps > 3:
-            probable = "افزایش نرخ (Hike)"
-        else:
-            probable = "ثابت (Hold)"
-        rows.append({
-            "date": ds,
-            "implied_bps": round(implied_move_bps, 1),
-            "probable_move": probable,
-        })
-        if len(rows) >= 4:
-            break
-    return rows
+    upcoming = [d for d in FED_MEETING_DATES_2026_2027
+                if dt.date.fromisoformat(d) >= today][:4]
+    rows = compute_meeting_probabilities(upcoming, eff_now)
+    return rows, eff_now
+
+
+def rate_narrative(rows, eff_now):
+    """Plain-language Persian summary of what the futures curve is pricing."""
+    ok_rows = [r for r in rows if r.get("status") == "ok"]
+    if not ok_rows:
+        return "داده کافی از قراردادهای فیوچرز فدفاندز برای برآورد احتمالات در دسترس نبود."
+
+    total_bps = sum(r["implied_bps"] for r in ok_rows)
+    n = len(ok_rows)
+
+    if total_bps <= -12:
+        trend = f"بازار در مجموع حدود {abs(total_bps):.0f} واحد پایه کاهش نرخ در {n} جلسه پیش‌رو را قیمت‌گذاری کرده — یعنی روند غالب انتظارات، تسهیل پولی (کاهش نرخ) است."
+    elif total_bps >= 12:
+        trend = f"بازار در مجموع حدود {total_bps:.0f} واحد پایه افزایش نرخ در {n} جلسه پیش‌رو را قیمت‌گذاری کرده — یعنی روند غالب انتظارات، سخت‌گیری پولی (افزایش نرخ) است."
+    else:
+        trend = f"روی هم رفته، فیوچرزهای فدفاندز حرکت خالص چندانی (کمتر از {max(abs(total_bps),1):.0f} واحد پایه) در {n} جلسه پیش‌رو قیمت‌گذاری نکرده‌اند — یعنی بازار عمدتاً روی «ثابت ماندن نرخ» شرط بسته."
+
+    first = ok_rows[0]
+    if first["hold_pct"] >= 60:
+        first_line = f"محتمل‌ترین سناریو برای جلسه {first['date']}، ثابت ماندن نرخ است (احتمال ثبات ≈ {first['hold_pct']:.0f}٪)."
+    elif first["cut_pct"] > first["hike_pct"]:
+        first_line = f"برای جلسه {first['date']}، احتمال کاهش نرخ (≈ {first['cut_pct']:.0f}٪) بیشتر از افزایش (≈ {first['hike_pct']:.0f}٪) قیمت‌گذاری شده."
+    else:
+        first_line = f"برای جلسه {first['date']}، احتمال افزایش نرخ (≈ {first['hike_pct']:.0f}٪) بیشتر از کاهش (≈ {first['cut_pct']:.0f}٪) قیمت‌گذاری شده."
+
+    return f"{trend} {first_line}"
 
 
 # ---------------------------------------------------------------------------
@@ -290,7 +389,7 @@ def fmt_pct(x):
 
 def build_report(view_score, direction, conviction, regime,
                   macro, price_conf, fair_val, positioning,
-                  raw, rate_rows):
+                  raw, rate_rows, eff_now, narrative):
     today_str = dt.date.today().strftime("%Y-%m-%d")
 
     lines = []
@@ -318,10 +417,26 @@ def build_report(view_score, direction, conviction, regime,
 
     if rate_rows:
         lines.append("")
-        lines.append("<b>برآورد نرخ فدرال (جلسات پیش‌رو، تخمینی):</b>")
+        if eff_now is not None:
+            lines.append(f"<b>نرخ فعلی فدفاندز (مؤثر):</b> <code>{eff_now:.2f}%</code>")
+        lines.append("<b>احتمالات نرخ فدرال (جلسات پیش‌رو، بر اساس فیوچرز فدفاندز):</b>")
         for r in rate_rows:
-            lines.append(f"• {r['date']} — {r['probable_move']} (<code>{r['implied_bps']:+.1f} bps</code>)")
-        lines.append("<i>⚠️ این جدول از روی فیوچرز فدفاندز تخمین ساده زده شده و جایگزین CME FedWatch رسمی نیست.</i>")
+            if r.get("status") != "ok":
+                lines.append(f"• {r['date']} — داده کافی در دسترس نبود")
+                continue
+            lines.append(
+                f"• {r['date']}: ثابت <code>{r['hold_pct']:.0f}٪</code> | "
+                f"افزایش <code>{r['hike_pct']:.0f}٪</code> | "
+                f"کاهش <code>{r['cut_pct']:.0f}٪</code> "
+                f"(خالص حرکت ضمنی: <code>{r['implied_bps']:+.1f} bps</code>)"
+            )
+        lines.append("")
+        lines.append(f"📊 <b>جمع‌بندی به زبان ساده:</b> {narrative}")
+        lines.append(
+            "<i>⚠️ روش محاسبه مشابه منطق CME FedWatch است (stripping متوالی روی "
+            "قراردادهای فیوچرز فدفاندز ماهانه)، اما رسمی/دقیق CME نیست و به "
+            "پوشش داده Yahoo برای هر قرارداد وابسته است.</i>"
+        )
 
     lines.append("")
     lines.append("<i>تولید خودکار توسط SAINVEST_ | صرفاً جهت اطلاع‌رسانی، توصیه سرمایه‌گذاری نیست.</i>")
@@ -360,12 +475,13 @@ def main():
         macro, price_conf, fair_val, positioning
     )
 
-    rate_rows = build_rate_probability_table()
+    rate_rows, eff_now = build_rate_probability_table()
+    narrative = rate_narrative(rate_rows, eff_now)
 
     report = build_report(
         view_score, direction, conviction, regime,
         macro, price_conf, fair_val, positioning,
-        raw, rate_rows,
+        raw, rate_rows, eff_now, narrative,
     )
 
     print(report)  # visible in Actions logs for debugging
