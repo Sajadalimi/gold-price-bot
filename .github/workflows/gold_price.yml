@@ -2,12 +2,18 @@ name: Hormuz Risk Index to Telegram
 
 on:
   schedule:
-    - cron: "0 */2 * * *"  # هر ۲ ساعت
+    # قبلاً "0 */2" یعنی دقیقاً سر هر ساعت زوج، پرترافیک‌ترین لحظه صف GitHub Actions
+    - cron: "43 */2 * * *"
   workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   send-risk-index:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
