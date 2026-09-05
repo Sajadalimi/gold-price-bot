@@ -2,8 +2,12 @@ name: Bitcoin Weekly Report to Telegram
 
 on:
   schedule:
-    - cron: "30 5 * * 1"  # دوشنبه، 9:00 صبح تهران (UTC+3:30) = 05:30 UTC
+    - cron: "37 5 * * 1"  # دوشنبه، ~9:07 صبح تهران — دقیقه عمداً غیرگرد تا با سایر workflowها هم‌زمان نشه
   workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   send-report:
