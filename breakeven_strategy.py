@@ -1,8 +1,11 @@
--- coding: utf-8 --
+# -- coding: utf-8 --
 
-“””
-
+"""
 XAUUSD BACK TO BREAKEVEN STRATEGY AGENT
+
+Strategy:
+Back To Breakeven / Breakout Pullback
+...
 
 Strategy:
 Back To Breakeven / Breakout Pullback
