@@ -2,10 +2,14 @@ name: Gold Full Technical Analysis 4H to Telegram
 
 on:
   schedule:
-  - cron: "45 8 * * 1-5"   # 12:15 ظهر تهران، فقط دوشنبه تا جمعه
-  - cron: "30 14 * * 1-5"  # 18:00 عصر تهران، فقط دوشنبه تا جمعه
+  - cron: "53 8 * * 1-5"   # دقیقه جابجا شده تا با سایر workflowها تداخل نکنه
+  - cron: "41 14 * * 1-5"  # دقیقه جابجا شده تا با سایر workflowها تداخل نکنه
 
   workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   send-analysis:
