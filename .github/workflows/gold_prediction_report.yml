@@ -2,12 +2,18 @@ name: Gold Prediction Report to Telegram
 
 on:
   schedule:
-    - cron: "30 7 * * *"  # 11:00 صبح تهران = 07:30 UTC
+    # قبلاً 30 7 که دقیقاً با optimal_portfolio_agent.yml تداخل داشت
+    - cron: "22 7 * * *"
   workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   send-report:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
