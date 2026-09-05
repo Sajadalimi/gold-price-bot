@@ -2,8 +2,13 @@ name: Geopolitical Risk Index Daily to Telegram
 
 on:
   schedule:
-    - cron: "30 5 * * *"  # 9:00 صبح تهران (UTC+3:30) = 05:30 UTC
+    # قبلاً 30 5 که با tomato_price_daily.yml و (دوشنبه‌ها) bitcoin_weekly_report.yml تداخل داشت
+    - cron: "19 5 * * *"
   workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   send-report:
