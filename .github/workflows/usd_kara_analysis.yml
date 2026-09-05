@@ -2,12 +2,18 @@ name: USD Kara Ratio Analysis to Telegram
 
 on:
   schedule:
-    - cron: "30 6 * * *"  # 10:00 صبح تهران (UTC+3:30) = 06:30 UTC
+    # قبلاً 30 6 که دقیقاً با daily_coin_dollar_analysis.yml و gold_view_agent.yml تداخل داشت
+    - cron: "29 6 * * *"
   workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   send-analysis:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
