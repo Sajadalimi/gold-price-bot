@@ -2,13 +2,18 @@ name: Daily SP2L XAUUSD Bot
 
 on:
   schedule:
-    # این کرون جاب هر روز ساعت 02:00 بامداد به وقت جهانی (UTC) اجرا می‌شود
-    - cron: '0 2 * * *'
+    # دقیقه عمداً غیرگرد (نه :00) تا در ازدحام صف اجرای GitHub Actions گیر نکنه
+    - cron: '8 2 * * *'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   run-trading-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v3
