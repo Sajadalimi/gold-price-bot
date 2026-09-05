@@ -2,12 +2,17 @@ name: Gold Fundamental Price Chart to Telegram
 
 on:
   schedule:
-    - cron: "30 4 * * *"  # 8:00 صبح تهران (UTC+3:30) = 04:30 UTC
+    - cron: "14 4 * * *"
   workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   send-chart:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
