@@ -2,13 +2,19 @@ name: Daily Dollar and Coin Analysis
 
 on:
   schedule:
-    - cron: "30 6 * * *"
+    # قبلاً 30 6 که دقیقاً با gold_view_agent.yml و usd_kara_analysis.yml تداخل داشت
+    - cron: "17 6 * * *"
 
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   analysis:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout
