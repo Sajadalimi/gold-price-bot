@@ -2,8 +2,13 @@ name: USD Weekly Trend Analysis to Telegram
 
 on:
   schedule:
-    - cron: "30 8 * * 4"  # هر پنجشنبه ساعت ۱۲:۰۰ ظهر ایران (UTC+3:30) = 08:30 UTC
+    # قبلاً 30 8 که پنجشنبه‌ها با gold_technical_chart.yml تداخل داشت
+    - cron: "41 8 * * 4"
   workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   send-usd-trend-report:
