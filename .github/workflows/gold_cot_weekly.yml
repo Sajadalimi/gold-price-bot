@@ -2,8 +2,13 @@ name: Gold COT Weekly Analysis to Telegram
 
 on:
   schedule:
-    - cron: "30 6 * * 0"  # یکشنبه، 10:00 صبح تهران (UTC+3:30) = 06:30 UTC
+    # قبلاً 30 6 که دقیقاً با gold_cot_quant.yml و gold_etf_flows_weekly.yml تداخل داشت
+    - cron: "53 6 * * 0"
   workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   send-analysis:
