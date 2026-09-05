@@ -2,8 +2,13 @@ name: FEZAR USD Regression Analysis to Telegram
 
 on:
   schedule:
-    - cron: "0 8 * * *"  # 11:30 صبح تهران (UTC+3:30) = 08:00 UTC
+    # :00 پرترافیک‌ترین دقیقه در صف GitHub Actions است؛ جابجا شد
+    - cron: "9 8 * * *"
   workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   send-analysis:
