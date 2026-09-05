@@ -2,10 +2,13 @@ name: Moon Phase Gold Report
 
 on:
   schedule:
-    # 05:00 UTC = 08:30 Tehran time (Iran Standard Time, UTC+3:30)
-    # Runs every Sunday
-    - cron: "0 5 * * 0"
+    # :00 پرترافیک‌ترین دقیقه در صف GitHub Actions است؛ جابجا شد
+    - cron: "7 5 * * 0"
   workflow_dispatch: {}   # allows manual run from the Actions tab for testing
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   run-agent:
