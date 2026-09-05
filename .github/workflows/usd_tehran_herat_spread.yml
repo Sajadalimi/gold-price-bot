@@ -2,8 +2,13 @@ name: USD Tehran Herat Spread Analysis to Telegram
 
 on:
   schedule:
-    - cron: "0 9 */3 * *"  # هر ۳ روز، ساعت ۱۲:۳۰ ظهر تهران (UTC+3:30) = 09:00 UTC
+    # :00 پرترافیک‌ترین دقیقه در صف GitHub Actions است؛ جابجا شد
+    - cron: "11 9 */3 * *"
   workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   send-analysis:
