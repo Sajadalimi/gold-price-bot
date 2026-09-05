@@ -2,12 +2,18 @@ name: Gold Statistical Analysis to Telegram
 
 on:
   schedule:
-    - cron: "30 8 * * *"  # 12:00 ظهر ایران (UTC+3:30) = 08:30 UTC
+    # قبلاً 30 8 که پنجشنبه‌ها با usd_weekly_trend.yml تداخل داشت
+    - cron: "36 8 * * *"
   workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   send-analysis:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
