@@ -4,9 +4,13 @@ name: Weekly Copper Report
 
 on:
   schedule:
-    # Every Monday 06:00 UTC — adjust to your preferred day/time
-    - cron: "0 6 * * 1"
+    # دقیقه عمداً غیرگرد (نه :00) تا در ازدحام صف اجرای GitHub Actions گیر نکنه
+    - cron: "12 6 * * 1"
   workflow_dispatch: {}   # allows manual trigger from the Actions tab
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 permissions:
   contents: write   # required to let the workflow git-push the generated report
@@ -14,6 +18,7 @@ permissions:
 jobs:
   run-report:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
