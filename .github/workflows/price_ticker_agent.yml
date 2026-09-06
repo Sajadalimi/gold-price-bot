@@ -1,0 +1,28 @@
+name: Price Ticker (Every 2h, 10AM-8PM Tehran)
+
+on:
+  schedule:
+    # ساعات تهران: 10, 12, 14, 16, 18, 20 (UTC+3:30) => UTC: 06:30, 08:30, 10:30, 12:30, 14:30, 16:30
+    - cron: "30 6,8,10,12,14,16 * * *"
+  workflow_dispatch: {}
+
+jobs:
+  send-prices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run script
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python price_ticker_agent.py
