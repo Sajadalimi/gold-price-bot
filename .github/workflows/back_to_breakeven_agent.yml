@@ -1,0 +1,41 @@
+name: Back To Breakeven XAUUSD Daily Agent
+
+on:
+  schedule:
+    # 12:00 UTC = 08:00 New York (EDT, UTC-4) — runs after the NY session
+    # from the previous calendar day has fully closed. Adjust by 1h for EST.
+    - cron: "0 12 * * 2-6"   # سه‌شنبه تا شنبه UTC (چون سشن دوشنبه شب/سه‌شنبه صبح UTC می‌افتد)
+  workflow_dispatch: {}
+
+permissions:
+  contents: write   # لازم برای commit کردن CSV تاریخچه معاملات
+
+jobs:
+  run-agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install yfinance pandas numpy requests
+
+      - name: Run Back To Breakeven agent
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python back_to_breakeven_agent.py
+
+      - name: Commit updated trade log
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add data/btb_trade_log.csv || true
+          git diff --cached --quiet || git commit -m "chore: update BTB trade log [skip ci]"
+          git push || true
