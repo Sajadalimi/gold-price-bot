@@ -1,0 +1,36 @@
+name: USD Comprehensive Daily Agent
+
+on:
+  schedule:
+    # 06:52 UTC = 10:22 Tehran (UTC+3:30) — off-round minute, not shared
+    # with any other workflow in this repo (avoids GitHub Actions cron
+    # queue collisions).
+    - cron: "52 6 * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: usd-comprehensive-daily
+  cancel-in-progress: false
+
+jobs:
+  run-agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install algotik-tse numpy pandas requests scipy statsmodels matplotlib arch
+
+      - name: Run USD comprehensive daily agent
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python usd_comprehensive_daily_agent.py
