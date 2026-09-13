@@ -205,10 +205,99 @@ def classify_z(z: float):
 # ============================================================
 
 def gradient_and_acceleration(weekly: pd.DataFrame, window=GRADIENT_WINDOW_WEEKS):
+    """
+    گرادیان = شیب لگاریتمی قیمت در «window» هفته‌ی اخیر: یعنی قیمت طی این
+    بازه به‌طور میانگین هر هفته چند درصد (پیوسته/لگاریتمی) تغییر کرده.
+    برخلاف رگرسیون بلندمدت (که کل تاریخچه را یک‌جا خلاصه می‌کند)، این یک
+    شاخص «رولینگ» و کوتاه‌مدت است، پس با تغییر رژیم بازار (شتاب گرفتن یا
+    فروکش کردن رشد) نسبتاً سریع واکنش نشان می‌دهد.
+
+    شتاب (Acceleration) = تغییر خودِ گرادیان هفته به هفته: مثبت یعنی
+    مومنتوم صعودی در حال تقویت (یا مومنتوم نزولی در حال تضعیف)، منفی یعنی
+    برعکس.
+    """
     log_p = weekly["LogClose"]
     gradient = (log_p - log_p.shift(window)) / window
     accel = gradient.diff()
     return gradient, accel
+
+
+def interpret_gradient(gradient: pd.Series, accel: pd.Series, current_price: float):
+    """
+    گرادیان فعلی را به زبان قابل‌فهم (نرخ هفتگی/ماهانه/سالانه) تبدیل می‌کند،
+    شدت و جهت مومنتوم را طبقه‌بندی می‌کند، رتبه صدکی آن را نسبت به کل
+    تاریخچه گرادیان محاسبه می‌کند (یعنی این سرعتِ رشد/افت چقدر نسبت به
+    گذشته غیرعادی است)، و بر پایه تداوم فرضیِ همین گرادیان، سه پیش‌بینی
+    برون‌یابی‌شده (۱ / ۳ / ۶ ماه آینده) می‌سازد.
+
+    مهم: این یک برون‌یابی خطیِ ساده روی گرادیان فعلی است، نه یک مدل
+    پیش‌بینی مستقل — فرض می‌کند سرعت فعلیِ تغییر قیمت بدون تغییر رژیم
+    ادامه پیدا کند، که در بازار دلار ایران با شوک‌های سیاسی/تحریمی فرض
+    محکمی نیست.
+    """
+    g_series = gradient.dropna()
+    if g_series.empty:
+        return None
+
+    g = float(g_series.iloc[-1])
+    a = float(accel.dropna().iloc[-1]) if not accel.dropna().empty else 0.0
+
+    weekly_pct = (np.exp(g) - 1) * 100
+    monthly_pct = (np.exp(g * (52 / 12)) - 1) * 100
+    annual_pct = (np.exp(g * 52) - 1) * 100
+
+    percentile_rank = float((g_series < g).mean() * 100)
+
+    abs_annual = abs(annual_pct)
+    if abs_annual < 10:
+        strength = "ملایم"
+    elif abs_annual < 30:
+        strength = "متوسط"
+    elif abs_annual < 60:
+        strength = "قوی"
+    else:
+        strength = "بسیار قوی / شتابان"
+
+    if g > 0.0005:
+        direction = "صعودی"
+        emoji = "🔺"
+    elif g < -0.0005:
+        direction = "نزولی"
+        emoji = "🔻"
+    else:
+        direction = "خنثی/رنج"
+        emoji = "➖"
+
+    if a > 0.0002:
+        accel_note = "مومنتوم در حال تقویت است (شتاب مثبت)" if g >= 0 else "روند نزولی در حال کند شدن است (شتاب مثبت روی گرادیان منفی)"
+    elif a < -0.0002:
+        accel_note = "مومنتوم در حال تضعیف است (شتاب منفی)" if g >= 0 else "روند نزولی در حال تشدید است (شتاب منفی روی گرادیان منفی)"
+    else:
+        accel_note = "شتاب محسوسی وجود ندارد؛ سرعت روند فعلی نسبتاً پایدار است"
+
+    horizons_days = {"۱ ماه": 30, "۳ ماه": 90, "۶ ماه": 180}
+    projections = {}
+    for label, days in horizons_days.items():
+        weeks = days / 7
+        proj_price = current_price * np.exp(g * weeks)
+        projections[label] = {
+            "price": float(proj_price),
+            "change_pct": float((proj_price - current_price) / current_price * 100),
+        }
+
+    return {
+        "gradient": g,
+        "acceleration": a,
+        "weekly_pct": weekly_pct,
+        "monthly_pct": monthly_pct,
+        "annual_pct": annual_pct,
+        "percentile_rank": percentile_rank,
+        "strength": strength,
+        "direction": direction,
+        "emoji": emoji,
+        "accel_note": accel_note,
+        "projections": projections,
+    }
 
 
 def garch_volatility(weekly_log_returns: pd.Series):
