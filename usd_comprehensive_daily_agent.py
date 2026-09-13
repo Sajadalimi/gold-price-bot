@@ -546,14 +546,37 @@ def build_full_report(daily, weekly, trend_df, future_df, trend_stats,
 
     # 2) Momentum
     lines.append("")
-    lines.append("2️⃣ <b>مومنتوم کوتاه‌مدت</b>")
-    if not gradient.dropna().empty:
-        g = gradient.dropna().iloc[-1]
-        a = accel.dropna().iloc[-1] if not accel.dropna().empty else 0.0
-        lines.append(f"گرادیان لگاریتمی {GRADIENT_WINDOW_WEEKS} هفته‌ای: {g:+.5f} در هفته")
-        lines.append(f"شتاب گرادیان: {a:+.5f}")
-        proj_180 = price * np.exp(g * (FORECAST_HORIZON_DAYS / 7))
-        lines.append(f"برون‌یابی ساده بر پایه گرادیان فعلی (۶ ماه): {fmt_toman(proj_180)} تومان")
+    lines.append("2️⃣ <b>مومنتوم کوتاه‌مدت (گرادیان)</b>")
+    grad_info = interpret_gradient(gradient, accel, price)
+    if grad_info is not None:
+        lines.append(
+            f"<i>گرادیان چیست:</i> شیب لگاریتمی قیمت در {GRADIENT_WINDOW_WEEKS} هفته‌ی اخیر — "
+            "یعنی با چه سرعتی و در چه جهتی قیمت اخیراً حرکت کرده (شاخصی کوتاه‌مدت و رولینگ، "
+            "برخلاف خط روند بلندمدت بخش ۱ که کل تاریخچه را خلاصه می‌کند)."
+        )
+        lines.append(
+            f"{grad_info['emoji']} جهت: <b>{grad_info['direction']}</b> | "
+            f"شدت مومنتوم: <b>{grad_info['strength']}</b>"
+        )
+        lines.append(
+            f"نرخ ضمنی: هفتگی {fmt_pct(grad_info['weekly_pct'])} | "
+            f"ماهانه {fmt_pct(grad_info['monthly_pct'])} | "
+            f"سالانه‌شده {fmt_pct(grad_info['annual_pct'])}"
+        )
+        lines.append(
+            f"رتبه صدکی این گرادیان نسبت به کل تاریخچه: {grad_info['percentile_rank']:.0f}٪ "
+            "(یعنی سرعت فعلی تغییر قیمت از این درصد از کل دوره‌های تاریخی، کندتر بوده)"
+        )
+        lines.append(f"شتاب: {grad_info['accel_note']} (مقدار شتاب: {grad_info['acceleration']:+.5f})")
+        lines.append("")
+        lines.append("📈 <u>پیش‌بینی بر پایه تداوم فرضیِ همین گرادیان</u> (برون‌یابی ساده، نه مدل مستقل):")
+        for label, proj in grad_info["projections"].items():
+            lines.append(f"  • {label}: {fmt_toman(proj['price'])} تومان ({fmt_pct(proj['change_pct'])})")
+        lines.append(
+            "⚠️ این پیش‌بینی فرض می‌کند سرعت فعلی روند بدون تغییر رژیم ادامه یابد؛ "
+            "با هر شوک سیاسی/تحریمی/ارزی می‌تواند سریع بی‌اعتبار شود — برای دید احتمالاتی‌تر "
+            "به بخش‌های ۳ تا ۵ (مونت‌کارلو، مارکوف، بک‌تست آنالوگ) مراجعه کنید."
+        )
     else:
         lines.append("داده کافی برای محاسبه گرادیان وجود ندارد.")
 
