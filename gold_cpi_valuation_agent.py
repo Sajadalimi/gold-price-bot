@@ -10,7 +10,9 @@ SAINVEST_ | Gold / CPI Real Valuation Agent  (نسبت اسمی به حقیقی 
     (Real Gold Valuation, Log Scale ± σ) نشان داده شده بود.
 
 این نسخه نسبت به نمودار ساده مرجع، این‌ها را اضافه می‌کند:
-    1) Z-score و رتبه صدکی نسبت به کل تاریخچه (۱۹۶۸ به بعد، از FRED)
+    1) Z-score و رتبه صدکی نسبت به کل تاریخچه در دسترس (قیمت طلا از yfinance
+       با عمق تاریخی ~۲۰۰۰ به بعد، CPI از FRED با عمق تاریخی ۱۹۴۷ به بعد —
+       بازه مشترک همان بازه قیمت طلاست)
     2) Z-score «بدون نگاه به آینده» (no-lookahead, expanding+shift(1))
        برای بک‌تست معتبر بدون Look-ahead Bias
     3) آزمون ایستایی ADF روی residual لگاریتمی نسبت
@@ -28,12 +30,13 @@ SAINVEST_ | Gold / CPI Real Valuation Agent  (نسبت اسمی به حقیقی 
        (BOT_TOKEN / CHAT_ID)
 
 منبع داده (کاملاً رایگان، بدون کلید API):
-    - قیمت طلا (Gold Fixing, PM, USD/oz):  FRED series GOLDPMGBD228NLBM
-      (fallback: GOLDAMGBD228NLBM) — روزانه از ۱۹۶۸
+    - قیمت طلا (USD/oz): yfinance — تیکر اصلی GC=F (فیوچرز کامکس، از ~۲۰۰۰)
+      با فال‌بک به XAUUSD=X. توجه: سری‌های قدیمی LBMA Gold Fixing در FRED
+      (GOLDAMGBD228NLBM / GOLDPMGBD228NLBM) به‌خاطر تغییر مجوز ICE Benchmark
+      Administration دیگر در دسترس نیستند (404) و به همین دلیل کنار گذاشته
+      شدند.
     - CPI آمریکا (All Urban Consumers, SA): FRED series CPIAUCSL — ماهانه از ۱۹۴۷
-
-هر دو را می‌شود مستقیم با pd.read_csv از fredgraph.csv گرفت، دقیقاً
-همان روشی که در gold_view_agent.py این ریپو استفاده شده.
+      (مستقیم با pd.read_csv از fredgraph.csv، همان روش gold_view_agent.py)
 """
 
 import os
@@ -44,6 +47,7 @@ import datetime as dt
 import numpy as np
 import pandas as pd
 import requests
+import yfinance as yf
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -59,10 +63,10 @@ warnings.filterwarnings("ignore")
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 
-FRED_GOLD_CANDIDATES = ["GOLDPMGBD228NLBM", "GOLDAMGBD228NLBM"]  # PM fixing, fallback AM fixing
+GOLD_TICKER_CANDIDATES = ["GC=F", "XAUUSD=X"]  # هر دو $/oz هستند (بر خلاف GLD که مقیاسش فرق دارد)
 FRED_CPI_SERIES = "CPIAUCSL"  # CPI-U, seasonally adjusted, 1982-84=100
 
-MIN_HISTORY_YEARS = 20          # حداقل تاریخچه لازم برای مدل معتبر
+MIN_HISTORY_YEARS = 15          # حداقل تاریخچه لازم برای مدل معتبر (yfinance از ~۲۰۰۰ داده دارد)
 Z_ANALOG_TOLERANCE = 0.35       # تشابه Z برای شمردن یک ماه به‌عنوان "آنالوگ تاریخی"
 MIN_ANALOG_SAMPLES = 8
 FORWARD_HORIZONS_MONTHS = {"۶ ماه": 6, "۱۲ ماه": 12, "۲۴ ماه": 24, "۳۶ ماه": 36}
@@ -88,16 +92,24 @@ def fetch_fred_series(series_id: str) -> pd.Series:
 
 def fetch_gold_daily() -> pd.Series:
     last_err = None
-    for sid in FRED_GOLD_CANDIDATES:
+    for ticker in GOLD_TICKER_CANDIDATES:
         try:
-            s = fetch_fred_series(sid)
+            df = yf.download(ticker, period="max", interval="1d", auto_adjust=True, progress=False)
+            if df is None or df.empty:
+                continue
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.get_level_values(0)
+            s = df["Close"].dropna()
+            if getattr(s.index, "tz", None) is not None:
+                s.index = s.index.tz_localize(None)
+            s.index = pd.to_datetime(s.index).normalize()
             if len(s) > 500:
-                print(f"Gold price series: using {sid} ({len(s)} rows)")
+                print(f"Gold price series: using {ticker} ({len(s)} rows, {s.index.min().date()} -> {s.index.max().date()})")
                 return s
         except Exception as e:
             last_err = e
             continue
-    raise RuntimeError(f"Could not fetch gold price from FRED: {last_err}")
+    raise RuntimeError(f"Could not fetch gold price from yfinance: {last_err}")
 
 
 def build_monthly_ratio() -> pd.DataFrame:
