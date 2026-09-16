@@ -1,0 +1,34 @@
+name: Daily Allocation Product (Gold18/USD/FixedIncome)
+
+on:
+  schedule:
+    # 06:50 UTC = 10:20 Tehran (UTC+3:30) — unique non-round minute, after
+    # gold18 (07:15) & usd (06:45) agents so it doesn't collide with them
+    - cron: "50 6 * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: daily-allocation-agent
+  cancel-in-progress: true
+
+jobs:
+  send-allocation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install numpy pandas requests
+
+      - name: Run script
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          NAVASAN_API_KEY: ${{ secrets.NAVASAN_API_KEY }}
+        run: python daily_allocation_agent.py
