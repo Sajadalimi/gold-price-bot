@@ -136,7 +136,8 @@ def cm_timeseries(metrics, start=DATA_START):
     rows, next_url = [], None
     while True:
         r = requests.get(next_url or url, params=None if next_url else params, timeout=90)
-        r.raise_for_status()
+        if r.status_code != 200:
+            raise RuntimeError(f"Coin Metrics HTTP {r.status_code} for {metrics}: {r.text[:200]}")
         j = r.json()
         rows.extend(j.get("data", []))
         next_url = j.get("next_page_url")
@@ -151,9 +152,47 @@ def cm_timeseries(metrics, start=DATA_START):
     return df[~df.index.duplicated(keep="last")].sort_index()
 
 
+def cm_metric(name):
+    """One community metric as a Series, or None if unavailable (403 = paid metric)."""
+    try:
+        s = cm_timeseries([name])[name].dropna()
+        print(f"  {name}: OK ({len(s)} days)")
+        return s
+    except Exception as e:
+        print(f"  {name}: unavailable -> {e}")
+        return None
+
+
 def fetch_core():
-    print("Fetching price / realized cap / supply from Coin Metrics...")
-    return cm_timeseries(["PriceUSD", "CapRealUSD", "CapMrktCurUSD", "SplyCur"])
+    """PriceUSD / CapMrktCurUSD / CapRealUSD / SplyCur from the community API.
+    CapRealUSD (and sometimes SplyCur) can be paid-only, so they are rebuilt from
+    identities when missing:
+        realized cap = market cap / MVRV        (CapMVRVCur is community)
+        supply       = market cap / price
+    """
+    print("Fetching price / market cap / MVRV / supply from Coin Metrics...")
+    price = cm_metric("PriceUSD")
+    capm = cm_metric("CapMrktCurUSD")
+    capr = cm_metric("CapRealUSD")
+    mvrv = cm_metric("CapMVRVCur")
+    supply = cm_metric("SplyCur")
+
+    if capr is None and capm is not None and mvrv is not None:
+        capr = (capm / mvrv).dropna()
+        print("  CapRealUSD rebuilt as CapMrktCurUSD / CapMVRVCur")
+    if supply is None and capm is not None and price is not None:
+        supply = (capm / price).dropna()
+        print("  SplyCur rebuilt as CapMrktCurUSD / PriceUSD")
+    if capm is None and price is not None and supply is not None:
+        capm = (price * supply).dropna()
+
+    missing = [n for n, v in (("PriceUSD", price), ("CapMrktCurUSD", capm),
+                              ("CapRealUSD", capr), ("SplyCur", supply)) if v is None]
+    if missing:
+        raise RuntimeError(f"Could not obtain required series from Coin Metrics: {missing}")
+
+    return pd.DataFrame({"PriceUSD": price, "CapMrktCurUSD": capm,
+                         "CapRealUSD": capr, "SplyCur": supply})
 
 
 def fetch_hashrate_th():
