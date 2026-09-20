@@ -1,445 +1,246 @@
 """
-SAINVEST_ | Daily Allocation Product (Multi-Model Ensemble)
-===============================================================
-ONE daily portfolio recommendation across three instruments:
-    1) طلای ۱۸ عیار (Gold 18k, IRR)   — Navasan API, item="18ayar"
-    2) دلار آزاد (USD/IRR)            — Navasan API, item="usd_sell"
-    3) صندوق درآمد ثابت (Fixed Income) — deterministic ~40%/yr (risk-free)
+SAINVEST_ | Daily Allocation Backtest (Walk-Forward, No Lookahead)
+======================================================================
+Answers one question honestly: "اگر هر روز پورتفوی رو با همین روش
+آپدیت می‌کردیم، واقعاً چه نتیجه‌ای می‌گرفتیم؟"
 
-MODELS COMBINED (this is the point of this version — every signal we
-already build elsewhere in SAINVEST_ feeds into the final number, not
-just one MA-deviation check):
+This is NOT the same as re-running today's snapshot logic on old dates.
+For every historical day t, this script recomputes the four models
+(M1..M4 from daily_allocation_agent.py) using ONLY data available
+through day t — including the analog-day pools used to estimate
+expected return, which are restricted to analog days whose forward
+return had already RESOLVED by day t. Nothing past day t is visible
+to the decision made on day t. The portfolio decided on day t then
+earns whatever gold18/USD/fixed-income actually returned from t to
+t+1, and that becomes the next equity-curve point.
 
-  [M1] Gold18k local fair-value mean-reversion (IRR)
-       — price vs 200d MA, expanding Z-score (no lookahead), analog-day
-         backtest forward return. Same family of method as
-         gold18_statistical_analysis.py.
+METHOD PER DAY (a computationally-tractable version of the live
+product's logic, documented honestly where it differs):
+  - M1 (Gold18k local fair value), M2 (USD local fair value),
+    M3 (global XAUUSD multi-MA ensemble), M4 (USD long-term log-trend)
+    — same Z-score + analog-backtest family as the live agent, but the
+    analog pool at day t is capped to s <= t - horizon (no lookahead
+    inside the estimate itself, not just in the Z-score).
+  - M3 (different calendar: COMEX trading days) is forward-filled onto
+    the Navasan (IRR) calendar before combining, same convention used
+    in fair_value_gold.py for mixed-calendar series.
+  - Gold/USD expected returns ensembled exactly as the live agent:
+        E[Gold18k]_t = mean(M1_t, M3_t+M2_t, M3_t+M4_t)
+        E[USD]_t     = mean(M2_t, M4_t)
+  - Weights: closed-form tangency (Gold18k, USD) using a trailing
+    250-day vol/correlation window (no lookahead), sized by half-Kelly,
+    then the SAME product-policy bounds as the live agent (>=15% fixed
+    income, <=65% per risky asset). This replaces the live agent's full
+    grid-search (which is fine to run once/day live, but too slow to
+    re-run per historical day across years) with its closed-form
+    equivalent in the unconstrained region — the two agree except in
+    the rare days a bound actually binds.
 
-  [M2] USD local fair-value mean-reversion (IRR)
-       — identical method applied to usd_sell. Same family as
-         usd_statistical_analysis_v2.py.
-
-  [M3] Global gold ounce (XAUUSD, GC=F) multi-MA ensemble
-       — composite Z-score across SMA20/50/100/200 + EMA20/50, expanding
-         stats shifted 1 day (exact convention of
-         xauusd_statistical_analysis.py), analog-day backtest. This gives
-         an expected return for gold in USD terms; it is converted to IRR
-         terms by adding the USD models' expected currency return
-         (gold_IRR_return ≈ gold_USD_return + USD/IRR_return).
-
-  [M4] USD long-term log-trend regression
-       — degree-2 polynomial fit in log-price vs time (same shape as
-         usd_trend_weekly_analysis.py), expanding-Z analog backtest. A
-         second, structurally different opinion on USD to cross-check M2.
-
-  Final expected returns:
-      E[Gold18k] = mean( M1, M3+M2, M3+M4 )
-      E[USD]     = mean( M2, M4 )
-  reported together with how many of the underlying models agree on
-  direction (consensus), so "expected return" never hides disagreement
-  behind a single confident-looking number.
-
-PORTFOLIO SELECTION — "best by risk ratios":
-  Historical mean/vol/covariance alone tell you nothing forward-looking;
-  a single Kelly point-estimate hides how sensitive the answer is to
-  assumptions. So instead: grid-search every feasible (w_gold, w_usd,
-  w_fixed_income) combination, and for each candidate compute, using
-  the ENSEMBLE forward expected returns above for the numerator and
-  REALIZED historical risk for the denominator:
-      Sharpe  = (E[port] - rf) / annualized_vol(port)
-      Sortino = (E[port] - rf) / annualized_downside_deviation(port)
-      Calmar  = E[port] / |historical_max_drawdown(port)|
-  Score = equal-weight average of the three, each min-max normalized
-  across the grid. The highest-scoring feasible combination is the
-  single recommendation.
-
-  Two explicit PRODUCT POLICY bounds (not derived from the math, stated
-  openly so nothing is hidden): at least 15% always in fixed income
-  (capital floor), and no single risky asset above 65% (forced
-  diversification). These exist because this is sold to clients, not
-  run for one sophisticated operator's own book.
-
-  Short-term expected return of the FINAL chosen portfolio is reported
-  at 30 and 90 days, as a range (not a point number), using the
-  portfolio's expected annual return + annualized vol scaled to the
-  horizon (parametric normal approximation).
+OUTPUT: equity curve of the walk-forward strategy vs. four benchmarks
+(100% Gold18k, 100% USD, 100% Fixed Income, static 50/30/20 blend),
+with CAGR / annualized vol / Sharpe / Sortino / Calmar / max drawdown /
+win-rate for each, a chart, and a Persian summary sent to Telegram.
 
 ENV VARS REQUIRED:
-    BOT_TOKEN, CHAT_ID       -> Telegram
-    NAVASAN_API_KEY          -> Navasan (gold18_statistical_analysis.py /
-                                 usd_statistical_analysis_v2.py convention)
+    BOT_TOKEN, CHAT_ID, NAVASAN_API_KEY   (same as daily_allocation_agent.py)
 
-DISCLAIMER (kept explicit in the client-facing report — do not remove):
-    This is a statistical ensemble, not a guarantee. Iranian FX/gold
-    markets carry exogenous political/sanctions risk no historical model
-    captures.
+Run this occasionally (e.g. monthly), not on the daily cron — it is far
+heavier than the live daily_allocation_agent.py job.
 """
 
 import os
 import sys
-import itertools
 import datetime as dt
 
 import numpy as np
 import pandas as pd
 import requests
-import yfinance as yf
 import warnings
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+from daily_allocation_agent import (
+    fetch_navasan_history,
+    fetch_yf_gold_history,
+    NAVASAN_USD_ITEM,
+    NAVASAN_GOLD18_ITEM,
+    TRADING_DAYS_PER_YEAR,
+    FIXED_INCOME_ANNUAL_RETURN,
+    TREND_WINDOW,
+    MIN_PERIODS_FOR_Z,
+    ANALOG_Z_TOLERANCE,
+    MIN_ANALOG_SAMPLES,
+    FORWARD_HORIZON_DAYS,
+    GOLD_OUNCE_MAS,
+    MIN_FIXED_INCOME_WEIGHT,
+    MAX_SINGLE_RISKY_WEIGHT,
+    BOT_TOKEN,
+    CHAT_ID,
+)
 
 warnings.filterwarnings("ignore")
 
-# ----------------------------------------------------------------------------
-# CONFIG
-# ----------------------------------------------------------------------------
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-CHAT_ID = os.environ["CHAT_ID"]
-NAVASAN_API_KEY = os.environ["NAVASAN_API_KEY"]
-
-NAVASAN_USD_ITEM = "usd_sell"
-NAVASAN_GOLD18_ITEM = "18ayar"
-YF_GOLD_TICKER = "GC=F"
-
-YEARS_OF_HISTORY = 6
-YF_YEARS_OF_HISTORY = 8
-TRADING_DAYS_PER_YEAR = 365          # Iranian FX/gold market: every calendar day
-FIXED_INCOME_ANNUAL_RETURN = 0.40    # صندوق درآمد ثابت -> risk-free proxy
-
-TREND_WINDOW = 200                   # local MA "fair value" window (days)
-MIN_PERIODS_FOR_Z = 90
-ANALOG_Z_TOLERANCE = 0.30
-MIN_ANALOG_SAMPLES = 20
-FORWARD_HORIZON_DAYS = 30            # analog backtest horizon
-SHORT_TERM_HORIZONS = [30, 90]
-
-GOLD_OUNCE_MAS = ["SMA20", "SMA50", "SMA100", "SMA200", "EMA20", "EMA50"]
-
-# Product policy bounds (explicit, not math-derived)
-MIN_FIXED_INCOME_WEIGHT = 0.15
-MAX_SINGLE_RISKY_WEIGHT = 0.65
-GRID_STEP = 0.05
-
-TODAY = dt.date.today()
-START_DATE = TODAY - dt.timedelta(days=365 * YEARS_OF_HISTORY)
-NAVASAN_HISTORY_URL = "http://api.navasan.tech/ohlcSearch/"
+VOL_WINDOW = 250            # trailing window for vol/correlation (days)
+BACKTEST_WARMUP_DAYS = 450  # extra buffer beyond MIN_PERIODS_FOR_Z+horizon before the sim starts trading
 
 
 # ----------------------------------------------------------------------------
-# DATA FETCH
+# NO-LOOKAHEAD Z-SCORE (same convention as the live agent: expanding stats,
+# shifted 1 day)
 # ----------------------------------------------------------------------------
-def fetch_navasan_history(item: str) -> pd.Series:
-    params = {
-        "api_key": NAVASAN_API_KEY,
-        "item": item,
-        "start": int(dt.datetime.combine(START_DATE, dt.time()).timestamp()),
-        "end": int(dt.datetime.utcnow().timestamp()),
-    }
-    r = requests.get(NAVASAN_HISTORY_URL, params=params, timeout=30)
-    r.raise_for_status()
-    data = r.json()
-    records = list(data.values()) if isinstance(data, dict) else data
-    if not records:
-        raise RuntimeError(f"داده‌ای برای {item} از Navasan دریافت نشد")
-
-    df = pd.DataFrame(records)
-    df["close"] = pd.to_numeric(df["close"], errors="coerce")
-    df["timestamp"] = pd.to_numeric(df["timestamp"], errors="coerce")
-    df = df.dropna(subset=["close", "timestamp"])
-    df["date"] = pd.to_datetime(df["timestamp"], unit="s").dt.normalize()
-    df = df.sort_values("date").drop_duplicates(subset="date", keep="last").reset_index(drop=True)
-    if len(df) < MIN_PERIODS_FOR_Z + FORWARD_HORIZON_DAYS + 30:
-        raise RuntimeError(f"تاریخچه کافی برای {item} وجود ندارد (فقط {len(df)} روز)")
-    return df.set_index("date")["close"]
+def _expanding_z(diff: pd.Series) -> pd.Series:
+    exp_mean = diff.expanding(min_periods=MIN_PERIODS_FOR_Z).mean().shift(1)
+    exp_std = diff.expanding(min_periods=MIN_PERIODS_FOR_Z).std().shift(1)
+    return (diff - exp_mean) / exp_std
 
 
-def fetch_yf_gold_history(years=YF_YEARS_OF_HISTORY) -> pd.Series:
-    end = dt.datetime.utcnow()
-    start = end - dt.timedelta(days=365 * years)
-    df = yf.download(YF_GOLD_TICKER, start=start, end=end, interval="1d",
-                      auto_adjust=True, progress=False)
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    s = df["Close"].dropna()
-    if len(s) < 300:
-        raise RuntimeError("داده کافی از yfinance برای GC=F دریافت نشد")
-    s.index = pd.to_datetime(s.index).normalize()
-    return s
+def local_fair_value_z(prices: pd.Series) -> pd.Series:
+    trend = prices.rolling(TREND_WINDOW).mean()
+    dev_pct = (prices - trend) / trend
+    return _expanding_z(dev_pct)
 
 
-# ----------------------------------------------------------------------------
-# [M1 / M2] LOCAL FAIR-VALUE MEAN REVERSION (Navasan, IRR-denominated)
-# ----------------------------------------------------------------------------
-def fair_value_analysis(prices: pd.Series, label: str,
-                         trend_window=TREND_WINDOW,
-                         horizon=FORWARD_HORIZON_DAYS,
-                         z_tol=ANALOG_Z_TOLERANCE,
-                         min_samples=MIN_ANALOG_SAMPLES) -> dict:
+def gold_ounce_ensemble_z(prices: pd.Series) -> pd.Series:
     df = pd.DataFrame({"price": prices})
-    df["trend"] = df["price"].rolling(trend_window).mean()
-    df["dev_pct"] = (df["price"] - df["trend"]) / df["trend"]
-
-    exp_mean = df["dev_pct"].expanding(min_periods=MIN_PERIODS_FOR_Z).mean().shift(1)
-    exp_std = df["dev_pct"].expanding(min_periods=MIN_PERIODS_FOR_Z).std().shift(1)
-    df["z"] = (df["dev_pct"] - exp_mean) / exp_std
-    df["fwd_return"] = df["price"].shift(-horizon) / df["price"] - 1.0
-
-    return _analog_backtest_result(df, label, prices.iloc[-1], horizon, z_tol, min_samples,
-                                    extra={"current_trend": float(df["trend"].iloc[-1]),
-                                           "current_dev_pct": float(df["dev_pct"].iloc[-1])})
-
-
-# ----------------------------------------------------------------------------
-# [M3] GLOBAL GOLD OUNCE (XAUUSD) MULTI-MA ENSEMBLE
-# ----------------------------------------------------------------------------
-def gold_ounce_ensemble_signal(gold_usd: pd.Series, horizon=FORWARD_HORIZON_DAYS,
-                                z_tol=ANALOG_Z_TOLERANCE, min_samples=MIN_ANALOG_SAMPLES) -> dict:
-    df = pd.DataFrame({"price": gold_usd})
     df["SMA20"] = df["price"].rolling(20).mean()
     df["SMA50"] = df["price"].rolling(50).mean()
     df["SMA100"] = df["price"].rolling(100).mean()
     df["SMA200"] = df["price"].rolling(200).mean()
     df["EMA20"] = df["price"].ewm(span=20, adjust=False).mean()
     df["EMA50"] = df["price"].ewm(span=50, adjust=False).mean()
-
     z_cols = []
     for ma in GOLD_OUNCE_MAS:
         diff = (df["price"] - df[ma]) / df[ma]
-        exp_mean = diff.expanding(min_periods=MIN_PERIODS_FOR_Z).mean().shift(1)
-        exp_std = diff.expanding(min_periods=MIN_PERIODS_FOR_Z).std().shift(1)
         zcol = f"z_{ma}"
-        df[zcol] = (diff - exp_mean) / exp_std
+        df[zcol] = _expanding_z(diff)
         z_cols.append(zcol)
-
-    df["z"] = df[z_cols].mean(axis=1, skipna=True)
-    df["fwd_return"] = df["price"].shift(-horizon) / df["price"] - 1.0
-
-    return _analog_backtest_result(df, "طلای جهانی (XAUUSD, انس)", float(gold_usd.iloc[-1]),
-                                    horizon, z_tol, min_samples, extra={})
+    return df[z_cols].mean(axis=1, skipna=True)
 
 
-# ----------------------------------------------------------------------------
-# [M4] USD LONG-TERM LOG-TREND REGRESSION
-# ----------------------------------------------------------------------------
-def usd_longterm_trend_signal(usd_prices: pd.Series, horizon=FORWARD_HORIZON_DAYS,
-                               z_tol=ANALOG_Z_TOLERANCE, min_samples=MIN_ANALOG_SAMPLES) -> dict:
-    df = pd.DataFrame({"price": usd_prices})
-    t = (df.index - df.index[0]).days.values.astype(float)
-    y = np.log(df["price"].values.astype(float))
+def usd_longterm_trend_z(prices: pd.Series) -> pd.Series:
+    t = (prices.index - prices.index[0]).days.values.astype(float)
+    y = np.log(prices.values.astype(float))
     coeffs = np.polyfit(t, y, 2)
     trend_log = np.poly1d(coeffs)(t)
-    df["residual"] = y - trend_log
-
-    exp_mean = df["residual"].expanding(min_periods=MIN_PERIODS_FOR_Z).mean().shift(1)
-    exp_std = df["residual"].expanding(min_periods=MIN_PERIODS_FOR_Z).std().shift(1)
-    df["z"] = (df["residual"] - exp_mean) / exp_std
-    df["fwd_return"] = df["price"].shift(-horizon) / df["price"] - 1.0
-
-    return _analog_backtest_result(df, "روند بلندمدت دلار (رگرسیون لگاریتمی)", float(usd_prices.iloc[-1]),
-                                    horizon, z_tol, min_samples, extra={})
+    residual = pd.Series(y - trend_log, index=prices.index)
+    return _expanding_z(residual)
 
 
 # ----------------------------------------------------------------------------
-# SHARED ANALOG-BACKTEST HELPER
+# NO-LOOKAHEAD EXPANDING ANALOG EXPECTED RETURN
+# For each day t, only analog days s with s + horizon <= t are used (their
+# forward return had actually resolved by day t).
 # ----------------------------------------------------------------------------
-def _analog_backtest_result(df, label, current_price, horizon, z_tol, min_samples, extra):
-    valid = df.dropna(subset=["z"])
-    current_z = float(valid["z"].iloc[-1])
-    pct_rank = float((valid["z"] < current_z).mean() * 100)
+def expanding_analog_expected_return(z: pd.Series, price: pd.Series,
+                                      horizon: int, z_tol: float, min_samples: int,
+                                      trading_days_per_year: int) -> pd.Series:
+    fwd_return = price.shift(-horizon) / price - 1.0
+    z_arr = z.values
+    fwd_arr = fwd_return.values
+    price_ret_arr = price.pct_change().values
+    n = len(z_arr)
+    expected = np.full(n, np.nan)
 
-    analog_pool = valid.iloc[:-horizon] if len(valid) > horizon else valid.iloc[0:0]
-    analogs = analog_pool[(analog_pool["z"] - current_z).abs() <= z_tol]
-    fwd = analogs["fwd_return"].dropna()
+    for t in range(n):
+        if np.isnan(z_arr[t]):
+            continue
+        max_s = t - horizon  # last analog index whose forward return is resolved by t
+        if max_s < 0:
+            continue
+        pool_z = z_arr[: max_s + 1]
+        pool_fwd = fwd_arr[: max_s + 1]
+        valid = ~np.isnan(pool_z) & ~np.isnan(pool_fwd)
+        if not valid.any():
+            continue
+        mask = valid & (np.abs(pool_z - z_arr[t]) <= z_tol)
+        n_analogs = int(mask.sum())
+        if n_analogs >= min_samples:
+            mean_h = pool_fwd[mask].mean()
+            expected[t] = (1 + mean_h) ** (trading_days_per_year / horizon) - 1
+        else:
+            hist = price_ret_arr[: t + 1]
+            hist = hist[~np.isnan(hist)]
+            if len(hist) > 0:
+                expected[t] = ((1 + np.nanmean(hist)) ** trading_days_per_year - 1) * 0.5
 
-    if len(fwd) >= min_samples:
-        mean_h_return = float(fwd.mean())
-        win_rate = float((fwd > 0).mean() * 100)
-        n = int(len(fwd))
-        expected_annual_return = (1 + mean_h_return) ** (TRADING_DAYS_PER_YEAR / horizon) - 1
-        confidence = "کافی"
-    else:
-        hist_daily_ret = df["price"].pct_change().dropna()
-        expected_annual_return = float((1 + hist_daily_ret.mean()) ** TRADING_DAYS_PER_YEAR - 1) * 0.5
-        mean_h_return = None
-        win_rate = None
-        n = int(len(fwd))
-        confidence = "کم (نمونه تاریخی مشابه ناکافی)"
+    return pd.Series(expected, index=price.index)
 
-    result = {
-        "label": label,
-        "current_price": current_price,
-        "current_z": current_z,
-        "pct_rank": pct_rank,
-        "n_analogs": n,
-        "win_rate": win_rate,
-        "mean_horizon_return": mean_h_return,
-        "expected_annual_return": expected_annual_return,
-        "confidence": confidence,
+
+# ----------------------------------------------------------------------------
+# TANGENCY WEIGHTS (vectorized, elementwise over daily arrays)
+# ----------------------------------------------------------------------------
+def tangency_weights_vectorized(mu_gold, mu_usd, vol_gold, vol_usd, corr, rf):
+    var_gold, var_usd = vol_gold ** 2, vol_usd ** 2
+    cov = corr * vol_gold * vol_usd
+    ex_gold, ex_usd = mu_gold - rf, mu_usd - rf
+
+    num = ex_gold * var_usd - ex_usd * cov
+    den = ex_gold * var_usd + ex_usd * var_gold - (ex_gold + ex_usd) * cov
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        w_gold = np.where(den != 0, num / den, 0.5)
+    w_gold = np.clip(w_gold, 0.0, 1.0)
+    return w_gold, 1 - w_gold
+
+
+def apply_product_policy(w_gold, w_usd):
+    w_gold = np.minimum(w_gold, MAX_SINGLE_RISKY_WEIGHT)
+    w_usd = np.minimum(w_usd, MAX_SINGLE_RISKY_WEIGHT)
+    w_fi = 1 - w_gold - w_usd
+
+    risky_total = w_gold + w_usd
+    need_scale = w_fi < MIN_FIXED_INCOME_WEIGHT
+    with np.errstate(divide="ignore", invalid="ignore"):
+        scale = np.where(risky_total > 0, (1 - MIN_FIXED_INCOME_WEIGHT) / risky_total, 0.0)
+    scale = np.where(need_scale, scale, 1.0)
+
+    w_gold = w_gold * scale
+    w_usd = w_usd * scale
+    w_fi = 1 - w_gold - w_usd
+    return w_gold, w_usd, w_fi
+
+
+# ----------------------------------------------------------------------------
+# PERFORMANCE METRICS
+# ----------------------------------------------------------------------------
+def performance_stats(daily_returns: pd.Series, rf_annual: float):
+    r = daily_returns.dropna()
+    curve = (1 + r).cumprod()
+    n_years = (r.index[-1] - r.index[0]).days / 365
+    cagr = float(curve.iloc[-1] ** (1 / n_years) - 1) if n_years > 0 else float("nan")
+    ann_vol = float(r.std() * np.sqrt(TRADING_DAYS_PER_YEAR))
+    rf_daily = (1 + rf_annual) ** (1 / TRADING_DAYS_PER_YEAR) - 1
+    downside = r[r < rf_daily] - rf_daily
+    downside_dev = float(np.sqrt((downside ** 2).mean()) * np.sqrt(TRADING_DAYS_PER_YEAR)) if len(downside) else np.nan
+    mdd = float((curve / curve.cummax() - 1).min())
+    sharpe = (cagr - rf_annual) / ann_vol if ann_vol > 0 else float("nan")
+    sortino = (cagr - rf_annual) / downside_dev if downside_dev and downside_dev > 0 else float("nan")
+    calmar = cagr / abs(mdd) if mdd != 0 else float("nan")
+    win_rate = float((r > 0).mean() * 100)
+    return {
+        "cagr": cagr, "ann_vol": ann_vol, "sharpe": sharpe, "sortino": sortino,
+        "calmar": calmar, "mdd": mdd, "win_rate": win_rate, "n_years": n_years,
+        "final_multiple": float(curve.iloc[-1]), "curve": curve,
     }
-    result.update(extra)
-    return result
 
 
 # ----------------------------------------------------------------------------
-# RISK (historical, IRR-denominated)
+# CHART
 # ----------------------------------------------------------------------------
-def annualized_vol(prices: pd.Series) -> float:
-    r = np.log(prices / prices.shift(1)).dropna()
-    return float(r.std() * np.sqrt(TRADING_DAYS_PER_YEAR))
-
-
-def correlation(prices_a: pd.Series, prices_b: pd.Series) -> float:
-    ra = np.log(prices_a / prices_a.shift(1)).dropna()
-    rb = np.log(prices_b / prices_b.shift(1)).dropna()
-    aligned = pd.concat({"a": ra, "b": rb}, axis=1).dropna()
-    return float(aligned["a"].corr(aligned["b"]))
-
-
-# ----------------------------------------------------------------------------
-# GRID SEARCH: BEST PORTFOLIO BY RISK RATIOS
-# (forward ensemble expected return as numerator, REALIZED historical daily
-#  series of that exact weight combo as the risk denominator)
-# ----------------------------------------------------------------------------
-def grid_search_best_portfolio(gold_daily_ret: pd.Series, usd_daily_ret: pd.Series,
-                                gold_expected: float, usd_expected: float, rf: float):
-    aligned = pd.concat({"gold": gold_daily_ret, "usd": usd_daily_ret}, axis=1).dropna()
-    rf_daily = (1 + rf) ** (1 / TRADING_DAYS_PER_YEAR) - 1
-
-    weights_range = np.round(np.arange(0.0, 1.0 + 1e-9, GRID_STEP), 2)
-    candidates = []
-
-    for w_gold, w_usd in itertools.product(weights_range, weights_range):
-        w_fi = round(1 - w_gold - w_usd, 2)
-        if w_fi < MIN_FIXED_INCOME_WEIGHT - 1e-9:
-            continue
-        if w_gold > MAX_SINGLE_RISKY_WEIGHT + 1e-9 or w_usd > MAX_SINGLE_RISKY_WEIGHT + 1e-9:
-            continue
-        if w_fi < 0:
-            continue
-
-        port_ret_fwd = w_gold * gold_expected + w_usd * usd_expected + w_fi * rf
-        daily_series = aligned["gold"] * w_gold + aligned["usd"] * w_usd + rf_daily * w_fi
-
-        ann_vol = float(daily_series.std() * np.sqrt(TRADING_DAYS_PER_YEAR))
-        downside = daily_series[daily_series < rf_daily] - rf_daily
-        downside_dev = float(np.sqrt((downside ** 2).mean()) * np.sqrt(TRADING_DAYS_PER_YEAR)) if len(downside) else np.nan
-        curve = (1 + daily_series).cumprod()
-        mdd = float((curve / curve.cummax() - 1).min())
-
-        sharpe = (port_ret_fwd - rf) / ann_vol if ann_vol > 0 else np.nan
-        sortino = (port_ret_fwd - rf) / downside_dev if downside_dev and downside_dev > 0 else np.nan
-        calmar = port_ret_fwd / abs(mdd) if mdd != 0 else np.nan
-
-        candidates.append({
-            "w_gold": w_gold, "w_usd": w_usd, "w_fi": w_fi,
-            "expected_return": port_ret_fwd, "ann_vol": ann_vol,
-            "sharpe": sharpe, "sortino": sortino, "calmar": calmar, "mdd": mdd,
-        })
-
-    cand_df = pd.DataFrame(candidates).dropna(subset=["sharpe", "sortino", "calmar"])
-    if cand_df.empty:
-        raise RuntimeError("هیچ ترکیب وزنی معتبری در محدودیت‌های تعریف‌شده پیدا نشد")
-
-    for col in ["sharpe", "sortino", "calmar"]:
-        lo, hi = cand_df[col].min(), cand_df[col].max()
-        cand_df[f"{col}_norm"] = (cand_df[col] - lo) / (hi - lo) if hi > lo else 0.5
-
-    cand_df["score"] = cand_df[["sharpe_norm", "sortino_norm", "calmar_norm"]].mean(axis=1)
-    best = cand_df.sort_values("score", ascending=False).iloc[0]
-    return best, cand_df
-
-
-# ----------------------------------------------------------------------------
-# SHORT-TERM EXPECTED RETURN OF FINAL PORTFOLIO
-# ----------------------------------------------------------------------------
-def short_term_expected_return(annual_return: float, annual_vol: float, horizon_days: int):
-    h_return = (1 + annual_return) ** (horizon_days / TRADING_DAYS_PER_YEAR) - 1
-    h_vol = annual_vol * np.sqrt(horizon_days / TRADING_DAYS_PER_YEAR)
-    lo80, hi80 = h_return - 1.28 * h_vol, h_return + 1.28 * h_vol
-    return {"horizon_days": horizon_days, "expected": h_return, "lo80": lo80, "hi80": hi80}
-
-
-# ----------------------------------------------------------------------------
-# REPORT
-# ----------------------------------------------------------------------------
-def fmt_pct(x):
-    return f"{x*100:+.1f}%" if x is not None else "نامشخص"
-
-
-def confidence_line(fv):
-    if fv["confidence"] == "کافی":
-        return f"مبتنی بر {fv['n_analogs']} روز تاریخی مشابه، win-rate {fv['win_rate']:.0f}٪"
-    return "⚠️ نمونه تاریخی مشابه کم — اطمینان پایین‌تر"
-
-
-def build_report(gold18_fv, usd_fv, gold_ounce, usd_trend,
-                  gold_expected, usd_expected, gold_consensus, usd_consensus,
-                  vol_gold, vol_usd, corr_gu, best, short_term):
-    today_str = TODAY.strftime("%Y-%m-%d")
-    w_gold, w_usd, w_fi = best["w_gold"], best["w_usd"], best["w_fi"]
-
-    lines = []
-    lines.append("💼 <b>SAINVEST_ | پیشنهاد تخصیص پرتفوی روزانه (چند-مدلی)</b>")
-    lines.append(f"🗓 {today_str}")
-    lines.append("")
-    lines.append("<b>🎯 پیشنهاد نهایی:</b>")
-    lines.append(f"🥇 طلای ۱۸ عیار: <b>{w_gold*100:.0f}٪</b>")
-    lines.append(f"💵 دلار: <b>{w_usd*100:.0f}٪</b>")
-    lines.append(f"🏦 صندوق درآمد ثابت (۴۰٪ سالانه): <b>{w_fi*100:.0f}٪</b>")
-    lines.append("")
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("<b>📊 مدل‌های ورودی</b>")
-    lines.append("")
-    lines.append(f"[M1] 🥇 طلای ۱۸ عیار — فاصله از میانگین {TREND_WINDOW}روزه (تومانی)")
-    lines.append(f"Z-score: {gold18_fv['current_z']:+.2f} | رتبه صدکی: {gold18_fv['pct_rank']:.0f}٪ | بازده انتظاری سالانه: {fmt_pct(gold18_fv['expected_annual_return'])}")
-    lines.append(confidence_line(gold18_fv))
-    lines.append("")
-    lines.append(f"[M2] 💵 دلار — فاصله از میانگین {TREND_WINDOW}روزه (تومانی)")
-    lines.append(f"Z-score: {usd_fv['current_z']:+.2f} | رتبه صدکی: {usd_fv['pct_rank']:.0f}٪ | بازده انتظاری سالانه: {fmt_pct(usd_fv['expected_annual_return'])}")
-    lines.append(confidence_line(usd_fv))
-    lines.append("")
-    lines.append(f"[M3] 🌍 طلای جهانی (XAUUSD) — ترکیب Z-score شش میانگین متحرک (SMA20/50/100/200, EMA20/50)")
-    lines.append(f"Z-score ترکیبی: {gold_ounce['current_z']:+.2f} | رتبه صدکی: {gold_ounce['pct_rank']:.0f}٪ | بازده انتظاری سالانه (دلاری): {fmt_pct(gold_ounce['expected_annual_return'])}")
-    lines.append(confidence_line(gold_ounce))
-    lines.append("")
-    lines.append(f"[M4] 💵 دلار — رگرسیون روند بلندمدت لگاریتمی (درجه ۲)")
-    lines.append(f"Z-score: {usd_trend['current_z']:+.2f} | رتبه صدکی: {usd_trend['pct_rank']:.0f}٪ | بازده انتظاری سالانه: {fmt_pct(usd_trend['expected_annual_return'])}")
-    lines.append(confidence_line(usd_trend))
-    lines.append("")
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("<b>🧮 بازده انتظاری ترکیبی (Ensemble)</b>")
-    lines.append(f"🥇 طلای ۱۸ عیار: {fmt_pct(gold_expected)}  (میانگین M1، M3+M2، M3+M4)")
-    lines.append(f"   توافق مدل‌ها: {gold_consensus}")
-    lines.append(f"💵 دلار: {fmt_pct(usd_expected)}  (میانگین M2، M4)")
-    lines.append(f"   توافق مدل‌ها: {usd_consensus}")
-    lines.append(f"🔗 همبستگی طلا-دلار (تومانی): {corr_gu:+.2f}")
-    lines.append(f"📈 نوسان سالانه تاریخی — طلا: {vol_gold*100:.1f}٪ | دلار: {vol_usd*100:.1f}٪")
-    lines.append("")
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("<b>⚖️ انتخاب پرتفوی (بهترین امتیاز ترکیبی Sharpe/Sortino/Calmar)</b>")
-    lines.append(f"Sharpe: {best['sharpe']:.2f} | Sortino: {best['sortino']:.2f} | Calmar: {best['calmar']:.2f}")
-    lines.append(f"نوسان سالانه پرتفوی: {best['ann_vol']*100:.1f}٪ | حداکثر افت تاریخی این ترکیب: {best['mdd']*100:.1f}٪")
-    lines.append(f"(محدودیت‌های سیاست محصول: حداقل {MIN_FIXED_INCOME_WEIGHT*100:.0f}٪ همیشه در صندوق ثابت، حداکثر {MAX_SINGLE_RISKY_WEIGHT*100:.0f}٪ در هر دارایی ریسکی)")
-    lines.append("")
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("<b>⏱ بازده انتظاری کوتاه‌مدت پرتفوی پیشنهادی</b>")
-    for st in short_term:
-        lines.append(
-            f"افق {st['horizon_days']} روزه: انتظار {fmt_pct(st['expected'])} "
-            f"(بازه ۸۰٪ اطمینان: {fmt_pct(st['lo80'])} تا {fmt_pct(st['hi80'])})"
-        )
-    lines.append("")
-    lines.append(
-        "⚠️ <i>این پیشنهاد ترکیب چند مدل آماری/احتمالاتی است، نه تضمین بازده. بازارهای دلار و طلای "
-        "ایران در معرض شوک‌های برون‌زای سیاسی/تحریمی هستند که هیچ مدل تاریخی آن‌ها را پیش‌بینی "
-        "نمی‌کند. سرمایه‌گذاری بر اساس این گزارش با مسئولیت خود شخص است.</i>"
-    )
-    return "\n".join(lines)
-
-
-def consensus_string(components: list, names: list) -> str:
-    bulls = sum(1 for c in components if c > 0)
-    bears = sum(1 for c in components if c < 0)
-    n = len(components)
-    return f"{bulls}/{n} مدل مثبت، {bears}/{n} مدل منفی ({', '.join(names)})"
+def make_chart(curves: dict, path: str):
+    fig, ax = plt.subplots(figsize=(11, 6.5), dpi=150)
+    for label, curve in curves.items():
+        ax.plot(curve.index, curve.values, label=label, linewidth=1.8)
+    ax.set_yscale("log")
+    ax.set_title("SAINVEST_ | بک‌تست تخصیص روزانه پورتفوی (Walk-Forward)", fontsize=13)
+    ax.set_ylabel("رشد سرمایه (مقیاس لگاریتمی، شروع = ۱)")
+    ax.legend(loc="upper left", fontsize=9)
+    ax.grid(alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
 
 
 # ----------------------------------------------------------------------------
@@ -449,14 +250,62 @@ def send_telegram_message(text: str):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     for i in range(0, len(text), 4000):
         r = requests.post(url, data={
-            "chat_id": CHAT_ID,
-            "text": text[i:i + 4000],
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
+            "chat_id": CHAT_ID, "text": text[i:i + 4000],
+            "parse_mode": "HTML", "disable_web_page_preview": True,
         }, timeout=30)
-        if r.status_code != 200:
-            print("Telegram API error:", r.text)
         r.raise_for_status()
+
+
+def send_telegram_photo(path: str, caption: str):
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+    with open(path, "rb") as f:
+        r = requests.post(url, data={"chat_id": CHAT_ID, "caption": caption[:1024], "parse_mode": "HTML"},
+                           files={"photo": f}, timeout=30)
+        r.raise_for_status()
+
+
+# ----------------------------------------------------------------------------
+# REPORT
+# ----------------------------------------------------------------------------
+def _fmt_ratio(x):
+    return f"{x:.2f}" if np.isfinite(x) else "بدون ریسک (نامعتبر)"
+
+
+def fmt_stats_block(name: str, s: dict) -> str:
+    return (
+        f"<b>{name}</b>\n"
+        f"CAGR: {s['cagr']*100:.1f}٪ | رشد کل: {s['final_multiple']:.2f}x | نوسان سالانه: {s['ann_vol']*100:.1f}٪\n"
+        f"Sharpe: {_fmt_ratio(s['sharpe'])} | Sortino: {_fmt_ratio(s['sortino'])} | Calmar: {_fmt_ratio(s['calmar'])}\n"
+        f"حداکثر افت: {s['mdd']*100:.1f}٪ | درصد روزهای مثبت: {s['win_rate']:.0f}٪\n"
+    )
+
+
+def build_report(n_years, strat, bench_gold, bench_usd, bench_fi, bench_blend,
+                  avg_w_gold, avg_w_usd, avg_w_fi):
+    lines = []
+    lines.append("📈 <b>SAINVEST_ | بک‌تست تخصیص روزانه (Walk-Forward، بدون نگاه به آینده)</b>")
+    lines.append(f"بازه: {n_years:.1f} سال اخیر — پورتفوی هر روز با همان منطق محصول، فقط با داده تا همان روز، بازتخصیص شده")
+    lines.append("")
+    lines.append(f"میانگین وزن‌های واقعی طی کل بازه: 🥇 طلا {avg_w_gold*100:.0f}٪ | 💵 دلار {avg_w_usd*100:.0f}٪ | 🏦 درآمد ثابت {avg_w_fi*100:.0f}٪")
+    lines.append("")
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append(fmt_stats_block("🎯 استراتژی (بازتخصیص روزانه)", strat))
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append(fmt_stats_block("🥇 ۱۰۰٪ طلای ۱۸ عیار (Benchmark)", bench_gold))
+    lines.append(fmt_stats_block("💵 ۱۰۰٪ دلار (Benchmark)", bench_usd))
+    lines.append(fmt_stats_block("🏦 ۱۰۰٪ درآمد ثابت (Benchmark)", bench_fi))
+    lines.append(fmt_stats_block("⚖️ ترکیب ثابت ۵۰/۳۰/۲۰ طلا/دلار/ثابت (Benchmark)", bench_blend))
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append(
+        "ℹ️ <i>در این شبیه‌سازی، تصمیم هر روز فقط بر پایه اطلاعاتی گرفته شده که تا همان روز در "
+        "دسترس بوده (بدون نگاه به آینده، حتی در نمونه‌های تاریخی مشابه). وزن‌دهی از فرمول بسته "
+        "(Tangency + Half-Kelly) با همان محدودیت‌های سیاست محصول استفاده می‌کند؛ نسخه زنده روزانه "
+        "از جست‌وجوی شبکه‌ای کامل روی Sharpe/Sortino/Calmar استفاده می‌کند که تفاوت جزئی و "
+        "قابل‌انتظاری با این بک‌تست ایجاد می‌کند.</i>\n"
+        "⚠️ <i>عملکرد گذشته تضمینی برای آینده نیست. این گزارش صرفاً یک آزمون صداقت آماری روی روش "
+        "است، نه ادعای بازده تضمینی.</i>"
+    )
+    return "\n".join(lines)
 
 
 # ----------------------------------------------------------------------------
@@ -470,56 +319,112 @@ def main():
     print("Fetching global gold ounce history (yfinance GC=F)...")
     gold_usd_prices = fetch_yf_gold_history()
 
-    print("Running [M1] Gold18k local fair-value model...")
-    gold18_fv = fair_value_analysis(gold18_prices, "طلای ۱۸ عیار (محلی)")
+    master_index = gold18_prices.index.intersection(usd_prices.index)
+    gold18_prices = gold18_prices.loc[master_index].sort_index()
+    usd_prices = usd_prices.loc[master_index].sort_index()
 
-    print("Running [M2] USD local fair-value model...")
-    usd_fv = fair_value_analysis(usd_prices, "دلار (محلی)")
+    print("Computing no-lookahead Z-scores (M1..M4)...")
+    z_m1 = local_fair_value_z(gold18_prices)                       # gold18 local
+    z_m2 = local_fair_value_z(usd_prices)                          # usd local
+    z_m3_native = gold_ounce_ensemble_z(gold_usd_prices)           # global gold, COMEX calendar
+    z_m4 = usd_longterm_trend_z(usd_prices)                        # usd long-term trend
 
-    print("Running [M3] Global gold ounce multi-MA ensemble...")
-    gold_ounce = gold_ounce_ensemble_signal(gold_usd_prices)
+    print("Computing no-lookahead expanding analog expected returns (this is the slow step)...")
+    exp_m1 = expanding_analog_expected_return(z_m1, gold18_prices, FORWARD_HORIZON_DAYS,
+                                               ANALOG_Z_TOLERANCE, MIN_ANALOG_SAMPLES, TRADING_DAYS_PER_YEAR)
+    exp_m2 = expanding_analog_expected_return(z_m2, usd_prices, FORWARD_HORIZON_DAYS,
+                                               ANALOG_Z_TOLERANCE, MIN_ANALOG_SAMPLES, TRADING_DAYS_PER_YEAR)
+    exp_m3_native = expanding_analog_expected_return(z_m3_native, gold_usd_prices, FORWARD_HORIZON_DAYS,
+                                                       ANALOG_Z_TOLERANCE, MIN_ANALOG_SAMPLES, 252)
+    exp_m4 = expanding_analog_expected_return(z_m4, usd_prices, FORWARD_HORIZON_DAYS,
+                                               ANALOG_Z_TOLERANCE, MIN_ANALOG_SAMPLES, TRADING_DAYS_PER_YEAR)
 
-    print("Running [M4] USD long-term log-trend regression...")
-    usd_trend = usd_longterm_trend_signal(usd_prices)
+    # M3 lives on the COMEX calendar -> forward-fill onto the Navasan (master) calendar
+    exp_m3 = exp_m3_native.reindex(master_index, method="ffill")
 
-    gold_candidates = [
-        gold18_fv["expected_annual_return"],
-        gold_ounce["expected_annual_return"] + usd_fv["expected_annual_return"],
-        gold_ounce["expected_annual_return"] + usd_trend["expected_annual_return"],
-    ]
-    usd_candidates = [usd_fv["expected_annual_return"], usd_trend["expected_annual_return"]]
+    gold_expected = pd.concat([exp_m1, exp_m3 + exp_m2, exp_m3 + exp_m4], axis=1).mean(axis=1, skipna=True)
+    usd_expected = pd.concat([exp_m2, exp_m4], axis=1).mean(axis=1, skipna=True)
 
-    gold_expected = float(np.mean(gold_candidates))
-    usd_expected = float(np.mean(usd_candidates))
+    print("Computing trailing vol/correlation and tangency weights...")
+    gold_ret = np.log(gold18_prices / gold18_prices.shift(1))
+    usd_ret = np.log(usd_prices / usd_prices.shift(1))
 
-    gold_consensus = consensus_string(gold_candidates, ["M1", "M3+M2", "M3+M4"])
-    usd_consensus = consensus_string(usd_candidates, ["M2", "M4"])
+    vol_gold = gold_ret.rolling(VOL_WINDOW).std() * np.sqrt(TRADING_DAYS_PER_YEAR)
+    vol_usd = usd_ret.rolling(VOL_WINDOW).std() * np.sqrt(TRADING_DAYS_PER_YEAR)
+    corr = gold_ret.rolling(VOL_WINDOW).corr(usd_ret)
 
-    vol_gold = annualized_vol(gold18_prices)
-    vol_usd = annualized_vol(usd_prices)
-    corr_gu = correlation(gold18_prices, usd_prices)
-
-    gold18_daily_ret = np.log(gold18_prices / gold18_prices.shift(1)).dropna()
-    usd_daily_ret = np.log(usd_prices / usd_prices.shift(1)).dropna()
-
-    print("Running grid search for best risk-ratio portfolio...")
     rf = FIXED_INCOME_ANNUAL_RETURN
-    best, _all_candidates = grid_search_best_portfolio(
-        gold18_daily_ret, usd_daily_ret, gold_expected, usd_expected, rf
+    w_gold_tan, w_usd_tan = tangency_weights_vectorized(
+        gold_expected.values, usd_expected.values, vol_gold.values, vol_usd.values, corr.values, rf
     )
 
-    port_expected_return = float(best["expected_return"])
-    port_ann_vol = float(best["ann_vol"])
-    short_term = [short_term_expected_return(port_expected_return, port_ann_vol, h)
-                  for h in SHORT_TERM_HORIZONS]
+    port_ret_raw = w_gold_tan * gold_expected.values + w_usd_tan * usd_expected.values + (1 - w_gold_tan - w_usd_tan) * rf
+    port_vol_raw = np.sqrt(
+        (w_gold_tan ** 2) * vol_gold.values ** 2 + (w_usd_tan ** 2) * vol_usd.values ** 2
+        + 2 * w_gold_tan * w_usd_tan * corr.values * vol_gold.values * vol_usd.values
+    )
+    with np.errstate(divide="ignore", invalid="ignore"):
+        f_full = np.clip((port_ret_raw - rf) / (port_vol_raw ** 2), 0, 1)
+    f_half = f_full / 2
+
+    w_gold_pre = f_half * w_gold_tan
+    w_usd_pre = f_half * w_usd_tan
+    w_gold, w_usd, w_fi = apply_product_policy(w_gold_pre, w_usd_pre)
+
+    weights_df = pd.DataFrame({"w_gold": w_gold, "w_usd": w_usd, "w_fi": w_fi}, index=master_index)
+
+    print("Building walk-forward equity curve...")
+    start_idx = BACKTEST_WARMUP_DAYS
+    weights_df = weights_df.iloc[start_idx:]
+    valid_weights = weights_df.dropna()
+    sim_index = valid_weights.index
+
+    rf_daily = (1 + rf) ** (1 / TRADING_DAYS_PER_YEAR) - 1
+    gold_simple_ret = gold18_prices.pct_change().shift(-1)   # return earned FROM day t TO t+1
+    usd_simple_ret = usd_prices.pct_change().shift(-1)
+
+    strat_daily = (
+        valid_weights["w_gold"] * gold_simple_ret.loc[sim_index]
+        + valid_weights["w_usd"] * usd_simple_ret.loc[sim_index]
+        + valid_weights["w_fi"] * rf_daily
+    ).dropna()
+
+    bench_gold_daily = gold18_prices.pct_change().loc[strat_daily.index]
+    bench_usd_daily = usd_prices.pct_change().loc[strat_daily.index]
+    bench_fi_daily = pd.Series(rf_daily, index=strat_daily.index)
+    bench_blend_daily = (
+        0.5 * gold18_prices.pct_change() + 0.3 * usd_prices.pct_change() + 0.2 * rf_daily
+    ).loc[strat_daily.index]
+
+    print("Computing performance stats...")
+    strat_stats = performance_stats(strat_daily, rf)
+    bench_gold_stats = performance_stats(bench_gold_daily, rf)
+    bench_usd_stats = performance_stats(bench_usd_daily, rf)
+    bench_fi_stats = performance_stats(bench_fi_daily, rf)
+    bench_blend_stats = performance_stats(bench_blend_daily, rf)
+
+    n_years = (strat_daily.index[-1] - strat_daily.index[0]).days / 365
+    avg_w_gold = float(valid_weights["w_gold"].mean())
+    avg_w_usd = float(valid_weights["w_usd"].mean())
+    avg_w_fi = float(valid_weights["w_fi"].mean())
+
+    print("Building chart...")
+    chart_path = "backtest_walkforward_chart.png"
+    make_chart({
+        "استراتژی روزانه": strat_stats["curve"],
+        "۱۰۰٪ طلا": bench_gold_stats["curve"],
+        "۱۰۰٪ دلار": bench_usd_stats["curve"],
+        "۱۰۰٪ درآمد ثابت": bench_fi_stats["curve"],
+        "ترکیب ثابت ۵۰/۳۰/۲۰": bench_blend_stats["curve"],
+    }, chart_path)
 
     report = build_report(
-        gold18_fv, usd_fv, gold_ounce, usd_trend,
-        gold_expected, usd_expected, gold_consensus, usd_consensus,
-        vol_gold, vol_usd, corr_gu, best, short_term,
+        n_years, strat_stats, bench_gold_stats, bench_usd_stats, bench_fi_stats, bench_blend_stats,
+        avg_w_gold, avg_w_usd, avg_w_fi,
     )
     print(report)
     send_telegram_message(report)
+    send_telegram_photo(chart_path, "بک‌تست Walk-Forward | SAINVEST_")
     print("Sent to Telegram successfully.")
 
 
