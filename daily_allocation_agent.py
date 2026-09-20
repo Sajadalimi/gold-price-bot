@@ -217,11 +217,15 @@ def gold_ounce_ensemble_signal(gold_usd: pd.Series, horizon=FORWARD_HORIZON_DAYS
 
 
 # ----------------------------------------------------------------------------
-# [M4] USD LONG-TERM LOG-TREND REGRESSION
+# [M4 / M5] LONG-TERM LOG-TREND REGRESSION (generic — used for both USD and
+# Gold18k). Unlike M1/M2's flat rolling MA, this fits a rising/falling curve
+# through the whole price history, so a persistent structural trend (e.g.
+# years of currency depreciation) is NOT mistaken for "overpriced, due for
+# reversion" the way a level-MA comparison would.
 # ----------------------------------------------------------------------------
-def usd_longterm_trend_signal(usd_prices: pd.Series, horizon=FORWARD_HORIZON_DAYS,
-                               z_tol=ANALOG_Z_TOLERANCE, min_samples=MIN_ANALOG_SAMPLES) -> dict:
-    df = pd.DataFrame({"price": usd_prices})
+def long_term_trend_signal(prices: pd.Series, label: str, horizon=FORWARD_HORIZON_DAYS,
+                            z_tol=ANALOG_Z_TOLERANCE, min_samples=MIN_ANALOG_SAMPLES) -> dict:
+    df = pd.DataFrame({"price": prices})
     t = (df.index - df.index[0]).days.values.astype(float)
     y = np.log(df["price"].values.astype(float))
     coeffs = np.polyfit(t, y, 2)
@@ -233,7 +237,7 @@ def usd_longterm_trend_signal(usd_prices: pd.Series, horizon=FORWARD_HORIZON_DAY
     df["z"] = (df["residual"] - exp_mean) / exp_std
     df["fwd_return"] = df["price"].shift(-horizon) / df["price"] - 1.0
 
-    return _analog_backtest_result(df, "روند بلندمدت دلار (رگرسیون لگاریتمی)", float(usd_prices.iloc[-1]),
+    return _analog_backtest_result(df, label, float(prices.iloc[-1]),
                                     horizon, z_tol, min_samples, extra={})
 
 
@@ -370,7 +374,7 @@ def confidence_line(fv):
     return "⚠️ نمونه تاریخی مشابه کم — اطمینان پایین‌تر"
 
 
-def build_report(gold18_fv, usd_fv, gold_ounce, usd_trend,
+def build_report(gold18_fv, usd_fv, gold_ounce, usd_trend, gold18_trend,
                   gold_expected, usd_expected, gold_consensus, usd_consensus,
                   vol_gold, vol_usd, corr_gu, best, short_term):
     today_str = TODAY.strftime("%Y-%m-%d")
@@ -404,9 +408,13 @@ def build_report(gold18_fv, usd_fv, gold_ounce, usd_trend,
     lines.append(f"Z-score: {usd_trend['current_z']:+.2f} | رتبه صدکی: {usd_trend['pct_rank']:.0f}٪ | بازده انتظاری سالانه: {fmt_pct(usd_trend['expected_annual_return'])}")
     lines.append(confidence_line(usd_trend))
     lines.append("")
+    lines.append(f"[M5] 🥇 طلای ۱۸ عیار — رگرسیون روند بلندمدت لگاریتمی (درجه ۲)")
+    lines.append(f"Z-score: {gold18_trend['current_z']:+.2f} | رتبه صدکی: {gold18_trend['pct_rank']:.0f}٪ | بازده انتظاری سالانه: {fmt_pct(gold18_trend['expected_annual_return'])}")
+    lines.append(confidence_line(gold18_trend))
+    lines.append("")
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     lines.append("<b>🧮 بازده انتظاری ترکیبی (Ensemble)</b>")
-    lines.append(f"🥇 طلای ۱۸ عیار: {fmt_pct(gold_expected)}  (میانگین M1، M3+M2، M3+M4)")
+    lines.append(f"🥇 طلای ۱۸ عیار: {fmt_pct(gold_expected)}  (میانگین M1، M5، M3+M2، M3+M4)")
     lines.append(f"   توافق مدل‌ها: {gold_consensus}")
     lines.append(f"💵 دلار: {fmt_pct(usd_expected)}  (میانگین M2، M4)")
     lines.append(f"   توافق مدل‌ها: {usd_consensus}")
@@ -480,10 +488,14 @@ def main():
     gold_ounce = gold_ounce_ensemble_signal(gold_usd_prices)
 
     print("Running [M4] USD long-term log-trend regression...")
-    usd_trend = usd_longterm_trend_signal(usd_prices)
+    usd_trend = long_term_trend_signal(usd_prices, "روند بلندمدت دلار (رگرسیون لگاریتمی)")
+
+    print("Running [M5] Gold18k long-term log-trend regression...")
+    gold18_trend = long_term_trend_signal(gold18_prices, "روند بلندمدت طلای ۱۸ عیار (رگرسیون لگاریتمی)")
 
     gold_candidates = [
         gold18_fv["expected_annual_return"],
+        gold18_trend["expected_annual_return"],
         gold_ounce["expected_annual_return"] + usd_fv["expected_annual_return"],
         gold_ounce["expected_annual_return"] + usd_trend["expected_annual_return"],
     ]
@@ -492,7 +504,7 @@ def main():
     gold_expected = float(np.mean(gold_candidates))
     usd_expected = float(np.mean(usd_candidates))
 
-    gold_consensus = consensus_string(gold_candidates, ["M1", "M3+M2", "M3+M4"])
+    gold_consensus = consensus_string(gold_candidates, ["M1", "M5", "M3+M2", "M3+M4"])
     usd_consensus = consensus_string(usd_candidates, ["M2", "M4"])
 
     vol_gold = annualized_vol(gold18_prices)
@@ -514,7 +526,7 @@ def main():
                   for h in SHORT_TERM_HORIZONS]
 
     report = build_report(
-        gold18_fv, usd_fv, gold_ounce, usd_trend,
+        gold18_fv, usd_fv, gold_ounce, usd_trend, gold18_trend,
         gold_expected, usd_expected, gold_consensus, usd_consensus,
         vol_gold, vol_usd, corr_gu, best, short_term,
     )
