@@ -6,7 +6,7 @@ Answers one question honestly: "اگر هر روز پورتفوی رو با هم
 
 This is NOT the same as re-running today's snapshot logic on old dates.
 For every historical day t, this script recomputes the four models
-(M1..M4 from daily_allocation_agent.py) using ONLY data available
+(M1..M5 from daily_allocation_agent.py) using ONLY data available
 through day t — including the analog-day pools used to estimate
 expected return, which are restricted to analog days whose forward
 return had already RESOLVED by day t. Nothing past day t is visible
@@ -28,7 +28,7 @@ product's logic, documented honestly where it differs):
         E[Gold18k]_t = mean(M1_t, M3_t+M2_t, M3_t+M4_t)
         E[USD]_t     = mean(M2_t, M4_t)
   - Weights: closed-form tangency (Gold18k, USD) using a trailing
-    250-day vol/correlation window (no lookahead), sized by half-Kelly,
+    250-day vol/correlation window (no lookahead), sized by full Kelly,
     then the SAME product-policy bounds as the live agent (>=15% fixed
     income, <=65% per risky asset). This replaces the live agent's full
     grid-search (which is fine to run once/day live, but too slow to
@@ -119,7 +119,7 @@ def gold_ounce_ensemble_z(prices: pd.Series) -> pd.Series:
     return df[z_cols].mean(axis=1, skipna=True)
 
 
-def usd_longterm_trend_z(prices: pd.Series) -> pd.Series:
+def long_term_trend_z(prices: pd.Series) -> pd.Series:
     t = (prices.index - prices.index[0]).days.values.astype(float)
     y = np.log(prices.values.astype(float))
     coeffs = np.polyfit(t, y, 2)
@@ -299,7 +299,7 @@ def build_report(n_years, strat, bench_gold, bench_usd, bench_fi, bench_blend,
     lines.append(
         "ℹ️ <i>در این شبیه‌سازی، تصمیم هر روز فقط بر پایه اطلاعاتی گرفته شده که تا همان روز در "
         "دسترس بوده (بدون نگاه به آینده، حتی در نمونه‌های تاریخی مشابه). وزن‌دهی از فرمول بسته "
-        "(Tangency + Half-Kelly) با همان محدودیت‌های سیاست محصول استفاده می‌کند؛ نسخه زنده روزانه "
+        "(Tangency + Full Kelly) با همان محدودیت‌های سیاست محصول استفاده می‌کند؛ نسخه زنده روزانه "
         "از جست‌وجوی شبکه‌ای کامل روی Sharpe/Sortino/Calmar استفاده می‌کند که تفاوت جزئی و "
         "قابل‌انتظاری با این بک‌تست ایجاد می‌کند.</i>\n"
         "⚠️ <i>عملکرد گذشته تضمینی برای آینده نیست. این گزارش صرفاً یک آزمون صداقت آماری روی روش "
@@ -323,11 +323,12 @@ def main():
     gold18_prices = gold18_prices.loc[master_index].sort_index()
     usd_prices = usd_prices.loc[master_index].sort_index()
 
-    print("Computing no-lookahead Z-scores (M1..M4)...")
+    print("Computing no-lookahead Z-scores (M1..M5)...")
     z_m1 = local_fair_value_z(gold18_prices)                       # gold18 local
     z_m2 = local_fair_value_z(usd_prices)                          # usd local
     z_m3_native = gold_ounce_ensemble_z(gold_usd_prices)           # global gold, COMEX calendar
-    z_m4 = usd_longterm_trend_z(usd_prices)                        # usd long-term trend
+    z_m4 = long_term_trend_z(usd_prices)                           # usd long-term trend
+    z_m5 = long_term_trend_z(gold18_prices)                        # gold18 long-term trend
 
     print("Computing no-lookahead expanding analog expected returns (this is the slow step)...")
     exp_m1 = expanding_analog_expected_return(z_m1, gold18_prices, FORWARD_HORIZON_DAYS,
@@ -338,11 +339,15 @@ def main():
                                                        ANALOG_Z_TOLERANCE, MIN_ANALOG_SAMPLES, 252)
     exp_m4 = expanding_analog_expected_return(z_m4, usd_prices, FORWARD_HORIZON_DAYS,
                                                ANALOG_Z_TOLERANCE, MIN_ANALOG_SAMPLES, TRADING_DAYS_PER_YEAR)
+    exp_m5 = expanding_analog_expected_return(z_m5, gold18_prices, FORWARD_HORIZON_DAYS,
+                                               ANALOG_Z_TOLERANCE, MIN_ANALOG_SAMPLES, TRADING_DAYS_PER_YEAR)
 
     # M3 lives on the COMEX calendar -> forward-fill onto the Navasan (master) calendar
     exp_m3 = exp_m3_native.reindex(master_index, method="ffill")
 
-    gold_expected = pd.concat([exp_m1, exp_m3 + exp_m2, exp_m3 + exp_m4], axis=1).mean(axis=1, skipna=True)
+    gold_expected = pd.concat(
+        [exp_m1, exp_m5, exp_m3 + exp_m2, exp_m3 + exp_m4], axis=1
+    ).mean(axis=1, skipna=True)
     usd_expected = pd.concat([exp_m2, exp_m4], axis=1).mean(axis=1, skipna=True)
 
     print("Computing trailing vol/correlation and tangency weights...")
@@ -364,11 +369,10 @@ def main():
         + 2 * w_gold_tan * w_usd_tan * corr.values * vol_gold.values * vol_usd.values
     )
     with np.errstate(divide="ignore", invalid="ignore"):
-        f_full = np.clip((port_ret_raw - rf) / (port_vol_raw ** 2), 0, 1)
-    f_half = f_full / 2
+        f_kelly = np.clip((port_ret_raw - rf) / (port_vol_raw ** 2), 0, 1)
 
-    w_gold_pre = f_half * w_gold_tan
-    w_usd_pre = f_half * w_usd_tan
+    w_gold_pre = f_kelly * w_gold_tan
+    w_usd_pre = f_kelly * w_usd_tan
     w_gold, w_usd, w_fi = apply_product_policy(w_gold_pre, w_usd_pre)
 
     weights_df = pd.DataFrame({"w_gold": w_gold, "w_usd": w_usd, "w_fi": w_fi}, index=master_index)
