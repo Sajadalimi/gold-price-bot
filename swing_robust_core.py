@@ -1,259 +1,312 @@
 """
-swing_robust_core.py  (repo root)
+Exact Python port of two MetaTrader 5 indicators (© FARID HELALAT):
 
-Shared chart + Persian-report + Telegram plumbing for the three daily agents:
-    gold_swing_robust_agent.py      (XAUUSD, yfinance)
-    gold18k_swing_robust_agent.py   (18-karat gold IRR, Navasan, self-accumulated history)
-    usd_swing_robust_agent.py       (USD/IRR free market, algotik_tse)
+    Swing.mq5   v4.0  ->  swing()
+    Robust.mq5  v9.00 ->  robust()
 
-Keeps swing_robust.py (the indicator port) completely asset-agnostic; this
-module only knows how to turn its output into a chart + a Persian Telegram
-message, for any asset.
+Both files are INDICATORS (no entry/exit/order logic in the source), so this
+module ports the indicators bit-for-bit (same recursions, same constants, same
+evaluation order) and exposes the only "signal" the source itself defines:
+the trend flips of Robust (state 61 <-> 173).
+
+Data must be in CHRONOLOGICAL order (oldest first). MT5 uses series order
+inside Robust.mq5; everything here is translated to chronological indexing.
+
+Requires: numpy, pandas
 """
 from __future__ import annotations
 
 import sys
-import time
+from typing import Optional, Union
 
 import numpy as np
 import pandas as pd
-import requests
-import matplotlib
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt                       # noqa: E402
-from matplotlib.collections import LineCollection      # noqa: E402
-from matplotlib.lines import Line2D                    # noqa: E402
+DBL_MAX = sys.float_info.max          # MT5 EMPTY_VALUE
 
-try:
-    import jdatetime
-except Exception:
-    jdatetime = None
+# MT5 PeriodSeconds() values
+PERIOD_SECONDS = {
+    "M1": 60, "M2": 120, "M3": 180, "M4": 240, "M5": 300, "M6": 360,
+    "M10": 600, "M12": 720, "M15": 900, "M20": 1200, "M30": 1800,
+    "H1": 3600, "H2": 7200, "H3": 10800, "H4": 14400, "H6": 21600,
+    "H8": 28800, "H12": 43200, "D1": 86400, "W1": 604800, "MN1": 2592000,
+}
 
-BG, PANEL, GRID = "#FBF6EA", "#FFFDF7", "#E7DFCB"
-BLUE, RED, GOLD = "#1CA3E0", "#E5533D", "#C9A227"
-UP, DOWN = "#2E7D5B", "#B5473A"
-SWING_COLORS = ["#E0B400", "#E9724C"]
+BULL, BEAR = 61, 173                  # q0 states in Robust.mq5
 
 
 # ----------------------------------------------------------------------------
-def jalali(ts: pd.Timestamp) -> str:
-    if jdatetime is None:
-        return ts.strftime("%Y-%m-%d")
-    j = jdatetime.date.fromgregorian(date=ts.date())
-    return j.strftime("%Y/%m/%d")
+# Swing.mq5  -> adaptive-smoothed RSI(14) in a separate window (levels 60/40)
+# ----------------------------------------------------------------------------
+def _rsi_value(gain: float, loss: float) -> float:
+    if loss != 0.0:
+        return 100.0 - 100.0 / (1.0 + gain / loss)
+    return 100.0 if gain != 0.0 else 50.0
+
+
+def swing(close, last_bar_closed: bool = True) -> pd.DataFrame:
+    """
+    Swing.mq5
+
+    1) Wilder RSI(14) on close (seeded with the simple average of the first
+       14 changes at index 14, then avg = (avg*13 + x)/14).
+    2) Adaptive smoothing of that RSI:
+           n = |r[i]-r[i-1]| + |r[i-1]-r[i-2]| + |r[i-2]-r[i-3]|
+           e = |r[i]-r[i-3]| / n            (0 if n == 0)
+           k = e*0.7777777777777778 + 0.2222222222222222
+           swing[i] = swing[i-1] + k*k*(r[i] - swing[i-1])
+       first value: swing[16] = r[16], recursion starts at i = 17.
+
+    Chart levels in the source: 60 and 40 (visual only).
+    `color`: 1 = coral (bar closed), 0 = yellow (last bar still forming).
+    """
+    is_series = isinstance(close, pd.Series)
+    idx = close.index if is_series else None
+    c = np.asarray(close, dtype=float)
+    n = len(c)
+    if n < 21:
+        raise ValueError("Swing needs at least 21 bars (rates_total >= 21).")
+
+    gain = np.zeros(n)
+    loss = np.zeros(n)
+    rsi = np.zeros(n)
+
+    x = y = 0.0
+    for i in range(1, 15):
+        d = c[i] - c[i - 1]
+        if d > 0.0:
+            x += d
+        else:
+            y -= d
+    gain[14] = x / 14.0
+    loss[14] = y / 14.0
+    rsi[14] = _rsi_value(gain[14], loss[14])
+
+    for i in range(15, n):
+        d = c[i] - c[i - 1]
+        gain[i] = (gain[i - 1] * 13.0 + (d if d > 0.0 else 0.0)) / 14.0
+        loss[i] = (loss[i - 1] * 13.0 + (-d if d < 0.0 else 0.0)) / 14.0
+        rsi[i] = _rsi_value(gain[i], loss[i])
+
+    sw = np.full(n, np.nan)
+    sw[16] = rsi[16]
+    for i in range(17, n):
+        nn = abs(rsi[i] - rsi[i - 1]) + abs(rsi[i - 1] - rsi[i - 2]) + abs(rsi[i - 2] - rsi[i - 3])
+        e = abs(rsi[i] - rsi[i - 3]) / nn if nn != 0.0 else 0.0
+        k = e * 0.7777777777777778 + 0.2222222222222222
+        sw[i] = sw[i - 1] + k * k * (rsi[i] - sw[i - 1])
+
+    color = np.ones(n)
+    color[-1] = 1.0 if last_bar_closed else 0.0
+
+    rsi_out = rsi.copy()
+    rsi_out[:14] = np.nan             # MT5 buffer holds 0 there; never used
+
+    return pd.DataFrame({"swing": sw, "rsi": rsi_out, "color": color}, index=idx)
 
 
 # ----------------------------------------------------------------------------
-def analyze(df: pd.DataFrame, rb: pd.DataFrame, sw: pd.DataFrame) -> dict:
-    """Generic analysis of the last bar, independent of the asset/currency."""
-    n = len(df)
-    close = df["close"]
-    last = rb.iloc[-1]
-    state = int(last["state"])
-    thr = 0.1 * last["x0"]
+# Robust.mq5  -> adaptive channel / trailing-band trend indicator (chart window)
+# ----------------------------------------------------------------------------
+def _period_seconds(t: np.ndarray, period_seconds) -> int:
+    if period_seconds is None:
+        return int(pd.Series(np.diff(t)).mode().iloc[0])
+    if isinstance(period_seconds, str):
+        return PERIOD_SECONDS[period_seconds.upper()]
+    return int(period_seconds)
 
-    if state == 1:
-        trail, kind = last["lower"], "support"
-        flip_level = trail - thr
-        pending = close.iloc[-1] < flip_level
-    else:
-        trail, kind = last["upper"], "resistance"
-        flip_level = trail + thr
-        pending = close.iloc[-1] > flip_level
 
-    flips_idx = np.flatnonzero(rb["signal"].to_numpy() != 0)
-    flips = []
-    for i in flips_idx[-3:][::-1]:
-        b = i - 1
-        flips.append({
-            "dir": int(rb["signal"].iloc[i]),
-            "break_date": df.index[b],
-            "break_close": float(close.iloc[b]),
-        })
-    since = n - 1 - flips_idx[-1] if len(flips_idx) else None
+def robust(
+    df: pd.DataFrame,
+    period_seconds: Optional[Union[int, str]] = None,
+    uninit: str = "empty",
+) -> pd.DataFrame:
+    """
+    Robust.mq5 (full-recalculation path, i.e. prev_calculated == 0).
 
-    s_now, s_prev = float(sw["swing"].iloc[-1]), float(sw["swing"].iloc[-2])
-    zone = "above60" if s_now > 60 else ("below40" if s_now < 40 else "mid")
+    df : DataFrame with DatetimeIndex (ascending) and columns high/low/close
+         (case-insensitive).
+    period_seconds : MT5 PeriodSeconds() of the chart timeframe. int seconds,
+         a name like "H1"/"D1", or None to infer (most common bar spacing).
+         It is used for the ratchet rule  time[i] - t0 > PeriodSeconds,
+         so timestamps with gaps (weekends) behave exactly like MT5.
+    uninit : what MT5 buffers a0/a4/a6/a9 hold before they are first written.
+         Only affects the very first bar's initial state:
+            "empty" (EMPTY_VALUE = DBL_MAX) -> starts BEAR (173)
+            "zero"                          -> starts BULL (61)
 
-    return {
-        "date": df.index[-1], "close": float(close.iloc[-1]),
-        "state": state, "kind": kind, "trail": float(trail),
-        "flip_level": float(flip_level), "pending": bool(pending),
-        "mid": float(last["mid"]), "x0": float(last["x0"]),
-        "dist_pct": float((close.iloc[-1] - trail) / close.iloc[-1] * 100),
-        "dist_x0": float((close.iloc[-1] - trail) / last["x0"]) if last["x0"] else float("nan"),
-        "since": None if since is None else int(since), "flips": flips,
-        "swing": s_now, "swing_prev": s_prev, "rsi": float(sw["rsi"].iloc[-1]),
-        "zone": zone,
-    }
+    Returned columns
+    ----------------
+    upper, mid, lower     plots 1, 2, 3   (a0, a2, a4)
+    color_upper           a1  (0 = DeepSkyBlue, 1 = Tomato)
+    color_lower           a5  (0 = DeepSkyBlue, 1 = Tomato)
+    state                 +1 = q0 61 (bull), -1 = q0 173 (bear), 0 = none yet
+    signal                +1 on flip to bull, -1 on flip to bear (else 0)
+    ma_a, ma_b            a7 / a8  (two adaptive MAs, ER length 8)
+    band_up, band_dn      a6 / a9  (max(ma)+x0 , min(ma)-x0)
+    x0                    range used by the bands (ATR200 if available,
+                          else ATR14, else 0) -- "ATR" here is the SMA of
+                          True Range, exactly as coded in the source
+    """
+    d = df.copy()
+    d.columns = [str(c).lower() for c in d.columns]
+    high = d["high"].to_numpy(float)
+    low = d["low"].to_numpy(float)
+    close = d["close"].to_numpy(float)
+    t = d.index.to_numpy().astype("datetime64[s]").astype("int64")
+    n = len(close)
+    if n <= 14:
+        raise ValueError("Robust needs more than 14 bars.")
+    ps = _period_seconds(t, period_seconds)
+    fill = DBL_MAX if uninit == "empty" else 0.0
+
+    # --- two adaptive MAs (Kaufman-style, ER over 8 bars) --------------------
+    a7 = np.full(n, np.nan)
+    a8 = np.full(n, np.nan)
+    a7[7] = a8[7] = close[7]
+    for c in range(8, n):
+        v = 0.0
+        for j in range(8):
+            v += abs(close[c - j] - close[c - j - 1])
+        r = abs(close[c] - close[c - 8]) / v if v != 0.0 else 0.0
+        k = r * 0.5333333333333333 + 0.1333333333333333
+        a7[c] = close[c] * k * k + a7[c - 1] * (1.0 - k * k)
+        k = r * 0.2 + 0.1333333333333333
+        a8[c] = close[c] * k * k + a8[c - 1] * (1.0 - k * k)
+
+    # --- True Range and its 14 / 200 running means ---------------------------
+    tr = np.full(n, np.nan)
+    tr[1:] = np.maximum(high[1:], close[:-1]) - np.minimum(low[1:], close[:-1])
+
+    def tr_mean(p: int) -> np.ndarray:
+        out = np.full(n, np.nan)
+        if n <= p:
+            return out
+        u = 0.0
+        for c in range(1, p + 1):
+            u += tr[c]
+        out[p] = u / p
+        for c in range(p + 1, n):
+            out[c] = out[c - 1] + (tr[c] - tr[c - p]) / p
+        return out
+
+    a10 = tr_mean(14)
+    a11 = tr_mean(200)               # only exists when n > 200
+    x0 = np.where(~np.isnan(a11), a11, np.where(~np.isnan(a10), a10, 0.0))
+
+    # --- bands ---------------------------------------------------------------
+    start = 14                       # rates_total-15 in series indexing
+    A6 = np.full(n, fill)
+    A9 = np.full(n, fill)
+    for c in range(start, n):
+        A6[c] = max(a7[c], a8[c]) + x0[c]
+        A9[c] = min(a7[c], a8[c]) - x0[c]
+
+    # --- state machine -------------------------------------------------------
+    A0 = np.full(n, fill)
+    A2 = np.full(n, fill)
+    A4 = np.full(n, fill)
+    A1 = np.full(n, np.nan)
+    A5 = np.full(n, np.nan)
+    state = np.zeros(n, dtype=int)
+    signal = np.zeros(n, dtype=int)
+
+    q = 0
+    t0 = 0
+    for c in range(start, n):
+        j = c - 1                    # previous (closed) bar = MT5 i+1
+        mx = max(a7[c], a8[c])
+        mn = min(a7[c], a8[c])
+        thr = x0[j] * 0.1
+        prev_q = q
+
+        if q == BULL:
+            if close[j] < A4[j] - thr:                       # -> bear
+                A0[c] = A6[c]
+                A2[c] = mx
+                A4[c] = mn
+                A2[c] = (A2[c] + A4[c]) / 2.0
+                A1[j] = 1.0; A5[j] = 0.0
+                A1[c] = 1.0; A5[c] = 0.0
+                q = BEAR
+                t0 = t[j]
+            else:                                            # stay bull
+                A0[c] = mx
+                A2[c] = mn
+                A4[c] = max(A4[j], A9[c]) if t[c] - t0 > ps else A9[c]
+                A2[c] = (A2[c] + A0[c]) / 2.0
+                A1[c] = 0.0; A5[c] = 1.0
+
+        elif q == BEAR:
+            if close[j] > A0[j] + thr:                       # -> bull
+                A0[c] = mx
+                A2[c] = mn
+                A4[c] = A9[c]
+                A2[c] = (A2[c] + A0[c]) / 2.0
+                A1[j] = 0.0; A5[j] = 1.0
+                A1[c] = 0.0; A5[c] = 1.0
+                q = BULL
+                t0 = t[j]
+            else:                                            # stay bear
+                A0[c] = min(A0[j], A6[c]) if t[c] - t0 > ps else A6[c]
+                A2[c] = mx
+                A4[c] = mn
+                A2[c] = (A2[c] + A4[c]) / 2.0
+                A1[c] = 1.0; A5[c] = 0.0
+
+        else:                                                # q == 0 (first bar)
+            if close[j] > A6[j] + thr:                       # -> bull
+                A0[c] = mx
+                A2[c] = mn
+                A4[c] = A9[c]
+                A2[c] = (A2[c] + A0[c]) / 2.0
+                A1[c] = 0.0; A5[c] = 1.0
+                q = BULL
+                t0 = t[j]
+            elif close[j] < A9[j] - thr:                     # -> bear
+                A0[c] = A6[c]
+                A2[c] = mx
+                A4[c] = mn
+                A2[c] = (A2[c] + A4[c]) / 2.0
+                A1[c] = 1.0; A5[c] = 0.0
+                q = BEAR
+                t0 = t[j]
+
+        state[c] = 0 if q == 0 else (1 if q == BULL else -1)
+        if prev_q != 0 and q != prev_q:
+            signal[c] = 1 if q == BULL else -1
+
+    def clean(a: np.ndarray) -> np.ndarray:
+        a = a.copy()
+        a[a >= DBL_MAX / 2] = np.nan
+        a[:start] = np.nan
+        return a
+
+    return pd.DataFrame(
+        {
+            "upper": clean(A0),
+            "mid": clean(A2),
+            "lower": clean(A4),
+            "color_upper": A1,
+            "color_lower": A5,
+            "state": state,
+            "signal": signal,
+            "ma_a": a7,
+            "ma_b": a8,
+            "band_up": clean(A6),
+            "band_dn": clean(A9),
+            "x0": x0,
+        },
+        index=d.index,
+    )
 
 
 # ----------------------------------------------------------------------------
-def _colored_line(ax, x, y, cidx, colors, lw=1.8, z=3):
-    segs, cols = [], []
-    for k in range(len(x) - 1):
-        if np.isnan(y[k]) or np.isnan(y[k + 1]) or np.isnan(cidx[k]):
-            continue
-        segs.append([(x[k], y[k]), (x[k + 1], y[k + 1])])
-        cols.append(colors[int(cidx[k])])
-    ax.add_collection(LineCollection(segs, colors=cols, linewidths=lw, zorder=z))
-
-
-def make_chart(df, rb, sw, title, info, path, y_label="Price", bars=150,
-               fmt="{:,.2f}", candles=True):
-    """candles=False draws a close-only line (for the 18k-gold self-built,
-    one-sample-per-day series, where O=H=L=C)."""
-    d, r, s = df.iloc[-bars:], rb.iloc[-bars:], sw.iloc[-bars:]
-    x = np.arange(len(d))
-    o, h, l, c = (d[k].to_numpy() for k in ("open", "high", "low", "close"))
-
-    fig, (ax, ax2) = plt.subplots(
-        2, 1, figsize=(14, 9), sharex=True, facecolor=BG,
-        gridspec_kw={"height_ratios": [3.2, 1.3], "hspace": 0.06})
-    for a in (ax, ax2):
-        a.set_facecolor(PANEL)
-        a.grid(True, color=GRID, lw=0.8)
-        for sp in a.spines.values():
-            sp.set_color(GRID)
-
-    if candles:
-        col = np.where(c >= o, UP, DOWN)
-        ax.vlines(x, l, h, colors=col, lw=0.9, zorder=2)
-        ax.bar(x, np.where(np.abs(c - o) < 1e-9, 1e-6, c - o), bottom=o,
-               width=0.6, color=col, zorder=2)
-    else:
-        ax.plot(x, c, color="#3B3320", lw=1.4, zorder=2)
-
-    _colored_line(ax, x, r["upper"].to_numpy(), r["color_upper"].to_numpy(), [BLUE, RED])
-    _colored_line(ax, x, r["lower"].to_numpy(), r["color_lower"].to_numpy(), [BLUE, RED])
-    ax.plot(x, r["mid"].to_numpy(), color=GOLD, lw=1.2, zorder=3)
-
-    sig = r["signal"].to_numpy()
-    pad = (np.nanmax(h) - np.nanmin(l)) * 0.02 or (np.nanmax(c) - np.nanmin(c)) * 0.02
-    up = np.flatnonzero(sig == 1)
-    dn = np.flatnonzero(sig == -1)
-    ax.scatter(up, l[up] - pad, marker="^", s=90, color=UP, zorder=4)
-    ax.scatter(dn, h[dn] + pad, marker="v", s=90, color=DOWN, zorder=4)
-
-    lo = np.nanmin(np.r_[l, r["upper"], r["lower"]])
-    hi = np.nanmax(np.r_[h, r["upper"], r["lower"]])
-    ax.set_ylim(lo - (hi - lo) * 0.05, hi + (hi - lo) * 0.05)
-    ax.set_ylabel(y_label)
-    ax.legend(handles=[
-        Line2D([0], [0], color=BLUE, lw=2, label="Robust: adaptive-MA line"),
-        Line2D([0], [0], color=RED, lw=2, label="Robust: trailing band"),
-        Line2D([0], [0], color=GOLD, lw=1.5, label="Robust: mid"),
-    ], loc="upper left", frameon=True, facecolor=PANEL, edgecolor=GRID, fontsize=9)
-
-    trend = "BULL" if info["state"] == 1 else "BEAR"
-    ax.set_title(
-        f"{title} | Robust + Swing | {info['date']:%Y-%m-%d} "
-        f"close {fmt.format(info['close'])} | Robust: {trend}",
-        fontsize=13, color="#3B3320", loc="left", pad=10)
-
-    sv = s["swing"].to_numpy()
-    _colored_line(ax2, x, sv, s["color"].to_numpy(), SWING_COLORS, lw=2.0)
-    for lv in (60, 40):
-        ax2.axhline(lv, color="#9AA0A6", lw=1, ls=(0, (3, 1, 1, 1, 1, 1)), zorder=1)
-    ymin = min(np.nanmin(sv), 40) - 5
-    ymax = max(np.nanmax(sv), 60) + 5
-    ax2.set_ylim(ymin, ymax)
-    ax2.set_ylabel("Swing")
-    ax2.text(0.995, 0.06, f"Swing {info['swing']:.2f}", transform=ax2.transAxes,
-             ha="right", fontsize=10, color="#3B3320")
-
-    step = max(1, len(d) // 10)
-    ticks = np.arange(0, len(d), step)
-    ax2.set_xticks(ticks)
-    ax2.set_xticklabels([f"{d.index[i]:%Y-%m-%d}" for i in ticks], rotation=0, fontsize=9)
-    ax.set_xlim(-1, len(d) + 1)
-
-    fig.savefig(path, dpi=110, facecolor=BG, bbox_inches="tight")
-    plt.close(fig)
-    return path
-
-
-# ----------------------------------------------------------------------------
-def build_message_fa(asset_title: str, unit: str, source: str, i: dict,
-                      header_extra: str = "") -> str:
-    bull = i["state"] == 1
-    trend = "صعودی 🟢" if bull else "نزولی 🔴"
-    trail_name = "حمایت متحرک (باند پایین)" if bull else "مقاومت متحرک (باند بالا)"
-    side = "بالای" if i["dist_pct"] >= 0 else "زیر"
-
-    L = []
-    L.append(f"📊 <b>بررسی روزانه {asset_title}</b>")
-    L.append(f"📅 {jalali(i['date'])}  |  {i['date']:%Y-%m-%d}")
-    L.append(f"💰 قیمت: <b>{i['close']:,.0f}</b> {unit}  (منبع: {source})")
-    if header_extra:
-        L.append(header_extra)
-    L.append("")
-    L.append("━━━ <b>اندیکاتور Robust</b> ━━━")
-    L.append(f"روند فعلی: <b>{trend}</b>")
-    if i["since"] is not None:
-        L.append(f"مدت ماندن در این روند: {i['since']} کندل روزانه")
-    L.append(f"{trail_name}: {i['trail']:,.0f}")
-    if i["x0"]:
-        L.append(f"فاصله قیمت از آن: {abs(i['dist_pct']):.2f}٪ ({side} باند) ≈ {abs(i['dist_x0']):.2f} برابر رنج x0")
-    L.append(f"خط میانی: {i['mid']:,.0f}")
-    if i["pending"]:
-        nxt = "نزولی" if bull else "صعودی"
-        L.append("")
-        L.append(f"⚠️ آخرین مقدار از باند عبور کرده است؛ طبق منطق اندیکاتور "
-                 f"تغییر روند به <b>{nxt}</b> در به‌روزرسانی بعدی ثبت می‌شود.")
-    else:
-        sign = "زیر" if bull else "بالای"
-        L.append(f"سطح تقریبی تغییر روند: {sign} {i['flip_level']:,.0f}")
-
-    if i["flips"]:
-        L.append("")
-        L.append("آخرین تغییر روندها:")
-        for f in i["flips"]:
-            arrow = "🟢 صعودی" if f["dir"] == 1 else "🔴 نزولی"
-            L.append(f"• {jalali(f['break_date'])} ({f['break_date']:%Y-%m-%d}) → {arrow} | {f['break_close']:,.0f}")
-
-    L.append("")
-    L.append("━━━ <b>اندیکاتور Swing</b> ━━━")
-    zone = {"above60": "بالای سطح ۶۰", "below40": "زیر سطح ۴۰", "mid": "بین ۴۰ و ۶۰"}[i["zone"]]
-    slope = "در حال افزایش ↗️" if i["swing"] > i["swing_prev"] else "در حال کاهش ↘️"
-    L.append(f"مقدار Swing: <b>{i['swing']:.2f}</b> (دیروز {i['swing_prev']:.2f}) – {slope}")
-    L.append(f"موقعیت: {zone}")
-    L.append(f"RSI(14) خام: {i['rsi']:.2f}")
-    return "\n".join(L)
-
-
-# ----------------------------------------------------------------------------
-def _post(url, **kw):
-    for attempt in range(3):
-        try:
-            r = requests.post(url, timeout=60, **kw)
-            if r.ok:
-                return r
-            print("Telegram error:", r.status_code, r.text[:200], file=sys.stderr)
-        except requests.RequestException as e:
-            print("Telegram request failed:", e, file=sys.stderr)
-        time.sleep(3 * (attempt + 1))
-    raise RuntimeError("Telegram send failed after 3 attempts")
-
-
-def send_photo(token, chat_id, path, caption=""):
-    with open(path, "rb") as f:
-        _post(f"https://api.telegram.org/bot{token}/sendPhoto",
-              data={"chat_id": chat_id, "caption": caption[:1000]},
-              files={"photo": f})
-
-
-def send_text(token, chat_id, text, limit=4000):
-    chunks, cur = [], ""
-    for line in text.split("\n"):
-        if len(cur) + len(line) + 1 > limit:
-            chunks.append(cur)
-            cur = ""
-        cur += line + "\n"
-    if cur.strip():
-        chunks.append(cur)
-    for ch in chunks:
-        _post(f"https://api.telegram.org/bot{token}/sendMessage",
-              data={"chat_id": chat_id, "text": ch, "parse_mode": "HTML",
-                    "disable_web_page_preview": True})
+if __name__ == "__main__":
+    # usage: python swing_robust.py data.csv [H1|D1|...]
+    # CSV columns: time,open,high,low,close (time parseable by pandas)
+    path = sys.argv[1]
+    tf = sys.argv[2] if len(sys.argv) > 2 else None
+    data = pd.read_csv(path, parse_dates=["time"], index_col="time").sort_index()
+    print(swing(data["close"]).tail())
+    print(robust(data, period_seconds=tf).tail())
