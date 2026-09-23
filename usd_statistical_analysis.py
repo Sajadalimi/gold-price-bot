@@ -2,8 +2,7 @@ import os
 import numpy as np
 import pandas as pd
 import requests
-import finpy_tse as fpy
-import jdatetime
+import algotik_tse as att
 from datetime import datetime
 from scipy import stats
 import warnings
@@ -12,31 +11,33 @@ warnings.filterwarnings('ignore')
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 
-START_DATE = '1400-01-01'  # شروع ثابت، پایان همیشه خودکار = امروز شمسی
+YEARS_OF_HISTORY = 2
+LOOKBACK_DAYS = int(365 * YEARS_OF_HISTORY)
 
 
-def get_today_jalali():
-    return jdatetime.date.today().strftime('%Y-%m-%d')
+def fetch_usd_history():
+    """
+    دریافت تاریخچه قیمت دلار از algotik_tse (منبع TGJU)
+    این تابع جایگزین نسخه قبلی (Navasan API) شده چون algotik_tse.get_currency
+    روی GitHub Actions هم به‌درستی کار می‌کند و نیازی به کلید API ندارد.
+    """
+    print("Fetching USD history from algotik_tse (TGJU)...")
 
-
-def fetch_usd_data():
-    end_date = get_today_jalali()
-    print(f"Fetching USD/RIAL data from {START_DATE} to {end_date} (today, Jalali)...")
-
-    data = fpy.Get_USD_RIAL(
-        start_date=START_DATE,
-        end_date=end_date,
-        ignore_date=False,
-        show_weekday=False,
-        double_date=False
-    )
-    df = pd.DataFrame(data) if not isinstance(data, pd.DataFrame) else data.copy()
+    df = att.get_currency(
+        name="dollar",
+        limit=LOOKBACK_DAYS,
+        date_format="gregorian",
+        ascending=True,
+        progress=False
+    ).copy()
 
     if df.empty:
-        raise RuntimeError("داده معتبر دلار دریافت نشد")
+        raise RuntimeError("داده‌ای از algotik_tse دریافت نشد")
 
-    df = df.reset_index()
-    print(f"USD data shape: {df.shape}")
+    df["Close"] = pd.to_numeric(df["Close"], errors="coerce")
+    df = df[["Close"]].dropna().reset_index(drop=True)
+
+    print(f"USD history shape: {df.shape}")
     return df
 
 
@@ -91,6 +92,75 @@ def markov_chain_prediction(prices, n_states=5, n_days=7):
     return predicted[1:]
 
 
+def moving_average_zone_analysis(prices, window, traditional_ceiling_pct=None, traditional_floor_pct=None):
+    """
+    فاصله قیمت از میانگین متحرک (window روزه) به درصد را محاسبه می‌کند،
+    و بر اساس کل تاریخچه موجود، صدک‌های واقعی (empirical) برای تشخیص
+    مناطق «معمولاً گران» و «معمولاً ارزان» به دست می‌آورد.
+    """
+    ma_series = prices.rolling(window).mean()
+    distance_pct_series = ((prices - ma_series) / ma_series * 100).dropna()
+
+    if distance_pct_series.empty:
+        return None
+
+    current_distance_pct = distance_pct_series.iloc[-1]
+
+    # صدک‌های تاریخی: ۹۰ام به‌عنوان مرز منطقه گران، ۱۰ام به‌عنوان مرز منطقه ارزان
+    empirical_expensive = float(np.percentile(distance_pct_series, 90))
+    empirical_cheap = float(np.percentile(distance_pct_series, 10))
+
+    if current_distance_pct >= empirical_expensive:
+        empirical_zone = "🔴 در منطقه گران تاریخی (صدک ۹۰ به بالا)"
+    elif current_distance_pct <= empirical_cheap:
+        empirical_zone = "🟢 در منطقه ارزان تاریخی (صدک ۱۰ به پایین)"
+    else:
+        empirical_zone = "⚪ خارج از مناطق افراطی تاریخی"
+
+    result = {
+        "window": window,
+        "current_distance_pct": current_distance_pct,
+        "empirical_expensive": empirical_expensive,
+        "empirical_cheap": empirical_cheap,
+        "empirical_zone": empirical_zone,
+    }
+
+    if traditional_ceiling_pct is not None and traditional_floor_pct is not None:
+        if current_distance_pct >= traditional_ceiling_pct:
+            traditional_zone = f"🔴 بالای سقف قاعده کلاسیک (+{traditional_ceiling_pct:.0f}%)"
+        elif current_distance_pct <= traditional_floor_pct:
+            traditional_zone = f"🟢 پایین کف قاعده کلاسیک ({traditional_floor_pct:.0f}%)"
+        else:
+            traditional_zone = "⚪ داخل بازه عادی (قاعده کلاسیک)"
+        result["traditional_ceiling_pct"] = traditional_ceiling_pct
+        result["traditional_floor_pct"] = traditional_floor_pct
+        result["traditional_zone"] = traditional_zone
+
+    return result
+
+
+def format_ma_zone_section(ma_result, title):
+    if ma_result is None:
+        return f"{title}: داده کافی برای محاسبه وجود ندارد\n"
+
+    lines = [
+        f"<b>{title}</b>",
+        f"فاصله فعلی از میانگین: {ma_result['current_distance_pct']:+.2f}%",
+    ]
+
+    if "traditional_zone" in ma_result:
+        lines.append(
+            f"طبق قاعده کلاسیک (سقف +{ma_result['traditional_ceiling_pct']:.0f}% / "
+            f"کف {ma_result['traditional_floor_pct']:.0f}%): {ma_result['traditional_zone']}"
+        )
+
+    lines.append(
+        f"طبق آمار تاریخی همین دارایی (صدک ۹۰: {ma_result['empirical_expensive']:+.1f}% / "
+        f"صدک ۱۰: {ma_result['empirical_cheap']:+.1f}%): {ma_result['empirical_zone']}"
+    )
+    return "\n".join(lines) + "\n"
+
+
 def statistical_diagnostics(prices):
     returns = prices.pct_change().dropna()
     diagnostics = {
@@ -108,7 +178,7 @@ def statistical_diagnostics(prices):
     return diagnostics
 
 
-def build_caption(prices, mc_mean, mc_lower, mc_upper, markov_pred, diagnostics):
+def build_caption(prices, mc_mean, mc_lower, mc_upper, markov_pred, diagnostics, ma200_result, ma20_result):
     current_price = float(prices.iloc[-1])
     today_g = datetime.now().strftime("%Y-%m-%d")
 
@@ -128,15 +198,20 @@ def build_caption(prices, mc_mean, mc_lower, mc_upper, markov_pred, diagnostics)
         else:
             normality_note = "توزیع بازده‌ها نسبتاً نرمال است"
 
+    ma200_section = format_ma_zone_section(ma200_result, "📏 فاصله از میانگین ۲۰۰ روزه")
+    ma20_section = format_ma_zone_section(ma20_result, "📏 فاصله از میانگین ۲۰ روزه")
+
     caption = (
-        "💵 <b>تحلیل آماری دلار/ریال (بازار آزاد)</b>\n"
-        f"تاریخ گزارش: {today_g}\n\n"
-        f"💰 قیمت فعلی: {current_price:,.0f} ریال\n\n"
+        "💵 <b>تحلیل آماری دلار (بازار آزاد تهران)</b>\n"
+        f"منبع: algotik_tse (TGJU) | تاریخ گزارش: {today_g}\n\n"
+        f"💰 قیمت فعلی: {current_price:,.0f} تومان\n\n"
+        f"{ma200_section}\n"
+        f"{ma20_section}\n"
         "📊 <b>پیش‌بینی ۷ روز آینده:</b>\n"
-        f"• مونت‌کارلو: {mc_7day:,.0f} ریال ({mc_change_pct:+.2f}%)\n"
+        f"• مونت‌کارلو: {mc_7day:,.0f} تومان ({mc_change_pct:+.2f}%)\n"
         f"   بازه اطمینان ۹۵٪: {mc_lower[-1]:,.0f} تا {mc_upper[-1]:,.0f}\n"
-        f"• زنجیره مارکوف: {markov_7day:,.0f} ریال ({markov_change_pct:+.2f}%)\n"
-        f"• میانگین ترکیبی: {ensemble_7day:,.0f} ریال {trend_arrow} ({ensemble_change_pct:+.2f}%)\n\n"
+        f"• زنجیره مارکوف: {markov_7day:,.0f} تومان ({markov_change_pct:+.2f}%)\n"
+        f"• میانگین ترکیبی: {ensemble_7day:,.0f} تومان {trend_arrow} ({ensemble_change_pct:+.2f}%)\n\n"
         "📈 <b>آمار توصیفی بازده روزانه:</b>\n"
         f"• میانگین: {diagnostics['mean_daily_return_pct']:+.3f}%\n"
         f"• انحراف معیار: {diagnostics['std_daily_return_pct']:.3f}%\n"
@@ -164,9 +239,8 @@ def send_message_to_telegram(text):
 
 
 def main():
-    print("🚀 Starting daily USD/RIAL statistical analysis...")
-    df = fetch_usd_data()
-
+    print("🚀 Starting daily USD statistical analysis (algotik_tse)...")
+    df = fetch_usd_history()
     prices = df["Close"].astype(float)
 
     print("Running Monte Carlo simulation...")
@@ -178,7 +252,13 @@ def main():
     print("Computing statistical diagnostics...")
     diagnostics = statistical_diagnostics(prices)
 
-    caption = build_caption(prices, mc_mean, mc_lower, mc_upper, markov_pred, diagnostics)
+    print("Computing moving average zone analysis (200d and 20d)...")
+    ma200_result = moving_average_zone_analysis(
+        prices, window=200, traditional_ceiling_pct=25, traditional_floor_pct=-10
+    )
+    ma20_result = moving_average_zone_analysis(prices, window=20)
+
+    caption = build_caption(prices, mc_mean, mc_lower, mc_upper, markov_pred, diagnostics, ma200_result, ma20_result)
     send_message_to_telegram(caption)
     print("Sent to Telegram successfully.")
 
