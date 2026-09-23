@@ -2,52 +2,40 @@ import os
 import numpy as np
 import pandas as pd
 import requests
-from datetime import datetime, timedelta
+import algotik_tse as att
+from datetime import datetime
 from scipy import stats
 import warnings
 warnings.filterwarnings('ignore')
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
-NAVASAN_API_KEY = os.environ["NAVASAN_API_KEY"]
 
-ITEM = "usd_sell"  # دلار تهران فروش
 YEARS_OF_HISTORY = 2
+LOOKBACK_DAYS = int(365 * YEARS_OF_HISTORY)
 
 
 def fetch_usd_history():
     """
-    دریافت تاریخچه OHLC دلار از وب سرویس نوسان
+    دریافت تاریخچه قیمت دلار از algotik_tse (منبع TGJU)
+    این تابع جایگزین نسخه قبلی (Navasan API) شده چون algotik_tse.get_currency
+    روی GitHub Actions هم به‌درستی کار می‌کند و نیازی به کلید API ندارد.
     """
-    end_ts = int(datetime.utcnow().timestamp())
-    start_ts = int((datetime.utcnow() - timedelta(days=365 * YEARS_OF_HISTORY)).timestamp())
+    print("Fetching USD history from algotik_tse (TGJU)...")
 
-    print(f"Fetching USD OHLC history from Navasan API...")
-    url = "http://api.navasan.tech/ohlcSearch/"
-    params = {
-        "api_key": NAVASAN_API_KEY,
-        "item": ITEM,
-        "start": start_ts,
-        "end": end_ts,
-    }
-    r = requests.get(url, params=params, timeout=20)
-    r.raise_for_status()
-    data = r.json()
+    df = att.get_currency(
+        name="dollar",
+        limit=LOOKBACK_DAYS,
+        date_format="gregorian",
+        ascending=True,
+        progress=False
+    ).copy()
 
-    # پاسخ ممکن است آرایه یا دیکشنری از رکوردها باشد؛ هر دو حالت را پوشش می‌دهیم
-    if isinstance(data, dict):
-        records = list(data.values())
-    else:
-        records = data
+    if df.empty:
+        raise RuntimeError("داده‌ای از algotik_tse دریافت نشد")
 
-    if not records:
-        raise RuntimeError("داده‌ای از نوسان دریافت نشد")
-
-    df = pd.DataFrame(records)
-    for col in ["open", "high", "low", "close"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    df["timestamp"] = pd.to_numeric(df["timestamp"], errors="coerce")
-    df = df.dropna(subset=["close"]).sort_values("timestamp").reset_index(drop=True)
+    df["Close"] = pd.to_numeric(df["Close"], errors="coerce")
+    df = df[["Close"]].dropna().reset_index(drop=True)
 
     print(f"USD history shape: {df.shape}")
     return df
@@ -215,7 +203,7 @@ def build_caption(prices, mc_mean, mc_lower, mc_upper, markov_pred, diagnostics,
 
     caption = (
         "💵 <b>تحلیل آماری دلار (بازار آزاد تهران)</b>\n"
-        f"منبع: Navasan API | تاریخ گزارش: {today_g}\n\n"
+        f"منبع: algotik_tse (TGJU) | تاریخ گزارش: {today_g}\n\n"
         f"💰 قیمت فعلی: {current_price:,.0f} تومان\n\n"
         f"{ma200_section}\n"
         f"{ma20_section}\n"
@@ -251,9 +239,9 @@ def send_message_to_telegram(text):
 
 
 def main():
-    print("🚀 Starting daily USD statistical analysis (Navasan API)...")
+    print("🚀 Starting daily USD statistical analysis (algotik_tse)...")
     df = fetch_usd_history()
-    prices = df["close"].astype(float)
+    prices = df["Close"].astype(float)
 
     print("Running Monte Carlo simulation...")
     mc_mean, mc_lower, mc_upper = monte_carlo_simulation(prices)
@@ -277,4 +265,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
