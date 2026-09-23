@@ -310,4 +310,4 @@ if __name__ == "__main__":
     data = pd.read_csv(path, parse_dates=["time"], index_col="time").sort_index()
     print(swing(data["close"]).tail())
     print(robust(data, period_seconds=tf).tail())
-S
+
