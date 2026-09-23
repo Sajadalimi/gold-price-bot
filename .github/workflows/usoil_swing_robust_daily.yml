@@ -1,0 +1,30 @@
+name: USOIL Swing+Robust Daily
+
+on:
+  schedule:
+    - cron: "41 7 * * *"   # unique, non-round minute — different from the other agents
+  workflow_dispatch: {}
+
+concurrency:
+  group: usoil-swing-robust-daily
+  cancel-in-progress: true
+
+jobs:
+  run-agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run usoil_swing_robust_agent.py
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python usoil_swing_robust_agent.py
