@@ -2,13 +2,8 @@ name: USD Statistical Analysis to Telegram
 
 on:
   schedule:
-    # قبلاً 45 6 که دقیقاً با fair-value-gold.yml تداخل داشت
-    - cron: "58 6 * * *"
+    - cron: "45 6 * * *"  # 10:15 صبح تهران (UTC+3:30) = 06:45 UTC
   workflow_dispatch: {}
-
-concurrency:
-  group: ${{ github.workflow }}
-  cancel-in-progress: false
 
 jobs:
   send-analysis:
@@ -29,5 +24,4 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-          NAVASAN_API_KEY: ${{ secrets.NAVASAN_API_KEY }}
         run: python usd_statistical_analysis_v2.py
