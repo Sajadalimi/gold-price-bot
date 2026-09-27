@@ -1,0 +1,9 @@
+{
+  "name": "tgju-snapshot-agent",
+  "version": "1.0.0",
+  "private": true,
+  "main": "tgju_snapshot_agent.js",
+  "dependencies": {
+    "dollar-tomans-api": "^1.0.0"
+  }
+}
