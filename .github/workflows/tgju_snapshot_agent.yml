@@ -1,0 +1,27 @@
+name: TGJU Snapshot to Telegram
+
+on:
+  schedule:
+    - cron: "17 */3 * * *"  # هر ۳ ساعت، دقیقهٔ غیرگرد برای جلوگیری از تداخل با سایر کرون‌ها
+  workflow_dispatch: {}
+
+jobs:
+  send-snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Run agent
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: node tgju_snapshot_agent.js
