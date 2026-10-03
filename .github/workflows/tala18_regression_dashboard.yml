@@ -1,0 +1,40 @@
+name: TALA 18G Regression Dashboard to Telegram
+
+on:
+  schedule:
+    # 06:53 UTC = 10:23 تهران (UTC+3:30) — قبل از ساعت ۱۲ ظهر، با فاصله برای تأخیر احتمالی GitHub Actions
+    - cron: "53 6 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write   # برای ذخیره کش تاریخچه قیمت در ریپو
+
+jobs:
+  send-dashboard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install algotik-tse numpy pandas requests matplotlib jdatetime
+
+      - name: Run TALA 18G dashboard
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python tala18_regression_dashboard.py
+
+      # نسخه پشتیبان تاریخچه (اگر دریافت زنده روزی خطا داد، از همین استفاده می‌شود)
+      - name: Commit updated price cache
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add data/tala18_history.csv || true
+          git diff --cached --quiet || git commit -m "chore: update tala18 price cache [skip ci]"
+          git push || true
