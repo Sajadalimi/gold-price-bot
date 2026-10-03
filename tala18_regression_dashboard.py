@@ -6,7 +6,7 @@ Daily agent (runs before 12:00 Tehran time via GitHub Actions) that:
 1. Pulls the full OHLC history of 18k gold (per gram) from TGJU via
    algotik_tse (att.get_currency, no API key / no quota). A CSV copy is kept
    in the repo as a fallback if the live fetch fails.
-2. Builds WEEKLY candles (Saturday-Friday weeks, matching the Iranian market).
+2. Builds MONTHLY candles (as in the reference dashboard); Z-scores use DAILY closes.
 3. Fits a log-linear regression trend on MONTHLY closes:
         ln(P) = a + b * t(months)
    -> monthly growth, annualized growth, residual sigma (log), R2 (log & price),
@@ -15,7 +15,7 @@ Daily agent (runs before 12:00 Tehran time via GitHub Actions) that:
    forecast date (Dec 31 of the current year) -> FORECAST SUMMARY box.
 5. Computes two Z-scores:
       - Regression Z-score : (ln P - trend) / residual sigma
-      - Rolling Z-score    : 52-week rolling z of ln P
+      - Rolling Z-score    : 60-trading-day rolling z of ln P (short-term swing)
 6. Historical-analog backtest: past weeks with a similar regression Z ->
    forward 4/13/26-week return distribution -> probabilistic price scenarios.
 7. Renders the 3-panel dashboard (cream/light theme, English axis labels)
@@ -65,10 +65,14 @@ HISTORY_LIMIT = 4000                  # آخرین N رکورد (≈ ۱۱ سال
 # مقدار بود، داده تومان فرض می‌شود و ×۱۰ می‌شود. (طلای ۱۸ ≈ ۲۵۰ میلیون ریال)
 RIAL_SANITY_MIN = 1e8
 TOMAN_TO_RIAL = 10   # برای تبدیل ریال→تومان در متن گزارش (نمایش)
-ROLLING_WEEKS = 52
+ROLLING_DAYS = 60                     # پنجره Rolling Z (روز معاملاتی) برای نوسان‌گیری کوتاه‌مدت
 ANALOG_Z_TOL = 0.30
-MIN_ANALOG_SAMPLES = 8
-FORWARD_WEEKS = {"۱ ماه (۴ هفته)": 4, "۳ ماه (۱۳ هفته)": 13, "۶ ماه (۲۶ هفته)": 26}
+ANALOG_ROLL_TOL = 0.30
+MIN_ANALOG_SAMPLES = 30
+FORWARD_DAYS = {"۱ ماه": 30, "۳ ماه": 90, "۶ ماه": 180}          # بک‌تست Regression Z
+FORWARD_DAYS_SHORT = {"۱ هفته": 7, "۲ هفته": 14, "۱ ماه": 30}      # بک‌تست Rolling Z
+MIN_SHORT_SAMPLES = 15
+DATE_TOL_DAYS = 5
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 DATA_DIR.mkdir(exist_ok=True)
@@ -156,39 +160,38 @@ def get_history() -> pd.DataFrame:
     return df
 
 
-def to_weekly(df: pd.DataFrame) -> pd.DataFrame:
-    # هفته ایرانی: شنبه تا جمعه
-    w = df.resample("W-FRI").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
-    return w
+def month_end_resample(obj, how):
+    try:
+        return obj.resample("ME").agg(how)
+    except ValueError:  # pandas < 2.2
+        return obj.resample("M").agg(how)
 
 
 # ----------------------------------------------------------------------------
-# 2. REGRESSION
+# 2. REGRESSION  (ماهانه برای برازش و کندل؛ روزانه برای Z-Score)
 # ----------------------------------------------------------------------------
 DAYS_PER_MONTH = 30.4375
 
 
-def fit_regression(daily: pd.DataFrame, weekly: pd.DataFrame) -> dict:
-    t0 = weekly.index[0]
+def fit_regression(daily: pd.DataFrame) -> dict:
+    t0 = daily.index[0]
 
-    try:
-        monthly = daily["close"].resample("ME").last().dropna()
-    except ValueError:  # pandas < 2.2
-        monthly = daily["close"].resample("M").last().dropna()
+    # --- کندل‌های ماهانه (OHLC) ---
+    monthly = month_end_resample(daily, {"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
+    # تاریخ واقعی آخرین روز داده در هر ماه (برای ماه جاری ناقص، همان آخرین روز موجود)
+    real_last = pd.Series(daily.index, index=daily.index).groupby(daily.index.to_period("M")).max()
+    monthly["real_date"] = [real_last[p] for p in monthly.index.to_period("M")]
+    monthly["period_start"] = monthly.index.to_period("M").start_time
 
-    tm = ((monthly.index - t0).days / DAYS_PER_MONTH).values.astype(float)
-    ym = np.log(monthly.values.astype(float))
+    # --- رگرسیون لگاریتمی روی کلوزهای ماهانه ---
+    tm = ((monthly["real_date"] - t0).dt.days / DAYS_PER_MONTH).values.astype(float)
+    ym = np.log(monthly["close"].values.astype(float))
     slope, intercept = np.polyfit(tm, ym, 1)
 
     fit_m = intercept + slope * tm
-    resid_m = ym - fit_m
-    sigma = float(resid_m.std(ddof=2))
-
-    ss_res = float(((ym - fit_m) ** 2).sum())
-    ss_tot = float(((ym - ym.mean()) ** 2).sum())
-    r2_log = 1 - ss_res / ss_tot
-
-    pm = monthly.values.astype(float)
+    sigma = float((ym - fit_m).std(ddof=2))
+    r2_log = 1 - float(((ym - fit_m) ** 2).sum()) / float(((ym - ym.mean()) ** 2).sum())
+    pm = monthly["close"].values.astype(float)
     pred_p = np.exp(fit_m)
     r2_price = 1 - float(((pm - pred_p) ** 2).sum()) / float(((pm - pm.mean()) ** 2).sum())
     mape = float(np.mean(np.abs((pm - pred_p) / pm)) * 100)
@@ -197,19 +200,18 @@ def fit_regression(daily: pd.DataFrame, weekly: pd.DataFrame) -> dict:
         t = (pd.DatetimeIndex(ts) - t0).days / DAYS_PER_MONTH
         return np.exp(intercept + slope * np.asarray(t, dtype=float))
 
-    wk = weekly.copy()
-    wk["trend"] = trend_at(wk.index)
-    wk["ln_p"] = np.log(wk["close"])
-    wk["z"] = (wk["ln_p"] - np.log(wk["trend"])) / sigma
-    roll_mean = wk["ln_p"].rolling(ROLLING_WEEKS, min_periods=ROLLING_WEEKS).mean()
-    roll_std = wk["ln_p"].rolling(ROLLING_WEEKS, min_periods=ROLLING_WEEKS).std()
-    wk["rolling_z"] = (wk["ln_p"] - roll_mean) / roll_std
-
-    monthly_growth = math.exp(slope) - 1
-    annual_growth = math.exp(slope * 12) - 1
+    # --- Z-Score ها روی داده روزانه ---
+    d = daily.copy()
+    d["trend"] = trend_at(d.index)
+    d["ln_p"] = np.log(d["close"])
+    d["z"] = (d["ln_p"] - np.log(d["trend"])) / sigma
+    d["roll_mean"] = d["ln_p"].rolling(ROLLING_DAYS, min_periods=ROLLING_DAYS).mean()
+    d["roll_std"] = d["ln_p"].rolling(ROLLING_DAYS, min_periods=ROLLING_DAYS).std()
+    d["rolling_z"] = (d["ln_p"] - d["roll_mean"]) / d["roll_std"]
 
     return {
-        "weekly": wk,
+        "daily": d,
+        "monthly": monthly,
         "t0": t0,
         "slope": float(slope),
         "intercept": float(intercept),
@@ -218,8 +220,8 @@ def fit_regression(daily: pd.DataFrame, weekly: pd.DataFrame) -> dict:
         "r2_price": r2_price,
         "mape": mape,
         "n_obs": int(len(monthly)),
-        "monthly_growth": monthly_growth,
-        "annual_growth": annual_growth,
+        "monthly_growth": math.exp(slope) - 1,
+        "annual_growth": math.exp(slope * 12) - 1,
         "trend_at": trend_at,
         "since": monthly.index[0],
     }
@@ -244,52 +246,61 @@ def forecast_summary(reg: dict, last_date: pd.Timestamp) -> dict:
 
 
 # ----------------------------------------------------------------------------
-# 3. HISTORICAL-ANALOG BACKTEST
+# 3. HISTORICAL-ANALOG BACKTESTS (بر پایه تاریخ تقویمی، مقاوم به تعطیلی/خلأ داده)
 # ----------------------------------------------------------------------------
-def analog_backtest(wk: pd.DataFrame) -> dict:
-    z_now = float(wk["z"].iloc[-1])
-    max_h = max(FORWARD_WEEKS.values())
-    pool = wk.iloc[:-max_h]
-    analogs = pool[(pool["z"] - z_now).abs() <= ANALOG_Z_TOL]
-    out = {"z_now": z_now, "n_analogs": int(len(analogs)), "horizons": {}}
+def forward_returns(close: pd.Series, dates, horizon_days: int) -> np.ndarray:
+    idx = close.index
+    targets = pd.DatetimeIndex(dates) + pd.Timedelta(days=horizon_days)
+    pos = idx.searchsorted(targets)
+    ok = pos < len(idx)
+    pos_ok = pos[ok]
+    gap = (idx[pos_ok] - targets[ok]).days
+    good = gap <= DATE_TOL_DAYS
+    base = close.reindex(pd.DatetimeIndex(dates)[ok][good]).values
+    fut = close.values[pos_ok[good]]
+    return (fut / base - 1) * 100
 
-    close = wk["close"].values
-    pos = {d: i for i, d in enumerate(wk.index)}
-    for label, h in FORWARD_WEEKS.items():
-        rets = []
-        for d in analogs.index:
-            i = pos[d]
-            if i + h < len(close):
-                rets.append((close[i + h] / close[i] - 1) * 100)
-        rets = np.array(rets)
-        if len(rets) >= MIN_ANALOG_SAMPLES:
-            out["horizons"][label] = {
-                "n": len(rets),
-                "mean": float(rets.mean()),
-                "median": float(np.median(rets)),
-                "win": float((rets > 0).mean() * 100),
-                "p10": float(np.percentile(rets, 10)),
-                "p25": float(np.percentile(rets, 25)),
-                "p75": float(np.percentile(rets, 75)),
-                "p90": float(np.percentile(rets, 90)),
-            }
-        else:
-            out["horizons"][label] = None
+
+def summarize(rets: np.ndarray, min_n: int):
+    if len(rets) < min_n:
+        return None
+    return {
+        "n": int(len(rets)),
+        "mean": float(rets.mean()),
+        "median": float(np.median(rets)),
+        "win": float((rets > 0).mean() * 100),
+        "p10": float(np.percentile(rets, 10)),
+        "p25": float(np.percentile(rets, 25)),
+        "p75": float(np.percentile(rets, 75)),
+        "p90": float(np.percentile(rets, 90)),
+    }
+
+
+def analog_backtest(d: pd.DataFrame, col: str, horizons: dict, tol: float, min_n: int) -> dict:
+    series = d[col].dropna()
+    now = float(series.iloc[-1])
+    max_h = max(horizons.values())
+    cutoff = d.index[-1] - pd.Timedelta(days=max_h + DATE_TOL_DAYS)
+    pool = series[series.index <= cutoff]
+    analog_dates = pool[(pool - now).abs() <= tol].index
+    out = {"z_now": now, "n_analogs": int(len(analog_dates)), "horizons": {}}
+    for label, h in horizons.items():
+        out["horizons"][label] = summarize(forward_returns(d["close"], analog_dates, h), min_n)
     return out
 
 
 # ----------------------------------------------------------------------------
 # 4. CHART
 # ----------------------------------------------------------------------------
-def draw_candles(ax, wk: pd.DataFrame):
+def draw_candles(ax, mo: pd.DataFrame):
     up, down = "#2f9e75", "#c0392b"
-    width = 4.2  # days
-    for d, row in wk.iterrows():
+    width = 20.0  # days (کندل ماهانه)
+    for _, row in mo.iterrows():
         color = up if row["close"] >= row["open"] else down
-        x = mdates.date2num(d)
-        ax.plot([x, x], [row["low"], row["high"]], color=color, linewidth=0.8, zorder=3)
+        x = mdates.date2num(row["period_start"] + pd.Timedelta(days=14.5))
+        ax.plot([x, x], [row["low"], row["high"]], color=color, linewidth=0.9, zorder=3)
         lo, hi = sorted([row["open"], row["close"]])
-        ax.add_patch(Rectangle((x - width / 2, lo), width, max(hi - lo, row["close"] * 0.0004),
+        ax.add_patch(Rectangle((x - width / 2, lo), width, max(hi - lo, row["close"] * 0.0005),
                                facecolor=color, edgecolor=color, linewidth=0.5, zorder=4))
 
 
@@ -302,36 +313,38 @@ def human_axis(v, _pos):
 
 
 def make_chart(reg: dict, fc: dict, path: Path):
-    wk = reg["weekly"]
+    d = reg["daily"]
+    mo = reg["monthly"]
     sigma = reg["sigma"]
-    last = wk.iloc[-1]
-    last_date = wk.index[-1]
+    last = d.iloc[-1]
+    last_date = d.index[-1]
     x_end = fc["date"] + pd.Timedelta(days=45)
 
-    # خط روند تا تاریخ پیش‌بینی
-    grid = pd.date_range(wk.index[0], fc["date"], freq="7D")
+    grid = pd.date_range(d.index[0], fc["date"], freq="7D")
+    if grid[-1] != fc["date"]:
+        grid = grid.append(pd.DatetimeIndex([fc["date"]]))
     trend_line = reg["trend_at"](grid)
 
     plt.rcParams.update({"font.family": "DejaVu Sans"})
     fig = plt.figure(figsize=(16, 14), facecolor=CREAM)
     gs = fig.add_gridspec(3, 1, height_ratios=[3.4, 1.15, 1.6], hspace=0.12)
 
-    # ---------------- Panel 1: price + channel ----------------
+    # ---------------- Panel 1: monthly candles + channel ----------------
     ax1 = fig.add_subplot(gs[0])
     ax1.set_facecolor(CREAM)
     ax1.set_yscale("log")
 
     ax1.plot(grid, trend_line, color="black", linewidth=2.0, label="Trend", zorder=5)
-    styles = {1: ("#3b4cc0", "--", 0.9), 2: ("#d9534f", "--", 0.9), 3: ("#9a9a9a", ":", 0.9)}
-    for k, (col, ls, lw) in styles.items():
-        ax1.plot(grid, trend_line * math.exp(k * sigma), color=col, linestyle=ls, linewidth=lw, zorder=2)
+    styles = {1: ("#3b4cc0", "--", 0.9, "±1σ"), 2: ("#d9534f", "--", 0.9, "±2σ"), 3: ("#9a9a9a", ":", 1.0, "±3σ")}
+    for k, (col, ls, lw, lab) in styles.items():
+        ax1.plot(grid, trend_line * math.exp(k * sigma), color=col, linestyle=ls, linewidth=lw, zorder=2, label=lab)
         ax1.plot(grid, trend_line * math.exp(-k * sigma), color=col, linestyle=ls, linewidth=lw, zorder=2)
 
-    draw_candles(ax1, wk)
+    draw_candles(ax1, mo)
 
-    ax1.set_xlim(wk.index[0] - pd.Timedelta(days=30), x_end)
-    lo = float(min(wk["low"].min(), (trend_line * math.exp(-3 * sigma)).min()))
-    hi = float(max(wk["high"].max(), fc["+3"]))
+    ax1.set_xlim(d.index[0] - pd.Timedelta(days=30), x_end)
+    lo = float(min(mo["low"].min(), (trend_line * math.exp(-3 * sigma)).min()))
+    hi = float(max(mo["high"].max(), fc["+3"]))
     ax1.set_ylim(lo * 0.85, hi * 1.15)
     ax1.yaxis.tick_right()
     ax1.yaxis.set_label_position("right")
@@ -344,7 +357,7 @@ def make_chart(reg: dict, fc: dict, path: Path):
     ax1.set_title("TALA 18G MASTER DASHBOARD — REGRESSION CHANNEL & Z-SCORES",
                   fontsize=14, fontweight="bold", pad=10)
     plt.setp(ax1.get_xticklabels(), visible=False)
-    ax1.legend(loc="upper left", bbox_to_anchor=(0.01, 0.74), frameon=False)
+    ax1.legend(loc="upper left", bbox_to_anchor=(0.01, 0.70), frameon=False, fontsize=8)
 
     forecast_txt = (
         f"FORECAST SUMMARY (TARGET: END OF {fc['jalali_year']})\n"
@@ -374,26 +387,38 @@ def make_chart(reg: dict, fc: dict, path: Path):
              fontsize=8, family="monospace",
              bbox=dict(boxstyle="round,pad=0.5", facecolor="white", edgecolor="#555", alpha=0.95), zorder=10)
 
-    # ---------------- Panel 2: rolling z ----------------
+    # ---------------- Panel 2: Rolling Z (short-term swing) ----------------
     ax2 = fig.add_subplot(gs[1], sharex=ax1)
     ax2.set_facecolor(CREAM)
-    ax2.plot(wk.index, wk["rolling_z"], color="black", linewidth=1.0)
+    rz = d["rolling_z"]
+    rmax = max(3.0, float(np.nanmax(rz)) + 0.4)
+    rmin = min(-2.5, float(np.nanmin(rz)) - 0.3)
+    ax2.axhspan(2, rmax, color="#f6d9d6", alpha=0.5)
+    ax2.axhspan(rmin, -2, color="#e3ecf5", alpha=0.6)
+    ax2.plot(d.index, rz, color="black", linewidth=0.9)
     ax2.axhline(0, color="black", linewidth=1.0)
-    ax2.axhline(2, color="#d9534f", linestyle="--", linewidth=0.9, alpha=0.8)
-    ax2.set_ylabel(f"Rolling Z-Score ({ROLLING_WEEKS}W)", fontweight="bold")
+    ax2.axhline(2, color="#d9534f", linestyle="--", linewidth=0.9)
+    ax2.axhline(-2, color="#3b6ea5", linestyle="--", linewidth=0.9)
+    rl = float(rz.iloc[-1]) if pd.notna(rz.iloc[-1]) else None
+    if rl is not None:
+        ax2.scatter([last_date], [rl], color="#6f42c1", s=40, zorder=6)
+        ax2.annotate(f"{rl:.2f}", (last_date, rl), textcoords="offset points", xytext=(6, 6),
+                     color="#6f42c1", fontweight="bold", fontsize=9)
+    ax2.set_ylim(rmin, rmax)
+    ax2.set_ylabel(f"Rolling Z-Score ({ROLLING_DAYS}D)", fontweight="bold")
     ax2.grid(True, alpha=0.3, linestyle=":")
     ax2.yaxis.tick_right()
     ax2.yaxis.set_label_position("right")
     plt.setp(ax2.get_xticklabels(), visible=False)
 
-    # ---------------- Panel 3: regression z ----------------
+    # ---------------- Panel 3: Regression Z ----------------
     ax3 = fig.add_subplot(gs[2], sharex=ax1)
     ax3.set_facecolor(CREAM)
-    zmax = max(4.0, float(np.nanmax(wk["z"])) + 0.6)
-    zmin = min(-2.5, float(np.nanmin(wk["z"])) - 0.4)
+    zmax = max(4.0, float(np.nanmax(d["z"])) + 0.6)
+    zmin = min(-2.5, float(np.nanmin(d["z"])) - 0.4)
     ax3.axhspan(2, zmax, color="#f6d9d6", alpha=0.55)
     ax3.axhspan(zmin, 0, color="#e3ecf5", alpha=0.55)
-    ax3.plot(wk.index, wk["z"], color="black", linewidth=1.1)
+    ax3.plot(d.index, d["z"], color="black", linewidth=1.0)
     ax3.axhline(0, color="black", linewidth=1.0)
     ax3.axhline(2, color="#d9534f", linestyle="--", linewidth=0.9)
     ax3.axhline(-2, color="#3b6ea5", linestyle="--", linewidth=0.9)
@@ -445,9 +470,35 @@ def classify_z(z: float):
     return "🟢🟢", "پایین‌تر از ۲σ منفی (ارزانی آماری / کف کانال)"
 
 
-def build_message(reg: dict, fc: dict, bt: dict) -> str:
-    wk = reg["weekly"]
-    last = wk.iloc[-1]
+def classify_rolling(rz: float):
+    if rz >= 2:
+        return "🔴", "کشیدگی افراطی رو به بالا نسبت به میانگین کوتاه‌مدت (Overextended)"
+    if rz >= 1:
+        return "🟠", "قوی‌تر از میانگین کوتاه‌مدت؛ روند صعودی کوتاه‌مدت سالم ولی هنوز افراطی نیست"
+    if rz > -1:
+        return "⚪", "نزدیک میانگین کوتاه‌مدت (بدون سیگنال افراطی)"
+    if rz > -2:
+        return "🟡", "زیر میانگین کوتاه‌مدت؛ پولبک/ضعف کوتاه‌مدت"
+    return "🟢", "افت افراطی رو به پایین نسبت به میانگین کوتاه‌مدت؛ احتمال برگشت (بانس) بیشتر"
+
+
+def combined_view(z: float, rz: float) -> str:
+    if z >= 2 and rz >= 2:
+        return "گرانی بلندمدت + کشیدگی کوتاه‌مدت هم‌زمان ← بیشترین ریسک اصلاح؛ خرید جدید پرریسک، مناسب مدیریت سود/کاهش حجم."
+    if z >= 2 and rz < 1:
+        return "از کانال بلندمدت گران است ولی فشار کوتاه‌مدت فروکش کرده ← اصلاح/تثبیت در حال انجام؛ منتظر تأیید بمانید."
+    if z >= 2:
+        return "سطح بلندمدت گران است ولی مومنتوم کوتاه‌مدت هنوز مثبت ← ادامه روند محتمل اما با ریسک بالا؛ حد ضرر نزدیک."
+    if z < 1 and rz <= -1.5:
+        return "قیمت از روند بلندمدت دور نشده ولی کوتاه‌مدت افت افراطی دارد ← ناحیه جذاب‌تر برای ورود پله‌ای (پولبک در روند)."
+    if rz >= 2:
+        return "رشد کوتاه‌مدت سریع‌تر از معمول است ← ورود جدید در سقف کوتاه‌مدت پرریسک؛ بهتر است منتظر پولبک بمانید."
+    return "هیچ‌کدام از دو Z-Score در منطقه افراطی هم‌جهت نیستند ← سیگنال قوی وجود ندارد."
+
+
+def build_message(reg: dict, fc: dict, bt: dict, bt_short: dict) -> str:
+    d = reg["daily"]
+    last = d.iloc[-1]
     price = float(last["close"])
     trend_now = float(last["trend"])
     z = float(last["z"])
@@ -455,24 +506,17 @@ def build_message(reg: dict, fc: dict, bt: dict) -> str:
     emoji, label = classify_z(z)
     dev_pct = (price / trend_now - 1) * 100
 
-    z_4w = float(wk["z"].iloc[-5]) if len(wk) > 5 else z
-    dz = z - z_4w
+    z_prev = float(d["z"].iloc[-31]) if len(d) > 31 else z
+    dz = z - z_prev
     if dz > 0.25:
-        momentum = f"🔺 فاصله از روند در ۴ هفته اخیر زیاد شده ({dz:+.2f} واحد Z)"
+        momentum = f"🔺 فاصله از روند در ۳۰ روز اخیر زیاد شده ({dz:+.2f} واحد Z)"
     elif dz < -0.25:
-        momentum = f"🔻 فاصله از روند در ۴ هفته اخیر کم شده ({dz:+.2f} واحد Z)"
+        momentum = f"🔻 فاصله از روند در ۳۰ روز اخیر کم شده ({dz:+.2f} واحد Z)"
     else:
         momentum = f"➖ فاصله از روند تقریباً ثابت ({dz:+.2f} واحد Z)"
 
-    rz = last["rolling_z"]
-    rz_txt = f"{rz:+.2f}" if pd.notna(rz) else "نامشخص"
-
-    # سطوح امروز
     lv = {k: trend_now * math.exp(k * sigma) for k in (3, 2, 1, -1, -2, -3)}
-
-    # درصد روزهایی که Z بالاتر/پایین‌تر از الان بوده
-    pct_rank = float((wk["z"] < z).mean() * 100)
-
+    pct_rank = float((d["z"] < z).mean() * 100)
     now_str = dt.datetime.now(dt.timezone(dt.timedelta(hours=3, minutes=30))).strftime("%Y-%m-%d")
 
     L = []
@@ -482,7 +526,7 @@ def build_message(reg: dict, fc: dict, bt: dict) -> str:
     L.append(f"💰 قیمت فعلی: <b>{toman(price)} تومان</b>")
     L.append(f"📈 خط روند امروز: {toman(trend_now)} تومان  (فاصله از روند: {fmt_pct(dev_pct)})")
     L.append(f"{emoji} <b>Regression Z-Score: {z:+.2f}</b> — {label}")
-    L.append(f"رتبه صدکی Z در کل تاریخچه: {pct_rank:.0f}٪ | Rolling Z ({ROLLING_WEEKS} هفته): {rz_txt}")
+    L.append(f"رتبه صدکی Z در کل تاریخچه: {pct_rank:.0f}٪")
     L.append(momentum)
     L.append("")
     L.append("📐 <b>کانال انحراف معیار امروز (تومان):</b>")
@@ -500,14 +544,63 @@ def build_message(reg: dict, fc: dict, bt: dict) -> str:
     L.append(f"   ±۲σ: {toman(fc['-2'])} تا {toman(fc['+2'])}")
     L.append(f"   ±۳σ: {toman(fc['-3'])} تا {toman(fc['+3'])}")
     L.append("")
-    L.append(f"📊 <b>آمار رگرسیون (لگاریتمی، {reg['n_obs']} مشاهده ماهانه از {reg['since'].year}):</b>")
-    L.append(f"   رشد ماهانه روند: {reg['monthly_growth']*100:.2f}٪ | رشد سالانه: {reg['annual_growth']*100:.1f}٪")
+    L.append(f"📊 <b>آمار رگرسیون (لگاریتمی، {reg['n_obs']} کندل ماهانه از {reg['since'].year}):</b>")
+    L.append(f"   شیب لگاریتمی ماهانه: {reg['slope']:.6f}")
+    L.append(f"   رشد ماهانه روند: {reg['monthly_growth']*100:.2f}٪ | رشد سالانه: {reg['annual_growth']*100:.2f}٪")
     L.append(f"   R² لگاریتمی: {reg['r2_log']:.4f} | R² قیمتی: {reg['r2_price']:.4f}")
-    L.append(f"   MAPE: {reg['mape']:.1f}٪ | سیگمای باقیمانده (لگ): {sigma:.4f}")
+    L.append(f"   MAPE: {reg['mape']:.2f}٪ | سیگمای باقیمانده (لگ): {sigma:.6f}")
 
+    # ---------------- Rolling Z ----------------
     L.append("")
     L.append("━━━━━━━━━━━━━━━━━━━━")
-    L.append(f"🧪 <b>بک‌تست تاریخی</b> — {bt['n_analogs']} هفته مشابه از نظر Z (±{ANALOG_Z_TOL}):")
+    L.append(f"⚡ <b>Rolling Z-Score — نوسان‌گیری کوتاه‌مدت (پنجره {ROLLING_DAYS} روزه)</b>")
+    rz = last["rolling_z"]
+    if pd.isna(rz):
+        L.append("داده کافی برای Rolling Z وجود ندارد.")
+    else:
+        rz = float(rz)
+        r_emoji, r_label = classify_rolling(rz)
+        rm, rs = float(last["roll_mean"]), float(last["roll_std"])
+        rlv = {k: math.exp(rm + k * rs) for k in (2, 1, -1, -2)}
+        rz_prev = float(d["rolling_z"].iloc[-6]) if len(d) > 6 and pd.notna(d["rolling_z"].iloc[-6]) else rz
+        L.append(f"{r_emoji} <b>Rolling Z: {rz:+.2f}</b> (۵ روز قبل: {rz_prev:+.2f}) — {r_label}")
+        L.append("سطوح قیمتی نوسان‌گیری (میانگین و انحراف معیار ۶۰ روز اخیر، تومان):")
+        L.append(f"   +۲σ کوتاه‌مدت: {toman(rlv[2])}  ← سقف نوسان‌گیری")
+        L.append(f"   +۱σ: {toman(rlv[1])}")
+        L.append(f"   میانگین ۶۰ روزه: {toman(math.exp(rm))}")
+        L.append(f"   −۱σ: {toman(rlv[-1])}")
+        L.append(f"   −۲σ کوتاه‌مدت: {toman(rlv[-2])}  ← کف نوسان‌گیری")
+        L.append("")
+        L.append("🧭 <b>برداشت ترکیبی (Regression Z + Rolling Z):</b>")
+        L.append(combined_view(z, rz))
+
+        L.append("")
+        L.append(f"🧪 بک‌تست Rolling Z — {bt_short['n_analogs']} روز مشابه (±{ANALOG_ROLL_TOL}):")
+        if bt_short["n_analogs"] < MIN_SHORT_SAMPLES:
+            L.append("⚠️ نمونه کافی نیست.")
+        else:
+            for h_label, res in bt_short["horizons"].items():
+                if res is None:
+                    L.append(f"   • {h_label}: داده کافی نیست")
+                else:
+                    L.append(f"   • {h_label}: میانگین {fmt_pct(res['mean'])} | میانه {fmt_pct(res['median'])} "
+                             f"| احتمال مثبت {res['win']:.0f}٪ | بازه ۲۵–۷۵٪: [{fmt_pct(res['p25'])}, {fmt_pct(res['p75'])}] (n={res['n']})")
+
+    L.append("")
+    L.append("📘 <b>راهنمای خواندن پنل دوم (Rolling Z-Score):</b>")
+    L.append("• این پنل فاصله قیمت را از <b>میانگین ۶۰ روز اخیر</b> (نه از روند بلندمدت) بر حسب انحراف معیار همان بازه نشان می‌دهد؛ "
+             "برای همین برای نوسان‌گیری کوتاه‌مدت (چند روز تا چند هفته) با دقت بالاتری قابل استفاده است.")
+    L.append("• بالای +۲: قیمت به‌طور افراطی از میانگین کوتاه‌مدت بالا رفته؛ ریسک اصلاح/استراحت قیمت زیاد است و خرید جدید پرریسک.")
+    L.append("• پایین −۲: افت افراطی؛ احتمال برگشت به میانگین (بانس) بیشتر است.")
+    L.append("• بین ۰ تا +۱ یا ۰ تا −۱: نوسان عادی. عبور از ۰ به بالا/پایین نشان‌دهنده تغییر سمت قیمت نسبت به میانگین کوتاه‌مدت است.")
+    L.append("• در روند صعودی بلندمدت، Rolling Z اغلب مثبت می‌ماند؛ سیگنال خوب معمولاً <b>بازگشت از زیر ۱ یا نزدیک ۰ به بالا</b> (پولبک در روند) "
+             "یا <b>برگشت از بالای ۲ به پایین</b> (پایان کشیدگی) است، نه صرفاً مثبت یا منفی بودن عدد.")
+    L.append("• بهترین کاربرد: ترکیب با پنل سوم؛ اگر Regression Z هم بالای ۲ باشد و Rolling Z هم افراطی، ریسک اصلاح بیشترین مقدار را دارد.")
+
+    # ---------------- Regression backtest ----------------
+    L.append("")
+    L.append("━━━━━━━━━━━━━━━━━━━━")
+    L.append(f"🧪 <b>بک‌تست Regression Z</b> — {bt['n_analogs']} روز مشابه (±{ANALOG_Z_TOL}):")
     if bt["n_analogs"] < MIN_ANALOG_SAMPLES:
         L.append("⚠️ نمونه تاریخی کافی برای بک‌تست معتبر نیست.")
     else:
@@ -526,8 +619,8 @@ def build_message(reg: dict, fc: dict, bt: dict) -> str:
 
     L.append("")
     L.append("ℹ️ خط روند و سیگما روی کل تاریخچه برازش شده‌اند (توصیفی است، نه مدل بدون Lookahead)؛ "
-             "نمونه‌های بک‌تست هفتگی هم‌پوشان هستند و تعداد مستقل واقعی کمتر از n است. "
-             "قیمت‌ها از دلار و تورم متأثرند و شوک‌های بیرونی می‌توانند کانال را بشکنند.")
+             "نمونه‌های بک‌تست روزانه هم‌پوشان هستند و تعداد مستقل واقعی خیلی کمتر از n است. "
+             "قیمت طلا تابع دلار و تورم است و شوک‌های بیرونی می‌توانند کانال را بشکنند.")
     L.append("⚠️ این گزارش صرفاً تحلیل آماری/احتمالاتی است و توصیه سرمایه‌گذاری محسوب نمی‌شود.")
     L.append("")
     L.append(CHANNEL_LINK)
@@ -535,12 +628,14 @@ def build_message(reg: dict, fc: dict, bt: dict) -> str:
 
 
 def build_caption(reg: dict, fc: dict) -> str:
-    wk = reg["weekly"]
-    last = wk.iloc[-1]
+    last = reg["daily"].iloc[-1]
     emoji, label = classify_z(float(last["z"]))
+    rz = last["rolling_z"]
+    rz_txt = f"{float(rz):+.2f}" if pd.notna(rz) else "—"
     return (
         "🥇 <b>داشبورد رگرسیون طلای ۱۸ عیار</b>\n"
-        f"💰 {toman(float(last['close']))} تومان | Z = <b>{float(last['z']):+.2f}</b> {emoji}\n"
+        f"💰 {toman(float(last['close']))} تومان\n"
+        f"{emoji} Regression Z = <b>{float(last['z']):+.2f}</b> | ⚡ Rolling Z = <b>{rz_txt}</b>\n"
         f"{label}\n\n"
         f"{CHANNEL_LINK}"
     )
@@ -584,13 +679,14 @@ def send_text(text: str):
 def main():
     print("🚀 Starting TALA 18G regression dashboard...")
     daily = get_history()
-    weekly = to_weekly(daily)
-    reg = fit_regression(daily, weekly)
-    fc = forecast_summary(reg, weekly.index[-1])
-    bt = analog_backtest(reg["weekly"])
+    reg = fit_regression(daily)
+    d = reg["daily"]
+    fc = forecast_summary(reg, d.index[-1])
+    bt = analog_backtest(d, "z", FORWARD_DAYS, ANALOG_Z_TOL, MIN_ANALOG_SAMPLES)
+    bt_short = analog_backtest(d, "rolling_z", FORWARD_DAYS_SHORT, ANALOG_ROLL_TOL, MIN_SHORT_SAMPLES)
 
     make_chart(reg, fc, CHART_PATH)
-    message = build_message(reg, fc, bt)
+    message = build_message(reg, fc, bt, bt_short)
     caption = build_caption(reg, fc)
     print(message)
 
