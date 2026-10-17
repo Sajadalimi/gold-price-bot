@@ -93,7 +93,7 @@ LAST_ANCHOR_DATE = pd.Timestamp("2026-08-01")
 # ----------------------------------------------------------------------------
 # HTTP helper
 # ----------------------------------------------------------------------------
-def _get(url, params=None, tries=3, timeout=45):
+def _get(url, params=None, tries=5, timeout=(15, 120)):
     last = None
     for i in range(tries):
         try:
@@ -103,7 +103,7 @@ def _get(url, params=None, tries=3, timeout=45):
         except Exception as e:  # noqa: BLE001
             last = e
             print(f"  request failed ({i + 1}/{tries}): {e}")
-            time.sleep(2 * (i + 1))
+            time.sleep(5 * (i + 1))
     raise last
 
 
@@ -155,7 +155,24 @@ def fetch_btc():
 
 
 def fetch_fred(series_id):
-    r = _get("https://fred.stlouisfed.org/graph/fredgraph.csv", params={"id": series_id})
+    api_key = os.environ.get("FRED_API_KEY")
+    if api_key:  # optional, more reliable than the CSV endpoint
+        try:
+            js = _get("https://api.stlouisfed.org/fred/series/observations",
+                      params={"series_id": series_id, "api_key": api_key, "file_type": "json",
+                              "observation_start": "2013-01-01"}).json()
+            obs = js["observations"]
+            s = pd.Series(pd.to_numeric([o["value"] for o in obs], errors="coerce").values
+                          if False else pd.to_numeric(pd.Series([o["value"] for o in obs]),
+                                                      errors="coerce").values,
+                          index=pd.to_datetime([o["date"] for o in obs])).dropna()
+            if not s.empty:
+                return s
+        except Exception as e:  # noqa: BLE001
+            print(f"FRED API failed for {series_id}, trying CSV: {e}")
+    # cosd limits the download to 2013+ (daily FX series otherwise go back to 1971 = slow)
+    r = _get("https://fred.stlouisfed.org/graph/fredgraph.csv",
+             params={"id": series_id, "cosd": "2013-01-01"})
     df = pd.read_csv(io.StringIO(r.text))
     dcol = df.columns[0]
     vcol = series_id if series_id in df.columns else df.columns[1]
