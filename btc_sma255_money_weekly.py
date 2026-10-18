@@ -33,7 +33,14 @@ Aug-2026 values (CNY 356.8T, JPY 1,280T) are given. The earlier year-end anchors
 below are approximate public figures - edit them if you have better numbers.
 The US M2 model does NOT depend on any of this and is the reference model.
 
-Env vars: BOT_TOKEN, CHAT_ID   (optional: DRY_RUN=1 -> no Telegram, just save charts)
+PART 2 - FCS Sadeqi (Sadeghi 2026, "A Probabilistic Full-Cycle Synthesis for Bitcoin"):
+  Monte Carlo (20,000 draws, fixed seed) over bottom zone x peak multiple x duration;
+  outputs expected/median peak, percentiles, event probabilities, peak-date window,
+  plus the historical-cycle table recomputed from live price data.
+  Calibration note: the paper does not state the width of the bottom-date window; a uniform
+  +-3 months around mid-Nov 2026 reproduces every number in the paper's Tables 2 and 3.
+
+Env vars: BOT_TOKEN, CHAT_ID  (optional: FRED_API_KEY, BGEOMETRICS_TOKEN, ONLY=money|fcs)   (optional: DRY_RUN=1 -> no Telegram, just save charts)
 """
 
 import io
@@ -42,6 +49,8 @@ import sys
 import time
 import traceback
 from datetime import datetime, timezone, timedelta
+
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pandas as pd
@@ -93,36 +102,105 @@ LAST_ANCHOR_DATE = pd.Timestamp("2026-08-01")
 # ----------------------------------------------------------------------------
 # HTTP helper
 # ----------------------------------------------------------------------------
-def _get(url, params=None, tries=5, timeout=(15, 120)):
+def _get(url, params=None, tries=2, timeout=(8, 25), headers=None):
     last = None
     for i in range(tries):
         try:
-            r = requests.get(url, params=params, timeout=timeout, headers=UA)
+            r = requests.get(url, params=params, timeout=timeout, headers=headers or UA)
             r.raise_for_status()
             return r
         except Exception as e:  # noqa: BLE001
             last = e
-            print(f"  request failed ({i + 1}/{tries}): {e}")
-            time.sleep(5 * (i + 1))
+            print(f"  request failed ({i + 1}/{tries}): {e}", flush=True)
+            time.sleep(3)
     raise last
 
 
 # ----------------------------------------------------------------------------
 # DATA
 # ----------------------------------------------------------------------------
+DATA_DIR = os.environ.get("DATA_DIR", "data")
+STALE = []  # names of series served from cache (shown as a warning in the report)
+
+
+def cached(name, fn, *a):
+    """Run fn(*a); on success store to data/cache_<name>.csv, on failure fall back to that file."""
+    path = os.path.join(DATA_DIR, f"cache_{name}.csv")
+    try:
+        s = fn(*a)
+        os.makedirs(DATA_DIR, exist_ok=True)
+        s.to_frame("v").to_csv(path, index_label="date")
+        return s
+    except Exception as e:  # noqa: BLE001
+        if os.path.exists(path):
+            print(f"  !! {name}: live fetch failed ({e}); USING CACHED COPY", flush=True)
+            d = pd.read_csv(path, parse_dates=["date"])
+            STALE.append(name)
+            return pd.Series(d["v"].values, index=d["date"])
+        raise
+
+
+def _bg_headers():
+    h = dict(UA)
+    tok = os.environ.get("BGEOMETRICS_TOKEN")
+    if tok:
+        h["Authorization"] = f"Bearer {tok}"
+    return h
+
+
+def fetch_bgeometrics(endpoint):
+    """BGeometrics Bitcoin Data API (the source used in the papers). Defensive parsing."""
+    print(f"Fetching BGeometrics {endpoint}...", flush=True)
+    js = _get(f"https://bitcoin-data.com/v1/{endpoint}", tries=1, timeout=(8, 60),
+              headers=_bg_headers()).json()
+    rows = js if isinstance(js, list) else js.get("data", [])
+    dates, vals = [], []
+    skip = {"d", "date", "theDay", "unixTs", "timestamp"}
+    for o in rows:
+        d = o.get("d") or o.get("date") or o.get("theDay")
+        v = None
+        for k, x in o.items():
+            if k in skip:
+                continue
+            try:
+                v = float(x)
+                break
+            except (TypeError, ValueError):
+                continue
+        if d is not None and v is not None:
+            dates.append(d)
+            vals.append(v)
+    if not dates:
+        raise RuntimeError(f"BGeometrics {endpoint}: no parsable rows")
+    s = pd.Series(vals, index=pd.to_datetime(dates).tz_localize(None).normalize())
+    return s[~s.index.duplicated(keep="last")].sort_index()
+
+
+def fetch_realized_price():
+    """Realized price (USD). BGeometrics first, CoinMetrics (CapRealUSD / SplyCur) fallback."""
+    try:
+        return float(fetch_bgeometrics("realized-price").iloc[-1])
+    except Exception as e:  # noqa: BLE001
+        print(f"  BGeometrics realized-price failed: {e}", flush=True)
+    r = _get("https://community-api.coinmetrics.io/v4/timeseries/asset-metrics",
+             {"assets": "btc", "metrics": "CapRealUSD,SplyCur", "frequency": "1d", "page_size": 5})
+    last = r.json()["data"][-1]
+    return float(last["CapRealUSD"]) / float(last["SplyCur"])
+
+
 def fetch_btc_coinmetrics():
     print("Fetching BTC price from CoinMetrics...")
     url = "https://community-api.coinmetrics.io/v4/timeseries/asset-metrics"
     params = {"assets": "btc", "metrics": "PriceUSD", "frequency": "1d",
               "start_time": "2013-06-01", "page_size": 10000}
     rows = []
-    js = _get(url, params).json()
+    js = _get(url, params, tries=3, timeout=(8, 60)).json()
     while True:
         rows += js.get("data", [])
         nxt = js.get("next_page_url")
         if not nxt:
             break
-        js = _get(nxt).json()
+        js = _get(nxt, tries=3, timeout=(8, 60)).json()
     if not rows:
         raise RuntimeError("CoinMetrics returned no rows")
     df = pd.DataFrame(rows)
@@ -143,15 +221,23 @@ def fetch_btc_yfinance():
     return s[~s.index.duplicated(keep="last")].sort_index()
 
 
+def _fetch_btc_live():
+    for name, fn in (("BGeometrics", lambda: fetch_bgeometrics("btc-price")),
+                     ("CoinMetrics", fetch_btc_coinmetrics),
+                     ("yfinance", fetch_btc_yfinance)):
+        try:
+            s = fn()
+            if len(s) > SMA_WINDOW + 100 and (pd.Timestamp.today() - s.index[-1]).days < 10:
+                print(f"BTC price source: {name} ({len(s)} rows, last {s.index[-1]:%Y-%m-%d})", flush=True)
+                return s
+            print(f"  {name}: data too short/old, trying next", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"  {name} failed: {e}", flush=True)
+    raise RuntimeError("no BTC price source worked")
+
+
 def fetch_btc():
-    try:
-        s = fetch_btc_coinmetrics()
-    except Exception as e:  # noqa: BLE001
-        print(f"CoinMetrics failed: {e}")
-        s = fetch_btc_yfinance()
-    if len(s) < SMA_WINDOW + 100:
-        raise RuntimeError("BTC history too short")
-    return s
+    return cached("btc_price", _fetch_btc_live)
 
 
 def fetch_fred(series_id):
@@ -219,46 +305,84 @@ def extend_linear(s, anchor_date, anchor_value):
     return pd.concat([s.iloc[:-1], ext])
 
 
-def build_money():
-    """Returns monthly DataFrame (USD): us, cn, ez, jp (may be NaN if unavailable), global."""
-    print("Fetching US M2 (FRED M2SL)...")
-    us = _month_start(fetch_fred("M2SL")) * 1e9  # billions -> dollars
-    us_last_obs = us.index[-1]
+# Fallback only (if FRED is unreachable): approximate euro-area M3, EUR trillion
+EZ_M3_FALLBACK_T = {
+    "2013-12-01": 9.9, "2014-12-01": 10.4, "2015-12-01": 10.9, "2016-12-01": 11.5,
+    "2017-12-01": 12.1, "2018-12-01": 12.5, "2019-12-01": 13.3, "2020-12-01": 14.8,
+    "2021-12-01": 15.6, "2022-12-01": 16.0, "2023-12-01": 16.1, "2026-08-01": 17.63,
+}
 
-    out = pd.DataFrame({"us": us})
-    out_global_ok = True
+
+def _safe(fn, *a):
     try:
-        print("Fetching FX (FRED)...")
-        cny = _month_start(fetch_fred("DEXCHUS").resample("MS").mean().dropna())  # CNY per USD
-        eur = _month_start(fetch_fred("DEXUSEU").resample("MS").mean().dropna())  # USD per EUR
-        jpy = _month_start(fetch_fred("DEXJPUS").resample("MS").mean().dropna())  # JPY per USD
+        return fn(*a)
+    except Exception as e:  # noqa: BLE001
+        print(f"  FAILED {getattr(fn, '__name__', fn)}{a}: {e}", flush=True)
+        return None
 
-        print("Fetching euro-area M3 (FRED MABMM301EZM189N)...")
-        ez_local = _scale_to_units(_month_start(fetch_fred("MABMM301EZM189N")))
-        ez_local = extend_linear(ez_local, *EZ_M3_ANCHOR)
+
+def fetch_fx(fred_id, yf_ticker):
+    """Daily FX: yfinance first (fast), FRED as fallback."""
+    try:
+        import yfinance as yf
+        df = yf.download(yf_ticker, start="2013-01-01", progress=False,
+                         auto_adjust=True, timeout=20)
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        s = df["Close"].dropna()
+        s.index = pd.to_datetime(s.index).tz_localize(None)
+        if len(s) > 500:
+            return s
+    except Exception as e:  # noqa: BLE001
+        print(f"  yfinance {yf_ticker} failed: {e}", flush=True)
+    return fetch_fred(fred_id)
+
+
+def build_money():
+    """Returns monthly DataFrame (USD): us, cn, ez, jp, global."""
+    print("Fetching money & FX in parallel...", flush=True)
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        f_us = ex.submit(_safe, cached, "m2sl", fetch_fred, "M2SL")
+        f_cny = ex.submit(_safe, cached, "cny", fetch_fx, "DEXCHUS", "CNY=X")      # CNY per USD
+        f_eur = ex.submit(_safe, cached, "eur", fetch_fx, "DEXUSEU", "EURUSD=X")   # USD per EUR
+        f_jpy = ex.submit(_safe, cached, "jpy", fetch_fx, "DEXJPUS", "JPY=X")      # JPY per USD
+        f_ez = ex.submit(_safe, cached, "ez_m3", fetch_fred, "MABMM301EZM189N")
+        us_raw, cny_raw, eur_raw, jpy_raw, ez_raw = (f.result() for f in (f_us, f_cny, f_eur, f_jpy, f_ez))
+
+    if us_raw is None:
+        raise RuntimeError("US M2 (FRED M2SL) could not be fetched - FRED unreachable. "
+                           "Set a free FRED_API_KEY secret or re-run later.")
+    us = _month_start(us_raw) * 1e9  # billions -> dollars
+    us_last_obs = us.index[-1]
+    months = pd.date_range("2013-01-01", pd.Timestamp.today().to_period("M").to_timestamp(), freq="MS")
+
+    def on(x):
+        return x.reindex(x.index.union(months)).ffill().bfill().reindex(months)
+
+    out = pd.DataFrame({"us": on(us)})
+    out["global"] = np.nan
+    global_ok = False
+    try:
+        if cny_raw is None or eur_raw is None or jpy_raw is None:
+            raise RuntimeError("FX series unavailable")
+        cny = _month_start(cny_raw.resample("MS").mean().dropna())
+        eur = _month_start(eur_raw.resample("MS").mean().dropna())
+        jpy = _month_start(jpy_raw.resample("MS").mean().dropna())
+        if ez_raw is not None:
+            ez_local = extend_linear(_scale_to_units(_month_start(ez_raw)), *EZ_M3_ANCHOR)
+        else:
+            print("  euro M3 from FRED unavailable -> using approximate fallback anchors", flush=True)
+            ez_local = anchors_to_monthly(EZ_M3_FALLBACK_T, 1e12)
         cn_local = anchors_to_monthly(CN_M2_ANCHORS_T, 1e12)
         jp_local = anchors_to_monthly(JP_M2_ANCHORS_T, 1e12)
-
-        months = pd.date_range("2013-01-01", pd.Timestamp.today().to_period("M").to_timestamp(),
-                               freq="MS")
-        def on(s):
-            return s.reindex(s.index.union(months)).ffill().bfill().reindex(months)
-
-        out = pd.DataFrame({
-            "us": on(us),
-            "cn": on(cn_local) / on(cny),
-            "ez": on(ez_local) * on(eur),
-            "jp": on(jp_local) / on(jpy),
-        })
+        out["cn"] = on(cn_local) / on(cny)
+        out["ez"] = on(ez_local) * on(eur)
+        out["jp"] = on(jp_local) / on(jpy)
         out["global"] = out[["us", "cn", "ez", "jp"]].sum(axis=1)
+        global_ok = True
     except Exception as e:  # noqa: BLE001
-        out_global_ok = False
-        print(f"Global 4-block build failed, US model only: {e}")
-        months = pd.date_range("2013-01-01", pd.Timestamp.today().to_period("M").to_timestamp(),
-                               freq="MS")
-        out = pd.DataFrame({"us": us.reindex(us.index.union(months)).ffill().reindex(months)})
-        out["global"] = np.nan
-    return out, us_last_obs, out_global_ok
+        print(f"Global 4-block build failed, US model only: {e}", flush=True)
+    return out, us_last_obs, global_ok
 
 
 # ----------------------------------------------------------------------------
@@ -472,15 +596,197 @@ def send_text(text):
 
 
 # ----------------------------------------------------------------------------
+# PART 2: FCS SADEQI  (probabilistic full-cycle synthesis)
+# ----------------------------------------------------------------------------
+FCS_N = int(os.environ.get("FCS_DRAWS", "20000"))
+FCS_SEED = 42
+BOTTOM_ZONES = [(45e3, 55e3, 0.20), (55e3, 70e3, 0.50), (70e3, 85e3, 0.30)]
+MULT_ZONES = [(2.6, 3.4, 0.45), (3.4, 4.6, 0.40), (4.6, 6.0, 0.15)]
+DUR_ZONES = [(28, 32, 0.25), (32, 37, 0.55), (37, 42, 0.20)]   # months
+BOTTOM_CENTER = pd.Timestamp("2026-11-15")      # ~17 months before the Apr-2028 halving
+BOTTOM_HALF_WIDTH_MONTHS = 3.0                  # calibrated (paper does not state it)
+MONTH_DAYS = 30.4375
+
+# (trough window, peak window) for the three completed cycles (paper Table 1)
+CYCLE_WINDOWS = [
+    (("2015-01-01", "2015-03-31"), ("2017-10-01", "2018-01-31")),
+    (("2018-10-01", "2019-02-28"), ("2021-09-01", "2021-12-31")),
+    (("2022-09-01", "2022-12-31"), ("2025-08-01", "2025-12-31")),
+]
+
+
+def _mixture(rng, zones, n):
+    w = np.array([z[2] for z in zones])
+    idx = rng.choice(len(zones), size=n, p=w / w.sum())
+    lo = np.array([z[0] for z in zones])[idx]
+    hi = np.array([z[1] for z in zones])[idx]
+    return rng.uniform(lo, hi), idx
+
+
+def cycles_table(price):
+    rows = []
+    for (t0, t1), (p0, p1) in CYCLE_WINDOWS:
+        t = price[t0:t1]
+        pk = price[p0:p1]
+        if t.empty or pk.empty:
+            return None
+        td, pd_ = t.idxmin(), pk.idxmax()
+        rows.append({"trough_date": td, "trough": float(t.min()), "peak_date": pd_,
+                     "peak": float(pk.max()),
+                     "months": (pd_ - td).days / MONTH_DAYS,
+                     "multiple": float(pk.max() / t.min())})
+    lm = np.log([r["multiple"] for r in rows])
+    slope, icpt = np.polyfit(np.arange(len(lm)), lm, 1)
+    next_mult = float(np.exp(icpt + slope * len(lm)))
+    return rows, next_mult
+
+
+def fcs_monte_carlo(n=FCS_N, seed=FCS_SEED):
+    rng = np.random.default_rng(seed)
+    bottom, _ = _mixture(rng, BOTTOM_ZONES, n)
+    mult, _ = _mixture(rng, MULT_ZONES, n)
+    dur, _ = _mixture(rng, DUR_ZONES, n)
+    off = rng.uniform(-BOTTOM_HALF_WIDTH_MONTHS, BOTTOM_HALF_WIDTH_MONTHS, n)
+    bdate = BOTTOM_CENTER + pd.to_timedelta(off * MONTH_DAYS, unit="D")
+    pdate = bdate + pd.to_timedelta(dur * MONTH_DAYS, unit="D")
+    peak = bottom * mult
+    yr = np.asarray(pdate.year)
+    r = {
+        "n": n, "peak": peak, "pdate": pdate, "bottom": bottom,
+        "e_bottom": float(bottom.mean()), "e_peak": float(peak.mean()),
+        "med_peak": float(np.median(peak)),
+        "p10": float(np.percentile(peak, 10)), "p90": float(np.percentile(peak, 90)),
+        "e_dur": float(dur.mean()),
+        "med_date": pd.Timestamp(int(np.median(pdate.asi8))),
+        "ge": {k: float((peak >= k).mean()) for k in (150e3, 200e3, 250e3, 300e3)},
+        "y2029": float((yr == 2029).mean()), "y2030": float((yr == 2030).mean()),
+        "before_jul29": float((pdate < pd.Timestamp("2029-07-01")).mean()),
+        "bot_lt55": float((bottom < 55e3).mean()), "bot_gt70": float((bottom > 70e3).mean()),
+        "cond150": float(peak[peak >= 150e3].mean()) if (peak >= 150e3).any() else float("nan"),
+    }
+    return r
+
+
+def make_fcs_charts(r, path_hist, path_scatter):
+    # Figure 1: histogram
+    fig, ax = plt.subplots(figsize=(13, 5.5), dpi=140)
+    fig.patch.set_facecolor(BG)
+    _style(ax)
+    ax.hist(np.clip(r["peak"] / 1e3, 100, 500), bins=70, range=(100, 500), color="#5aa9e6")
+    ax.axvline(r["med_peak"] / 1e3, color="#f5d20a", ls="--", lw=1.4,
+               label=f"median ${r['med_peak'] / 1e3:,.0f}k")
+    ax.axvline(r["e_peak"] / 1e3, color="#e0463c", ls=":", lw=1.4,
+               label=f"expected ${r['e_peak'] / 1e3:,.0f}k")
+    ax.set_xlabel("Cycle peak (thousand USD)")
+    ax.set_ylabel("Frequency")
+    ax.set_title("SAINVEST_  |  FCS Sadeqi: next-cycle peak distribution", color=FG, fontsize=11)
+    leg = ax.legend(fontsize=8, facecolor=BG, edgecolor=GRID, loc="upper right")
+    for t in leg.get_texts():
+        t.set_color(FG)
+    fig.text(0.01, 0.01, "SAINVEST_ | method: Sadeghi (2026) FCS Sadeqi", color="#6b7080", fontsize=7)
+    fig.tight_layout()
+    fig.savefig(path_hist, facecolor=fig.get_facecolor())
+    plt.close(fig)
+
+    # Figure 2: joint date/price scatter
+    fig, ax = plt.subplots(figsize=(13, 5.5), dpi=140)
+    fig.patch.set_facecolor(BG)
+    _style(ax)
+    k = min(8000, len(r["peak"]))
+    ax.scatter(r["pdate"][:k], r["peak"][:k], s=3, color="#3d7db3", alpha=0.35)
+    for lvl, col in ((150e3, "#e0463c"), (200e3, "#e8872b"), (250e3, "#f5d20a")):
+        ax.axhline(lvl, color=col, ls=":", lw=1.1, label=f"{lvl / 1e3:,.0f}k")
+    ax.scatter([r["med_date"]], [r["med_peak"]], s=60, color="#f5d20a", zorder=5, label="median")
+    ax.set_yscale("log")
+    ax.set_ylabel("USD (log)")
+    ax.set_title("SAINVEST_  |  FCS Sadeqi: probable peak window", color=FG, fontsize=11)
+    leg = ax.legend(fontsize=8, facecolor=BG, edgecolor=GRID, loc="upper left")
+    for t in leg.get_texts():
+        t.set_color(FG)
+    fig.tight_layout()
+    fig.savefig(path_scatter, facecolor=fig.get_facecolor())
+    plt.close(fig)
+
+
+def build_fcs_report(price, r, cyc, realized):
+    now = datetime.now(TEHRAN).strftime("%Y-%m-%d")
+    last = float(price.iloc[-1])
+    L = []
+    L.append("🔮 <b>FCS Sadeqi | سنتز احتمالاتی چرخه کامل بیت‌کوین</b>")
+    L.append(f"تاریخ گزارش: {now}  |  شبیه‌سازی: {r['n']:,} مسیر مونت‌کارلو")
+    L.append("")
+    L.append("<b>📍 وضعیت فعلی</b>")
+    L.append(f"• قیمت: <b>${last:,.0f}</b>")
+    cyc_rows = None
+    if cyc is not None:
+        cyc_rows, next_mult = cyc
+        pk = cyc_rows[-1]
+        dd = last / pk["peak"] - 1
+        mths = (price.index[-1] - pk["peak_date"]).days / MONTH_DAYS
+        L.append(f"• سقف چرخه‌ی قبل: ${pk['peak']:,.0f} ({pk['peak_date']:%Y-%m}) | افت فعلی از سقف: {dd * 100:+.0f}٪ | {mths:.0f} ماه از سقف گذشته")
+        e_dd = r["e_bottom"] / pk["peak"] - 1
+        L.append(f"• کف مورد انتظار مدل (${r['e_bottom']:,.0f}) یعنی افت {abs(e_dd) * 100:.0f}٪ از سقف")
+    sma438 = price.rolling(438).mean().iloc[-1]
+    y26 = price[price.index >= pd.Timestamp("2026-01-01")]
+    L.append(f"• میانگین ۴۳۸ روزه: ${sma438:,.0f}")
+    if not y26.empty:
+        L.append(f"• بازه ۲۰۲۶: ${y26.min():,.0f} تا ${y26.max():,.0f}")
+    if realized:
+        L.append(f"• Realized Price: ${realized:,.0f} (فاصله قیمت از آن: {(last / realized - 1) * 100:+.0f}٪)")
+    L.append("")
+    if cyc_rows:
+        L.append("<b>🕰 چرخه‌های کامل‌شده (محاسبه‌شده از داده)</b>")
+        for i, c in enumerate(cyc_rows):
+            L.append(f"• {c['trough_date']:%Y-%m} ${c['trough']:,.0f} → {c['peak_date']:%Y-%m} ${c['peak']:,.0f} | {c['months']:.1f} ماه | {c['multiple']:.1f}×")
+        L.append(f"• برون‌یابی لگ‌خطی ضرایب: چرخه‌ی بعد ≈ {next_mult:.1f}× (فقط سناریوی استرس/کران پایین)")
+        L.append("")
+    L.append("<b>🎲 فرض‌های مدل</b>")
+    L.append("• کف: ۴۵–۵۵k (احتمال ۲۰٪) | ۵۵–۷۰k (۵۰٪) | ۷۰–۸۵k (۳۰٪)؛ تاریخ کف حدود نیمه نوامبر ۲۰۲۶ (۱۷ ماه مانده به هاوینگ آوریل ۲۰۲۸)")
+    L.append("• ضریب سقف/کف: ۲٫۶–۳٫۴× (۴۵٪) | ۳٫۴–۴٫۶× (۴۰٪) | ۴٫۶–۶٫۰× (۱۵٪)")
+    L.append("• مدت کف تا سقف: ۲۸–۳۲ ماه (۲۵٪) | ۳۲–۳۷ (۵۵٪) | ۳۷–۴۲ (۲۰٪)")
+    L.append("")
+    L.append("<b>📊 نتایج</b>")
+    L.append(f"• کف مورد انتظار: <b>${r['e_bottom']:,.0f}</b>")
+    L.append(f"• سقف مورد انتظار: <b>${r['e_peak']:,.0f}</b>  |  میانه: <b>${r['med_peak']:,.0f}</b>")
+    L.append(f"• صدک ۱۰ تا ۹۰ سقف: ${r['p10']:,.0f} تا ${r['p90']:,.0f}")
+    L.append(f"• مدت مورد انتظار: {r['e_dur']:.1f} ماه  |  میانه تاریخ سقف: <b>{r['med_date']:%Y-%m-%d}</b>")
+    L.append("")
+    L.append("<b>🎯 احتمال رویدادها</b>")
+    for k, v in r["ge"].items():
+        L.append(f"• سقف ≥ ${k / 1e3:,.0f}k: <b>{v * 100:.0f}٪</b>")
+    L.append(f"• سقف در ۲۰۲۹: {r['y2029'] * 100:.0f}٪ | در ۲۰۳۰: {r['y2030'] * 100:.0f}٪ | قبل از ژوئیه ۲۰۲۹: {r['before_jul29'] * 100:.0f}٪")
+    L.append(f"• کف زیر ۵۵k: {r['bot_lt55'] * 100:.0f}٪ | کف بالای ۷۰k: {r['bot_gt70'] * 100:.0f}٪")
+    L.append(f"• میانگین سقف به شرط سقف ≥ ۱۵۰k: ${r['cond150']:,.0f}")
+    L.append("")
+    L.append("ℹ️ این ابزار «مکان‌یاب زمان و بزرگی چرخه» است، نه قیمت تضمین‌شده. اگر رشد نقدینگی متوقف شود ضریب بعدی می‌تواند به سمت ۱٫۹× برود (سقف حدود ۱۲۰–۱۵۰k)؛ با شتاب نقدینگی، دم راست بالای ۳۰۰k چاق‌تر می‌شود. پیمایش با seed ثابت انجام شده تا خروجی هفته‌به‌هفته فقط با تغییر داده تغییر کند.")
+    L.append("⚠️ توصیه خرید یا فروش نیست.")
+    L.append("روش: Sadeghi (2026) FCS Sadeqi — محاسبه: SAINVEST_")
+    L.append("")
+    L.append("📢 <a href='https://t.me/GoldSAinvest'>t.me/GoldSAinvest</a>")
+    return "\n".join(L)
+
+
+def run_fcs(price):
+    cyc = _safe(cycles_table, price)
+    realized = _safe(fetch_realized_price)
+    r = fcs_monte_carlo()
+    p1 = os.path.join(OUT_DIR, "fcs_peak_distribution.png")
+    p2 = os.path.join(OUT_DIR, "fcs_peak_window.png")
+    make_fcs_charts(r, p1, p2)
+    print(f"FCS: E[bottom]={r['e_bottom']:,.0f} E[peak]={r['e_peak']:,.0f} median={r['med_peak']:,.0f} "
+          f"P>=200k={r['ge'][200e3]:.0%} median date={r['med_date']:%Y-%m-%d}", flush=True)
+    report = build_fcs_report(price, r, cyc, realized)
+    caps = [(p1, f"🔮 FCS Sadeqi | سقف مورد انتظار ${r['e_peak'] / 1e3:,.0f}k | میانه ${r['med_peak'] / 1e3:,.0f}k"),
+            (p2, f"🗓 پنجره‌ی احتمالی سقف | میانه {r['med_date']:%Y-%m}")]
+    return caps, report
+
+
+# ----------------------------------------------------------------------------
 # MAIN
 # ----------------------------------------------------------------------------
-def run():
-    os.makedirs(OUT_DIR, exist_ok=True)
-    price = fetch_btc()
+def run_money(price):
     sma = price.rolling(SMA_WINDOW).mean()
-
     monthly, us_last_obs, global_ok = build_money()
-    # monthly money -> daily calendar, carried forward
     daily = monthly.reindex(monthly.index.union(price.index)).ffill().reindex(price.index)
 
     res_us = fit_model(sma, daily["us"])
@@ -489,10 +795,10 @@ def run():
         res_gl = fit_model(sma, daily["global"])
 
     print(f"US M2   : beta={res_us['beta']:.3f} alpha={res_us['alpha']:.2f} "
-          f"R2={res_us['r2']:.3f} fit=${res_us['fit_last']:,.0f} gap={res_us['gap_last']:+.1%}")
+          f"R2={res_us['r2']:.3f} fit=${res_us['fit_last']:,.0f} gap={res_us['gap_last']:+.1%}", flush=True)
     if res_gl:
         print(f"Global  : beta={res_gl['beta']:.3f} alpha={res_gl['alpha']:.2f} "
-              f"R2={res_gl['r2']:.3f} fit=${res_gl['fit_last']:,.0f} gap={res_gl['gap_last']:+.1%}")
+              f"R2={res_gl['r2']:.3f} fit=${res_gl['fit_last']:,.0f} gap={res_gl['gap_last']:+.1%}", flush=True)
 
     p1 = os.path.join(OUT_DIR, "btc_sma255_us_m2.png")
     make_chart(price, sma, res_us, "SAINVEST_  |  BTC SMA-255 vs US M2", "M2 regression",
@@ -515,27 +821,61 @@ def run():
         make_scatter(res_us, res_gl, p3)
         paths.append((p3, "پراکندگی لگ-لگ: SMA-255 در برابر حجم پول"))
 
-    anchor_warn = ""
+    warn = ""
     if (pd.Timestamp.today() - LAST_ANCHOR_DATE).days > 100:
-        anchor_warn = (f"⚠️ ورودی‌های دستی چین/ژاپن/اروپا آخرین‌بار برای {LAST_ANCHOR_DATE:%Y-%m} "
-                       "به‌روز شده‌اند؛ مدل دنیا کم‌دقت‌تر می‌شود تا این اعداد به‌روز شوند.")
+        warn = (f"⚠️ ورودی‌های دستی چین/ژاپن/اروپا آخرین‌بار برای {LAST_ANCHOR_DATE:%Y-%m} "
+                "به‌روز شده‌اند؛ مدل دنیا کم‌دقت‌تر می‌شود تا این اعداد به‌روز شوند.")
     price_date = price.index[-1]
     if (pd.Timestamp.today().normalize() - price_date).days > 5:
-        anchor_warn += f"\n⚠️ داده قیمت تا {price_date:%Y-%m-%d} است (قدیمی)."
+        warn += f"\n⚠️ داده قیمت تا {price_date:%Y-%m-%d} است (قدیمی)."
+    stale = [x for x in STALE if x != "btc_price"]
+    if stale:
+        warn += f"\n⚠️ این سری‌ها از کش قدیمی خوانده شدند (دانلود زنده ناموفق بود): {', '.join(stale)}"
 
     report = build_report(float(price.iloc[-1]), price_date, res_us, res_gl,
-                          us_last_obs, anchor_warn.strip(), global_ok)
-    print(report)
+                          us_last_obs, warn.strip(), global_ok)
+    return paths, report
 
-    if DRY_RUN or not BOT_TOKEN or not CHAT_ID:
-        print("DRY RUN / no credentials: not sending to Telegram.")
-        return report, [p for p, _ in paths]
 
-    for p, cap in paths:
-        send_photo(p, cap)
-    send_text(report)
-    print("Sent to Telegram successfully.")
-    return report, [p for p, _ in paths]
+def run():
+    os.makedirs(OUT_DIR, exist_ok=True)
+    only = os.environ.get("ONLY", "").lower()
+    price = fetch_btc()
+    if "btc_price" in STALE:
+        print("WARNING: BTC price from cache", flush=True)
+
+    outputs, errors = [], []
+    if only in ("", "money"):
+        try:
+            outputs.append(run_money(price))
+            print(outputs[-1][1], flush=True)
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            errors.append(f"بخش SMA-255 × پول: {e}")
+    if only in ("", "fcs"):
+        try:
+            outputs.append(run_fcs(price))
+            print(outputs[-1][1], flush=True)
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            errors.append(f"بخش FCS Sadeqi: {e}")
+
+    can_send = not (DRY_RUN or not BOT_TOKEN or not CHAT_ID)
+    if not can_send:
+        print("DRY RUN / no credentials: not sending to Telegram.", flush=True)
+    else:
+        for caps, report in outputs:
+            for p, cap in caps:
+                send_photo(p, cap)
+            send_text(report)
+        if errors:
+            send_text("⚠️ بخشی از ایجنت با خطا مواجه شد:\n" + "\n".join(errors))
+        print("Sent to Telegram.", flush=True)
+    if not outputs:
+        raise RuntimeError("; ".join(errors) or "nothing produced")
+    if errors:
+        print("PARTIAL FAILURE:", errors, flush=True)
+    return outputs
 
 
 def main():
@@ -545,7 +885,7 @@ def main():
         traceback.print_exc()
         if BOT_TOKEN and CHAT_ID and not DRY_RUN:
             try:
-                send_text(f"⚠️ ایجنت SMA-255 × حجم پول با خطا مواجه شد:\n{e}")
+                send_text(f"⚠️ ایجنت BTC با خطا مواجه شد:\n{e}")
             except Exception:  # noqa: BLE001
                 pass
         sys.exit(1)
