@@ -73,7 +73,9 @@ SAMPLE_START = pd.Timestamp("2015-01-01")
 OUT_DIR = os.environ.get("OUT_DIR", "reports")
 
 TEHRAN = timezone(timedelta(hours=3, minutes=30))
-UA = {"User-Agent": "Mozilla/5.0 (SAINVEST_ agent)"}
+UA = {"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
+      "Accept": "text/csv,application/json,text/plain,*/*", "Accept-Language": "en-US,en;q=0.9"}
 
 # --- Anchor levels (first day of month). Edit/extend these as new data appears.
 # China M2, CNY trillion (year-end, approximate public figures; last = paper)
@@ -134,9 +136,12 @@ def cached(name, fn, *a):
     except Exception as e:  # noqa: BLE001
         if os.path.exists(path):
             print(f"  !! {name}: live fetch failed ({e}); USING CACHED COPY", flush=True)
-            d = pd.read_csv(path, parse_dates=["date"])
+            d = pd.read_csv(path)
+            dates = pd.to_datetime(d.iloc[:, 0], errors="coerce")
+            vals = pd.to_numeric(d.iloc[:, 1], errors="coerce")
+            ok = dates.notna() & vals.notna()
             STALE.append(name)
-            return pd.Series(d["v"].values, index=d["date"])
+            return pd.Series(vals[ok].values, index=dates[ok].values)
         raise
 
 
@@ -321,6 +326,35 @@ def _safe(fn, *a):
         return None
 
 
+def fetch_us_m2_fed_ddp():
+    """Fallback: Federal Reserve H.6 Data Download Program (monthly M2, SA, billions)."""
+    r = _get("https://www.federalreserve.gov/datadownload/Output.aspx",
+             params={"rel": "H6", "series": "798e2796917702a5f8423426ba7e6b42", "lastobs": "",
+                     "from": "", "to": "", "filetype": "csv", "label": "include",
+                     "layout": "seriescolumn"})
+    dates, vals = [], []
+    for line in r.text.splitlines():
+        parts = line.strip().split(",")
+        if len(parts) >= 2 and len(parts[0]) == 7 and parts[0][4] == "-":
+            try:
+                vals.append(float(parts[1]))
+                dates.append(pd.Timestamp(parts[0] + "-01"))
+            except ValueError:
+                continue
+    s = pd.Series(vals, index=dates).dropna()
+    if s.empty or not (15000 < float(s.iloc[-1]) < 60000):
+        raise RuntimeError("Fed DDP M2 parse/sanity check failed")
+    return s
+
+
+def fetch_us_m2():
+    try:
+        return fetch_fred("M2SL")
+    except Exception as e:  # noqa: BLE001
+        print(f"  FRED M2SL failed ({e}); trying Federal Reserve DDP...", flush=True)
+        return fetch_us_m2_fed_ddp()
+
+
 def fetch_fx(fred_id, yf_ticker):
     """Daily FX: yfinance first (fast), FRED as fallback."""
     try:
@@ -342,7 +376,7 @@ def build_money():
     """Returns monthly DataFrame (USD): us, cn, ez, jp, global."""
     print("Fetching money & FX in parallel...", flush=True)
     with ThreadPoolExecutor(max_workers=5) as ex:
-        f_us = ex.submit(_safe, cached, "m2sl", fetch_fred, "M2SL")
+        f_us = ex.submit(_safe, cached, "m2sl", fetch_us_m2)
         f_cny = ex.submit(_safe, cached, "cny", fetch_fx, "DEXCHUS", "CNY=X")      # CNY per USD
         f_eur = ex.submit(_safe, cached, "eur", fetch_fx, "DEXUSEU", "EURUSD=X")   # USD per EUR
         f_jpy = ex.submit(_safe, cached, "jpy", fetch_fx, "DEXJPUS", "JPY=X")      # JPY per USD
@@ -350,8 +384,10 @@ def build_money():
         us_raw, cny_raw, eur_raw, jpy_raw, ez_raw = (f.result() for f in (f_us, f_cny, f_eur, f_jpy, f_ez))
 
     if us_raw is None:
-        raise RuntimeError("US M2 (FRED M2SL) could not be fetched - FRED unreachable. "
-                           "Set a free FRED_API_KEY secret or re-run later.")
+        raise RuntimeError("US M2 could not be fetched (FRED and Fed DDP unreachable) and "
+                           "data/cache_m2sl.csv does not exist. Download M2SL.csv from "
+                           "fred.stlouisfed.org/series/M2SL in a browser, save it as "
+                           "data/cache_m2sl.csv in the repo, commit, and re-run.")
     us = _month_start(us_raw) * 1e9  # billions -> dollars
     us_last_obs = us.index[-1]
     months = pd.date_range("2013-01-01", pd.Timestamp.today().to_period("M").to_timestamp(), freq="MS")
