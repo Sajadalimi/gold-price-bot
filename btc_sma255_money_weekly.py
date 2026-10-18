@@ -326,6 +326,24 @@ def _safe(fn, *a):
         return None
 
 
+def validate_m2(s):
+    """Reject anything that is not US M2 (e.g. M1 ~19.7T would silently ruin the fit).
+    Reference (FRED M2SL, billions): ~11,600 in Jan 2015, ~23,300 in Aug 2026."""
+    s = s.dropna()
+    if s.empty:
+        raise RuntimeError("M2 series empty")
+    last = float(s.iloc[-1])
+    if not (21000 <= last <= 32000):
+        raise RuntimeError(f"M2 sanity check failed: latest value {last:,.0f}bn is not US M2 "
+                           "(expected ~23,000-24,000bn in 2026)")
+    early = s[s.index <= pd.Timestamp("2015-01-31")]
+    if not early.empty:
+        e = float(early.iloc[-1])
+        if not (10800 <= e <= 12400):
+            raise RuntimeError(f"M2 sanity check failed: Jan-2015 value {e:,.0f}bn (expected ~11,600bn)")
+    return s
+
+
 def fetch_us_m2_fed_ddp():
     """Fallback: Federal Reserve H.6 Data Download Program (monthly M2, SA, billions)."""
     r = _get("https://www.federalreserve.gov/datadownload/Output.aspx",
@@ -342,14 +360,14 @@ def fetch_us_m2_fed_ddp():
             except ValueError:
                 continue
     s = pd.Series(vals, index=dates).dropna()
-    if s.empty or not (15000 < float(s.iloc[-1]) < 60000):
-        raise RuntimeError("Fed DDP M2 parse/sanity check failed")
-    return s
+    if s.empty:
+        raise RuntimeError("Fed DDP M2 parse failed")
+    return validate_m2(s)
 
 
 def fetch_us_m2():
     try:
-        return fetch_fred("M2SL")
+        return validate_m2(fetch_fred("M2SL"))
     except Exception as e:  # noqa: BLE001
         print(f"  FRED M2SL failed ({e}); trying Federal Reserve DDP...", flush=True)
         return fetch_us_m2_fed_ddp()
@@ -388,6 +406,11 @@ def build_money():
                            "data/cache_m2sl.csv does not exist. Download M2SL.csv from "
                            "fred.stlouisfed.org/series/M2SL in a browser, save it as "
                            "data/cache_m2sl.csv in the repo, commit, and re-run.")
+    try:
+        us_raw = validate_m2(us_raw)
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"{e}. If data/cache_m2sl.csv exists it is the WRONG series: delete it and "
+                           "replace it with the CSV downloaded from fred.stlouisfed.org/series/M2SL.")
     us = _month_start(us_raw) * 1e9  # billions -> dollars
     us_last_obs = us.index[-1]
     months = pd.date_range("2013-01-01", pd.Timestamp.today().to_period("M").to_timestamp(), freq="MS")
