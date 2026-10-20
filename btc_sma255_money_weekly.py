@@ -125,6 +125,9 @@ DATA_DIR = os.environ.get("DATA_DIR", "data")
 STALE = []  # names of series served from cache (shown as a warning in the report)
 
 
+CACHE_VALIDATORS = {}
+
+
 def cached(name, fn, *a):
     """Run fn(*a); on success store to data/cache_<name>.csv, on failure fall back to that file."""
     path = os.path.join(DATA_DIR, f"cache_{name}.csv")
@@ -140,8 +143,20 @@ def cached(name, fn, *a):
             dates = pd.to_datetime(d.iloc[:, 0], errors="coerce")
             vals = pd.to_numeric(d.iloc[:, 1], errors="coerce")
             ok = dates.notna() & vals.notna()
+            cs = pd.Series(vals[ok].values, index=dates[ok].values)
+            v = CACHE_VALIDATORS.get(name)
+            if v is not None:
+                try:
+                    v(cs)
+                except Exception as ve:  # noqa: BLE001
+                    print(f"  !! cache for {name} is INVALID and is ignored: {ve}", flush=True)
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                    raise e
             STALE.append(name)
-            return pd.Series(vals[ok].values, index=dates[ok].values)
+            return cs
         raise
 
 
@@ -334,7 +349,8 @@ def validate_m2(s):
         raise RuntimeError("M2 series empty")
     last = float(s.iloc[-1])
     if not (21000 <= last <= 32000):
-        raise RuntimeError(f"M2 sanity check failed: latest value {last:,.0f}bn is not US M2 "
+        raise RuntimeError(f"M2 sanity check failed: latest value {last:,.0f}bn "
+                           f"(dated {s.index[-1]:%Y-%m}, {len(s)} rows) is not US M2 "
                            "(expected ~23,000-24,000bn in 2026)")
     early = s[s.index <= pd.Timestamp("2015-01-31")]
     if not early.empty:
@@ -363,6 +379,9 @@ def fetch_us_m2_fed_ddp():
     if s.empty:
         raise RuntimeError("Fed DDP M2 parse failed")
     return validate_m2(s)
+
+
+CACHE_VALIDATORS["m2sl"] = validate_m2
 
 
 def fetch_us_m2():
@@ -402,13 +421,17 @@ def build_money():
         us_raw, cny_raw, eur_raw, jpy_raw, ez_raw = (f.result() for f in (f_us, f_cny, f_eur, f_jpy, f_ez))
 
     if us_raw is None:
-        raise RuntimeError("US M2 could not be fetched (FRED and Fed DDP unreachable) and "
-                           "data/cache_m2sl.csv does not exist. Download M2SL.csv from "
-                           "fred.stlouisfed.org/series/M2SL in a browser, save it as "
-                           "data/cache_m2sl.csv in the repo, commit, and re-run.")
+        raise RuntimeError("هیچ منبع معتبری برای M2 آمریکا در دسترس نبود (FRED و Fed ناموفق؛ کش معتبر هم وجود ندارد). "
+                           "راه‌حل: کلید رایگان FRED را با نام FRED_API_KEY در Secrets بگذار، یا CSV سری M2SL "
+                           "را از fred.stlouisfed.org/series/M2SL دانلود و به نام data/cache_m2sl.csv commit کن "
+                           "(آخرین مقدارش باید حدود ۲۳٬۰۰۰ باشد).")
     try:
         us_raw = validate_m2(us_raw)
     except Exception as e:  # noqa: BLE001
+        bad = os.path.join(DATA_DIR, "cache_m2sl.csv")
+        if os.path.exists(bad):
+            os.remove(bad)  # self-heal: never keep (or re-commit) a wrong M2 cache
+            print(f"  deleted invalid cache file {bad}", flush=True)
         raise RuntimeError(f"{e}. If data/cache_m2sl.csv exists it is the WRONG series: delete it and "
                            "replace it with the CSV downloaded from fred.stlouisfed.org/series/M2SL.")
     us = _month_start(us_raw) * 1e9  # billions -> dollars
@@ -896,9 +919,52 @@ def run_money(price):
     return paths, report
 
 
+def run_check():
+    """ONLY=check: probe every data source (parallel, ~15s) and report status to log + Telegram."""
+    fred_key = os.environ.get("FRED_API_KEY")
+    tests = [
+        ("Telegram API", "https://api.telegram.org/", None),
+        ("CoinMetrics (BTC price)", "https://community-api.coinmetrics.io/v4/timeseries/asset-metrics",
+         {"assets": "btc", "metrics": "PriceUSD", "frequency": "1d", "page_size": 2}),
+        ("BGeometrics btc-price", "https://bitcoin-data.com/v1/btc-price", None),
+        ("FRED CSV  M2SL", "https://fred.stlouisfed.org/graph/fredgraph.csv",
+         {"id": "M2SL", "cosd": "2026-01-01"}),
+        ("FRED API  M2SL", "https://api.stlouisfed.org/fred/series/observations",
+         {"series_id": "M2SL", "api_key": fred_key or "MISSING", "file_type": "json",
+          "observation_start": "2026-01-01"}),
+        ("Fed DDP (H.6)", "https://www.federalreserve.gov/datadownload/Output.aspx",
+         {"rel": "H6", "series": "798e2796917702a5f8423426ba7e6b42", "filetype": "csv",
+          "label": "include", "layout": "seriescolumn", "lastobs": "3"}),
+        ("Yahoo (yfinance host)", "https://query1.finance.yahoo.com/v8/finance/chart/EURUSD=X", None),
+    ]
+
+    def probe(t):
+        name, url, params = t
+        t0 = time.time()
+        try:
+            r = requests.get(url, params=params, headers=UA, timeout=(8, 15))
+            return f"{'✅' if r.status_code < 400 else '❌'} {name}: HTTP {r.status_code}, {len(r.content):,} bytes, {time.time() - t0:.1f}s"
+        except Exception as e:  # noqa: BLE001
+            return f"❌ {name}: {type(e).__name__} after {time.time() - t0:.1f}s"
+
+    with ThreadPoolExecutor(max_workers=len(tests)) as ex:
+        lines = list(ex.map(probe, tests))
+    lines.append(f"🔑 FRED_API_KEY set: {'YES' if fred_key else 'NO'}")
+    lines.append(f"🔑 BGEOMETRICS_TOKEN set: {'YES' if os.environ.get('BGEOMETRICS_TOKEN') else 'NO'}")
+    cache = os.path.join(DATA_DIR, "cache_m2sl.csv")
+    lines.append(f"📁 data/cache_m2sl.csv exists: {'YES' if os.path.exists(cache) else 'NO'}")
+    msg = "🔍 تشخیص منبع‌های داده (GitHub Actions)\n" + "\n".join(lines)
+    print(msg, flush=True)
+    if not DRY_RUN and BOT_TOKEN and CHAT_ID:
+        send_text(msg)
+
+
 def run():
     os.makedirs(OUT_DIR, exist_ok=True)
     only = os.environ.get("ONLY", "").lower()
+    if only == "check":
+        run_check()
+        return []
     price = fetch_btc()
     if "btc_price" in STALE:
         print("WARNING: BTC price from cache", flush=True)
