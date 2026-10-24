@@ -241,23 +241,59 @@ def fetch_btc_yfinance():
     return s[~s.index.duplicated(keep="last")].sort_index()
 
 
+BTC_NEED_FROM = pd.Timestamp("2014-04-30")   # SMA-255 must exist on 2015-01-01
+
+
+def _btc_validate(s):
+    if len(s) < 3000 or s.index[0] > pd.Timestamp("2014-10-31"):
+        raise RuntimeError(f"BTC history starts {s.index[0]:%Y-%m-%d} (need 2014-04 or earlier)")
+    if (pd.Timestamp.today().normalize() - s.index[-1]).days > 2:
+        raise RuntimeError(f"BTC last date {s.index[-1]:%Y-%m-%d} is stale (need yesterday/today)")
+    return s
+
+
 def _fetch_btc_live():
+    """Merge several sources: the freshest source wins on overlap, older sources
+    back-fill earlier history and gaps (BGeometrics free tier returns only ~4 years)."""
+    merged = None
     for name, fn in (("BGeometrics", lambda: fetch_bgeometrics("btc-price")),
                      ("CoinMetrics", fetch_btc_coinmetrics),
                      ("yfinance", fetch_btc_yfinance)):
         try:
             s = fn()
-            if len(s) > SMA_WINDOW + 100 and (pd.Timestamp.today() - s.index[-1]).days < 10:
-                print(f"BTC price source: {name} ({len(s)} rows, last {s.index[-1]:%Y-%m-%d})", flush=True)
-                return s
-            print(f"  {name}: data too short/old, trying next", flush=True)
+            s = s[s > 0].dropna()
+            print(f"BTC source {name}: {len(s)} rows, {s.index[0]:%Y-%m-%d} -> {s.index[-1]:%Y-%m-%d}", flush=True)
+            if merged is None:
+                merged = s
+            else:
+                a, b = (s, merged) if s.index[-1] > merged.index[-1] else (merged, s)
+                merged = a.combine_first(b)
+            merged = merged.sort_index()
+            try:
+                _btc_validate(merged)
+                if merged.index[0] <= BTC_NEED_FROM:
+                    break
+            except RuntimeError:
+                pass
         except Exception as e:  # noqa: BLE001
             print(f"  {name} failed: {e}", flush=True)
-    raise RuntimeError("no BTC price source worked")
+    if merged is None:
+        raise RuntimeError("no BTC price source worked")
+    _btc_validate(merged)
+    print(f"BTC price merged: {len(merged)} rows, {merged.index[0]:%Y-%m-%d} -> {merged.index[-1]:%Y-%m-%d}", flush=True)
+    return merged
 
 
 def fetch_btc():
     return cached("btc_price", _fetch_btc_live)
+
+
+CACHE_VALIDATORS["btc_price"] = lambda s: _btc_validate_cache(s)
+
+
+def _btc_validate_cache(s):
+    if len(s) < 3000 or s.index[0] > pd.Timestamp("2014-10-31"):
+        raise RuntimeError("cached BTC history too short")
 
 
 def fetch_fred(series_id):
