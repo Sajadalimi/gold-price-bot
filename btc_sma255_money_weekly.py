@@ -503,6 +503,69 @@ def fit_model(sma, money):
     }
 
 
+# Reference points taken from the papers / FRED, used to audit the live data
+PAPER_PRICE_POINTS = [  # (window start, window end, min|max, paper value)
+    ("2015-01-01", "2015-03-31", "min", 178), ("2017-10-01", "2018-01-31", "max", 19279),
+    ("2018-10-01", "2019-02-28", "min", 3237), ("2021-09-01", "2021-12-31", "max", 67566),
+    ("2022-09-01", "2022-12-31", "min", 15787), ("2025-08-01", "2025-12-31", "max", 124824),
+]
+M2_CHECKS = [("2021-01-01", 19359.7), ("2023-10-01", 20732.9)]   # FRED M2SL, billions
+PAPER_BLOCKS_AUG26 = {"us": 23.3, "cn": 53.0, "ez": 20.4, "jp": 8.1}  # $T
+
+
+def data_checks(price, monthly):
+    """Audit the inputs against known reference values. Returns (lines, n_bad)."""
+    lines, bad = [], 0
+    for t0, t1, kind, ref in PAPER_PRICE_POINTS:
+        w = price[t0:t1]
+        if w.empty:
+            lines.append(f"⚠️ قیمت {t0[:7]}: داده وجود ندارد")
+            bad += 1
+            continue
+        v = float(w.min() if kind == "min" else w.max())
+        ok = abs(v / ref - 1) < 0.03
+        bad += (not ok)
+        lines.append(f"{'✅' if ok else '⚠️'} قیمت {t0[:7]}: {v:,.0f} (مقاله {ref:,})")
+    seg = price[price.index >= pd.Timestamp("2014-04-01")]
+    miss = (seg.index[-1] - seg.index[0]).days + 1 - len(seg)
+    ok = miss <= 0.01 * len(seg)
+    bad += (not ok)
+    lines.append(f"{'✅' if ok else '⚠️'} پیوستگی قیمت روزانه: {miss} روز گمشده از {len(seg)} (شروع {price.index[0]:%Y-%m-%d})")
+    for d, ref in M2_CHECKS:
+        try:
+            v = float(monthly["us"].loc[pd.Timestamp(d)]) / 1e9
+            ok = abs(v / ref - 1) < 0.015
+        except Exception:  # noqa: BLE001
+            v, ok = float("nan"), False
+        bad += (not ok)
+        lines.append(f"{'✅' if ok else '⚠️'} M2 آمریکا {d[:7]}: {v:,.0f} میلیارد (FRED {ref:,.0f})")
+    try:
+        row = monthly.loc[pd.Timestamp("2026-08-01")]
+        comp = {k: float(row[k]) / 1e12 for k in ("us", "cn", "ez", "jp") if k in row.index}
+        if len(comp) == 4:
+            txt = " | ".join(f"{k.upper()} {comp[k]:.1f}/{PAPER_BLOCKS_AUG26[k]}" for k in comp)
+            ok = all(abs(comp[k] / PAPER_BLOCKS_AUG26[k] - 1) < 0.05 for k in comp)
+            bad += (not ok)
+            lines.append(f"{'✅' if ok else '⚠️'} بلوک‌های اوت ۲۰۲۶ ($T، محاسبه/مقاله): {txt}")
+    except Exception:  # noqa: BLE001
+        pass
+    # informational (no pass/fail): lets us compare against the paper's charts by eye
+    sma = price.rolling(SMA_WINDOW).mean()
+    pts = []
+    for d in ("2015-01-01", "2018-07-01", "2022-03-01", "2023-01-01", "2026-01-01"):
+        v = sma.asof(pd.Timestamp(d))
+        pts.append(f"{d[:7]}: {v:,.0f}" if pd.notna(v) else f"{d[:7]}: -")
+    lines.append("ℹ️ SMA-255 در تاریخ‌های کلیدی → " + " | ".join(pts))
+    mp = []
+    for d in ("2015-01-01", "2019-12-01", "2020-06-01", "2022-04-01", "2026-08-01"):
+        try:
+            mp.append(f"{d[:7]}: {float(monthly['us'].loc[pd.Timestamp(d)]) / 1e9:,.0f}")
+        except Exception:  # noqa: BLE001
+            mp.append(f"{d[:7]}: -")
+    lines.append("ℹ️ M2 آمریکا (میلیارد $) → " + " | ".join(mp))
+    return lines, bad
+
+
 # ----------------------------------------------------------------------------
 # CHARTS
 # ----------------------------------------------------------------------------
@@ -592,7 +655,7 @@ def _z_label(z):
     return "فاصله افراطی " + ("بالای مدل" if z > 0 else "زیر مدل")
 
 
-def build_report(price_last, price_date, res_us, res_gl, us_last_obs, anchor_warn, global_ok):
+def build_report(price_last, price_date, res_us, res_gl, us_last_obs, anchor_warn, global_ok, dq=None):
     now = datetime.now(TEHRAN).strftime("%Y-%m-%d")
     L = []
     L.append("🟠 <b>مدل میانگین ۲۵۵ روزه بیت‌کوین × حجم پول | گزارش هفتگی</b>")
@@ -636,6 +699,10 @@ def build_report(price_last, price_date, res_us, res_gl, us_last_obs, anchor_war
     if anchor_warn:
         L.append(anchor_warn)
     L.append("")
+    if dq:
+        L.append("<b>🔬 کنترل کیفیت داده (مقایسه با مقدارهای مرجع)</b>")
+        L.extend(dq)
+        L.append("")
     L.append("ℹ️ رابطه توصیفی است نه علّی؛ هر دو سری روند صعودی دارند و عواملی مثل هاوینگ، پذیرش و نرخ واقعی در باقیمانده جذب می‌شوند. کشش ثابت فرض شده و شکست ساختاری آزموده نشده است.")
     L.append("⚠️ توصیه خرید یا فروش نیست.")
     L.append("روش: Sadeghi (2026) — مدل‌سازی و محاسبه: SAINVEST_")
@@ -914,8 +981,12 @@ def run_money(price):
     if stale:
         warn += f"\n⚠️ این سری‌ها از کش قدیمی خوانده شدند (دانلود زنده ناموفق بود): {', '.join(stale)}"
 
+    dq, n_bad = data_checks(price, monthly)
+    print("DATA CHECKS:\n" + "\n".join(dq), flush=True)
+    if n_bad:
+        warn += f"\n⚠️ {n_bad} مورد از کنترل‌های کیفیت داده رد نشد؛ نتایج رگرسیون معتبر نیست تا داده اصلاح شود."
     report = build_report(float(price.iloc[-1]), price_date, res_us, res_gl,
-                          us_last_obs, warn.strip(), global_ok)
+                          us_last_obs, warn.strip(), global_ok, dq)
     return paths, report
 
 
