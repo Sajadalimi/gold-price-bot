@@ -691,60 +691,54 @@ def _z_label(z):
     return "فاصله افراطی " + ("بالای مدل" if z > 0 else "زیر مدل")
 
 
-def build_report(price_last, price_date, res_us, res_gl, us_last_obs, anchor_warn, global_ok, dq=None):
-    now = datetime.now(TEHRAN).strftime("%Y-%m-%d")
-    L = []
-    L.append("🟠 <b>مدل میانگین ۲۵۵ روزه بیت‌کوین × حجم پول | گزارش هفتگی</b>")
-    L.append(f"تاریخ گزارش: {now}  |  آخرین داده قیمت: {price_date:%Y-%m-%d}")
-    L.append("")
-    L.append(f"💰 قیمت روزانه: <b>${price_last:,.0f}</b>")
-    L.append(f"📏 میانگین ۲۵۵ روزه (SMA-255): <b>${res_us['sma_last']:,.0f}</b>")
-    L.append("")
-    L.append("<b>📐 مدل لگاریتمی: ln SMA = α + β·ln M</b>")
-    L.append("")
-    L.append("💵 <b>مدل دلار (US M2) — خط پایه قابل‌اعتماد</b>")
-    L.append(f"• کشش (β): <b>{res_us['beta']:.2f}</b>  |  برازش R²: <b>{res_us['r2']:.3f}</b>")
-    L.append(f"• معادله: ln SMA = {res_us['alpha']:.2f} + {res_us['beta']:.2f}·ln M2")
-    L.append(f"• ارزش مدل: <b>${res_us['fit_last']:,.0f}</b>  |  فاصله میانگین از مدل: <b>{_fmt_gap(res_us['gap_last'])}</b>")
-    L.append(f"• باند ±۱σ مدل: ${res_us['band_lo']:,.0f} تا ${res_us['band_hi']:,.0f}")
-    L.append(f"• Z-score باقیمانده: {res_us['z']:+.2f} ({_z_label(res_us['z'])}) | صدک تاریخی: {res_us['pct_rank']:.0f}٪")
-    if res_us["gap_4w"] is not None:
-        d = (res_us["gap_last"] - res_us["gap_4w"]) * 100
-        trend = "در حال بسته شدن شکاف" if (abs(res_us["gap_last"]) < abs(res_us["gap_4w"])) else "در حال بازتر شدن شکاف"
-        L.append(f"• تغییر فاصله نسبت به ۴ هفته قبل: {d:+.1f} واحد درصد ({trend})")
-    L.append("")
-    if res_gl is not None:
-        L.append("🌍 <b>مدل دنیا (نقدینگی چهاربلوک: آمریکا + چین + حوزه یورو + ژاپن)</b>")
-        L.append(f"• کشش (β): <b>{res_gl['beta']:.2f}</b>  |  برازش R²: <b>{res_gl['r2']:.3f}</b>")
-        L.append(f"• معادله: ln SMA = {res_gl['alpha']:.2f} + {res_gl['beta']:.2f}·ln G")
-        L.append(f"• ارزش مدل: <b>${res_gl['fit_last']:,.0f}</b>  |  فاصله میانگین از مدل: <b>{_fmt_gap(res_gl['gap_last'])}</b>")
-        L.append(f"• Z-score باقیمانده: {res_gl['z']:+.2f} | صدک تاریخی: {res_gl['pct_rank']:.0f}٪")
-        L.append("⚠️ سری دنیا بخشی بازسازی‌شده است (چین/ژاپن درون‌یابی، یورو برون‌یابی پس از ۲۰۲۳)؛ آن را سقف خوش‌بینانه بگیرید، نه عدد قطعی.")
-        L.append("")
-    elif not global_ok:
-        L.append("🌍 مدل دنیا: در این اجرا داده‌های لازم در دسترس نبود.")
-        L.append("")
+def _verdict(z):
+    if z <= -1.5:
+        return "ارزان نسبت به نقدینگی"
+    if z <= -0.5:
+        return "زیر ارزش مدل"
+    if z < 0.5:
+        return "نزدیک ارزش منصفانه"
+    if z < 1.5:
+        return "بالای ارزش مدل"
+    return "گران نسبت به نقدینگی"
 
-    L.append("<b>📌 به زبان ساده</b>")
-    L.append(f"یک درصد پول بیشتر در مدل دلار با حدود {res_us['beta']:.1f} درصد میانگین ۲۵۵ روزه بالاتر همراه بوده است.")
-    L.append(f"اکنون میانگین ۲۵۵ روزه حدود {abs(res_us['gap_last']) * 100:.0f}٪ {_pos(res_us['gap_last'])} خط مدل دلار است.")
+
+def build_money_section(price_last, res_us, res_gl, warns):
+    """Compact decision block for the liquidity model."""
+    L = ["<b>① ارزش‌گذاری نسبت به نقدینگی (مدل SMA-255 × M2)</b>"]
+    L.append(f"• ارزش مدل: <b>${res_us['fit_last']:,.0f}</b> | میانگین ۲۵۵ روزه "
+             f"<b>{abs(res_us['gap_last']) * 100:.0f}٪ {_pos(res_us['gap_last'])}</b> مدل")
+    L.append(f"• وضعیت: <b>{_verdict(res_us['z'])}</b> (Z {res_us['z']:+.2f} | صدک تاریخی {res_us['pct_rank']:.0f}٪)")
+    L.append(f"• باند ±۱σ: ${res_us['band_lo']:,.0f} تا ${res_us['band_hi']:,.0f}")
+    if res_us["gap_4w"] is not None:
+        closing = abs(res_us["gap_last"]) < abs(res_us["gap_4w"])
+        L.append(f"• شکاف نسبت به ۴ هفته قبل: {'در حال بسته شدن' if closing else 'در حال بازتر شدن'}")
     if res_gl is not None:
-        L.append(f"مدل دنیا آن را حدود {abs(res_gl['gap_last']) * 100:.0f}٪ {_pos(res_gl['gap_last'])} خط خودش نشان می‌دهد.")
-    L.append("")
-    L.append(f"🗓 آخرین داده M2 آمریکا: {us_last_obs:%Y-%m} (مقادیر ماهانه تا ماه بعد ثابت نگه داشته می‌شوند)")
-    if anchor_warn:
-        L.append(anchor_warn)
-    L.append("")
-    if dq:
-        L.append("<b>🔬 کنترل کیفیت داده (مقایسه با مقدارهای مرجع)</b>")
-        L.extend(dq)
-        L.append("")
-    L.append("ℹ️ رابطه توصیفی است نه علّی؛ هر دو سری روند صعودی دارند و عواملی مثل هاوینگ، پذیرش و نرخ واقعی در باقیمانده جذب می‌شوند. کشش ثابت فرض شده و شکست ساختاری آزموده نشده است.")
-    L.append("⚠️ توصیه خرید یا فروش نیست.")
-    L.append("روش: Sadeghi (2026) — مدل‌سازی و محاسبه: SAINVEST_")
-    L.append("")
-    L.append("📢 <a href='https://t.me/GoldSAinvest'>t.me/GoldSAinvest</a>")
-    return "\n".join(L)
+        L.append(f"• مدل جهانی (تقریبی): ${res_gl['fit_last']:,.0f} | {abs(res_gl['gap_last']) * 100:.0f}٪ {_pos(res_gl['gap_last'])} مدل")
+    q = f"• کیفیت برازش: R² {res_us['r2']:.2f} | هر ۱٪ رشد پول ≈ {res_us['beta']:.1f}٪ رشد SMA"
+    L.append(q)
+    for w in warns:
+        L.append(w)
+    return L
+
+
+def build_levels(price, res_us, fcs_r, realized):
+    """Key price levels, sorted high->low, for decision support."""
+    lv = [("ارزش مدل نقدینگی", res_us["fit_last"]), ("پایین باند ۱σ مدل", res_us["band_lo"])]
+    if fcs_r is not None:
+        lv.append(("کف مورد انتظار چرخه", fcs_r["e_bottom"]))
+    if realized:
+        lv.append(("Realized Price", realized))
+    lv.append(("میانگین ۲۵۵ روزه", res_us["sma_last"]))
+    last = float(price.iloc[-1])
+    lv.append(("قیمت فعلی", last))
+    lv.sort(key=lambda x: -x[1])
+    out = ["<b>🎯 سطوح کلیدی</b>"]
+    for name, v in lv:
+        mark = "👉 " if name == "قیمت فعلی" else "• "
+        d = "" if name == "قیمت فعلی" else f" ({(v / last - 1) * 100:+.0f}٪ از قیمت)"
+        out.append(f"{mark}{name}: <b>${v:,.0f}</b>{d}")
+    return out
 
 
 # ----------------------------------------------------------------------------
@@ -893,62 +887,21 @@ def make_fcs_charts(r, path_hist, path_scatter):
     plt.close(fig)
 
 
-def build_fcs_report(price, r, cyc, realized):
-    now = datetime.now(TEHRAN).strftime("%Y-%m-%d")
+def build_fcs_section(price, r, cyc):
     last = float(price.iloc[-1])
-    L = []
-    L.append("🔮 <b>FCS Sadeqi | سنتز احتمالاتی چرخه کامل بیت‌کوین</b>")
-    L.append(f"تاریخ گزارش: {now}  |  شبیه‌سازی: {r['n']:,} مسیر مونت‌کارلو")
-    L.append("")
-    L.append("<b>📍 وضعیت فعلی</b>")
-    L.append(f"• قیمت: <b>${last:,.0f}</b>")
-    cyc_rows = None
+    L = ["<b>② موقعیت در چرخه (FCS Sadeqi — شبیه‌سازی احتمالاتی)</b>"]
     if cyc is not None:
-        cyc_rows, next_mult = cyc
-        pk = cyc_rows[-1]
+        rows, _nm = cyc
+        pk = rows[-1]
         dd = last / pk["peak"] - 1
         mths = (price.index[-1] - pk["peak_date"]).days / MONTH_DAYS
-        L.append(f"• سقف چرخه‌ی قبل: ${pk['peak']:,.0f} ({pk['peak_date']:%Y-%m}) | افت فعلی از سقف: {dd * 100:+.0f}٪ | {mths:.0f} ماه از سقف گذشته")
-        e_dd = r["e_bottom"] / pk["peak"] - 1
-        L.append(f"• کف مورد انتظار مدل (${r['e_bottom']:,.0f}) یعنی افت {abs(e_dd) * 100:.0f}٪ از سقف")
-    sma438 = price.rolling(438).mean().iloc[-1]
-    y26 = price[price.index >= pd.Timestamp("2026-01-01")]
-    L.append(f"• میانگین ۴۳۸ روزه: ${sma438:,.0f}")
-    if not y26.empty:
-        L.append(f"• بازه ۲۰۲۶: ${y26.min():,.0f} تا ${y26.max():,.0f}")
-    if realized:
-        L.append(f"• Realized Price: ${realized:,.0f} (فاصله قیمت از آن: {(last / realized - 1) * 100:+.0f}٪)")
-    L.append("")
-    if cyc_rows:
-        L.append("<b>🕰 چرخه‌های کامل‌شده (محاسبه‌شده از داده)</b>")
-        for i, c in enumerate(cyc_rows):
-            L.append(f"• {c['trough_date']:%Y-%m} ${c['trough']:,.0f} → {c['peak_date']:%Y-%m} ${c['peak']:,.0f} | {c['months']:.1f} ماه | {c['multiple']:.1f}×")
-        L.append(f"• برون‌یابی لگ‌خطی ضرایب: چرخه‌ی بعد ≈ {next_mult:.1f}× (فقط سناریوی استرس/کران پایین)")
-        L.append("")
-    L.append("<b>🎲 فرض‌های مدل</b>")
-    L.append("• کف: ۴۵–۵۵k (احتمال ۲۰٪) | ۵۵–۷۰k (۵۰٪) | ۷۰–۸۵k (۳۰٪)؛ تاریخ کف حدود نیمه نوامبر ۲۰۲۶ (۱۷ ماه مانده به هاوینگ آوریل ۲۰۲۸)")
-    L.append("• ضریب سقف/کف: ۲٫۶–۳٫۴× (۴۵٪) | ۳٫۴–۴٫۶× (۴۰٪) | ۴٫۶–۶٫۰× (۱۵٪)")
-    L.append("• مدت کف تا سقف: ۲۸–۳۲ ماه (۲۵٪) | ۳۲–۳۷ (۵۵٪) | ۳۷–۴۲ (۲۰٪)")
-    L.append("")
-    L.append("<b>📊 نتایج</b>")
-    L.append(f"• کف مورد انتظار: <b>${r['e_bottom']:,.0f}</b>")
-    L.append(f"• سقف مورد انتظار: <b>${r['e_peak']:,.0f}</b>  |  میانه: <b>${r['med_peak']:,.0f}</b>")
-    L.append(f"• صدک ۱۰ تا ۹۰ سقف: ${r['p10']:,.0f} تا ${r['p90']:,.0f}")
-    L.append(f"• مدت مورد انتظار: {r['e_dur']:.1f} ماه  |  میانه تاریخ سقف: <b>{r['med_date']:%Y-%m-%d}</b>")
-    L.append("")
-    L.append("<b>🎯 احتمال رویدادها</b>")
-    for k, v in r["ge"].items():
-        L.append(f"• سقف ≥ ${k / 1e3:,.0f}k: <b>{v * 100:.0f}٪</b>")
-    L.append(f"• سقف در ۲۰۲۹: {r['y2029'] * 100:.0f}٪ | در ۲۰۳۰: {r['y2030'] * 100:.0f}٪ | قبل از ژوئیه ۲۰۲۹: {r['before_jul29'] * 100:.0f}٪")
-    L.append(f"• کف زیر ۵۵k: {r['bot_lt55'] * 100:.0f}٪ | کف بالای ۷۰k: {r['bot_gt70'] * 100:.0f}٪")
-    L.append(f"• میانگین سقف به شرط سقف ≥ ۱۵۰k: ${r['cond150']:,.0f}")
-    L.append("")
-    L.append("ℹ️ این ابزار «مکان‌یاب زمان و بزرگی چرخه» است، نه قیمت تضمین‌شده. اگر رشد نقدینگی متوقف شود ضریب بعدی می‌تواند به سمت ۱٫۹× برود (سقف حدود ۱۲۰–۱۵۰k)؛ با شتاب نقدینگی، دم راست بالای ۳۰۰k چاق‌تر می‌شود. پیمایش با seed ثابت انجام شده تا خروجی هفته‌به‌هفته فقط با تغییر داده تغییر کند.")
-    L.append("⚠️ توصیه خرید یا فروش نیست.")
-    L.append("روش: Sadeghi (2026) FCS Sadeqi — محاسبه: SAINVEST_")
-    L.append("")
-    L.append("📢 <a href='https://t.me/GoldSAinvest'>t.me/GoldSAinvest</a>")
-    return "\n".join(L)
+        L.append(f"• {mths:.0f} ماه از سقف {pk['peak_date']:%Y-%m} (${pk['peak']:,.0f}) گذشته | افت فعلی {dd * 100:+.0f}٪")
+    L.append(f"• کف مورد انتظار: <b>${r['e_bottom']:,.0f}</b> ({(r['e_bottom'] / last - 1) * 100:+.0f}٪ از قیمت) | زمان: حدود نیمه نوامبر ۲۰۲۶ (±۳ ماه)")
+    L.append(f"• سقف بعدی: میانه <b>${r['med_peak']:,.0f}</b> | بازه ۱۰–۹۰٪: ${r['p10']:,.0f} تا ${r['p90']:,.0f}")
+    L.append(f"• زمان میانه سقف: <b>{r['med_date']:%Y-%m}</b> | مدت کف تا سقف ≈ {r['e_dur']:.0f} ماه")
+    ge = r["ge"]
+    L.append("• احتمال سقف: " + " | ".join(f"≥{k / 1e3:,.0f}k: <b>{ge[k] * 100:.0f}٪</b>" for k in (150e3, 200e3, 300e3) if k in ge))
+    return L
 
 
 def run_fcs(price):
@@ -960,10 +913,8 @@ def run_fcs(price):
     make_fcs_charts(r, p1, p2)
     print(f"FCS: E[bottom]={r['e_bottom']:,.0f} E[peak]={r['e_peak']:,.0f} median={r['med_peak']:,.0f} "
           f"P>=200k={r['ge'][200e3]:.0%} median date={r['med_date']:%Y-%m-%d}", flush=True)
-    report = build_fcs_report(price, r, cyc, realized)
-    caps = [(p1, f"🔮 FCS Sadeqi | سقف مورد انتظار ${r['e_peak'] / 1e3:,.0f}k | میانه ${r['med_peak'] / 1e3:,.0f}k"),
-            (p2, f"🗓 پنجره‌ی احتمالی سقف | میانه {r['med_date']:%Y-%m}")]
-    return caps, report
+    caps = [(p1, f"🔮 توزیع سقف چرخه بعد | میانه ${r['med_peak'] / 1e3:,.0f}k | زمان میانه {r['med_date']:%Y-%m}")]
+    return {"caps": caps, "lines": build_fcs_section(price, r, cyc), "r": r, "realized": realized}
 
 
 # ----------------------------------------------------------------------------
@@ -989,81 +940,50 @@ def run_money(price):
     make_chart(price, sma, res_us, "SAINVEST_  |  BTC SMA-255 vs US M2", "M2 regression",
                C_M2, "US M2 model",
                f"ln SMA = {res_us['alpha']:.2f} + {res_us['beta']:.2f} ln M2", p1)
-    paths = [(p1, f"📈 SMA-255 × US M2 | β={res_us['beta']:.2f} | R²={res_us['r2']:.3f}\n"
-                  f"میانگین ${res_us['sma_last']:,.0f} | مدل ${res_us['fit_last']:,.0f} "
-                  f"({_fmt_gap(res_us['gap_last'])})")]
-    if res_gl is not None:
-        p2 = os.path.join(OUT_DIR, "btc_sma255_global.png")
-        make_chart(price, sma, res_gl, "SAINVEST_  |  BTC SMA-255 vs global 4-block money",
-                   "Global 4-block regression", C_GLOBAL, "Global 4-block",
-                   f"US+CN+EZ+JP in USD\nln SMA = {res_gl['alpha']:.2f} + {res_gl['beta']:.2f} ln G",
-                   p2)
-        paths.append((p2, f"🌍 SMA-255 × نقدینگی جهانی چهاربلوک | β={res_gl['beta']:.2f} | R²={res_gl['r2']:.3f}\n"
-                          f"میانگین ${res_gl['sma_last']:,.0f} | مدل ${res_gl['fit_last']:,.0f} "
-                          f"({_fmt_gap(res_gl['gap_last'])})"))
-    if SEND_SCATTER:
-        p3 = os.path.join(OUT_DIR, "btc_sma255_scatter.png")
-        make_scatter(res_us, res_gl, p3)
-        paths.append((p3, "پراکندگی لگ-لگ: SMA-255 در برابر حجم پول"))
+    caps = [(p1, f"📈 SMA-255 × US M2 | میانگین ${res_us['sma_last']:,.0f} | مدل ${res_us['fit_last']:,.0f} "
+                 f"({_fmt_gap(res_us['gap_last'])})")]
 
-    warn = ""
-    if (pd.Timestamp.today() - LAST_ANCHOR_DATE).days > 100:
-        warn = (f"⚠️ ورودی‌های دستی چین/ژاپن/اروپا آخرین‌بار برای {LAST_ANCHOR_DATE:%Y-%m} "
-                "به‌روز شده‌اند؛ مدل دنیا کم‌دقت‌تر می‌شود تا این اعداد به‌روز شوند.")
+    warns = []
     price_date = price.index[-1]
-    if (pd.Timestamp.today().normalize() - price_date).days > 5:
-        warn += f"\n⚠️ داده قیمت تا {price_date:%Y-%m-%d} است (قدیمی)."
+    if (pd.Timestamp.today().normalize() - price_date).days > 2:
+        warns.append(f"⚠️ داده قیمت تا {price_date:%Y-%m-%d} است (قدیمی).")
     stale = [x for x in STALE if x != "btc_price"]
     if stale:
-        warn += f"\n⚠️ این سری‌ها از کش قدیمی خوانده شدند (دانلود زنده ناموفق بود): {', '.join(stale)}"
+        warns.append(f"⚠️ این سری‌ها از کش قدیمی خوانده شدند: {', '.join(stale)}")
+    if (pd.Timestamp.today() - LAST_ANCHOR_DATE).days > 100:
+        warns.append("⚠️ ورودی‌های دستی چین/ژاپن/اروپا قدیمی‌اند؛ مدل جهانی کم‌دقت است.")
 
     dq, n_bad = data_checks(price, monthly)
     print("DATA CHECKS:\n" + "\n".join(dq), flush=True)
     if n_bad:
-        warn += f"\n⚠️ {n_bad} مورد از کنترل‌های کیفیت داده رد نشد؛ نتایج رگرسیون معتبر نیست تا داده اصلاح شود."
-    report = build_report(float(price.iloc[-1]), price_date, res_us, res_gl,
-                          us_last_obs, warn.strip(), global_ok, dq)
-    return paths, report
+        bad_lines = [l for l in dq if l.startswith("⚠️")]
+        warns.append(f"⚠️ کنترل کیفیت داده: {n_bad} مورد رد شد — نتایج معتبر نیست.")
+        warns.extend(bad_lines)
+    return {"caps": caps, "lines": build_money_section(float(price.iloc[-1]), res_us, res_gl, warns),
+            "res_us": res_us, "res_gl": res_gl}
 
 
-def run_check():
-    """ONLY=check: probe every data source (parallel, ~15s) and report status to log + Telegram."""
-    fred_key = os.environ.get("FRED_API_KEY")
-    tests = [
-        ("Telegram API", "https://api.telegram.org/", None),
-        ("CoinMetrics (BTC price)", "https://community-api.coinmetrics.io/v4/timeseries/asset-metrics",
-         {"assets": "btc", "metrics": "PriceUSD", "frequency": "1d", "page_size": 2}),
-        ("BGeometrics btc-price", "https://bitcoin-data.com/v1/btc-price", None),
-        ("FRED CSV  M2SL", "https://fred.stlouisfed.org/graph/fredgraph.csv",
-         {"id": "M2SL", "cosd": "2026-01-01"}),
-        ("FRED API  M2SL", "https://api.stlouisfed.org/fred/series/observations",
-         {"series_id": "M2SL", "api_key": fred_key or "MISSING", "file_type": "json",
-          "observation_start": "2026-01-01"}),
-        ("Fed DDP (H.6)", "https://www.federalreserve.gov/datadownload/Output.aspx",
-         {"rel": "H6", "series": "798e2796917702a5f8423426ba7e6b42", "filetype": "csv",
-          "label": "include", "layout": "seriescolumn", "lastobs": "3"}),
-        ("Yahoo (yfinance host)", "https://query1.finance.yahoo.com/v8/finance/chart/EURUSD=X", None),
-    ]
-
-    def probe(t):
-        name, url, params = t
-        t0 = time.time()
-        try:
-            r = requests.get(url, params=params, headers=UA, timeout=(8, 15))
-            return f"{'✅' if r.status_code < 400 else '❌'} {name}: HTTP {r.status_code}, {len(r.content):,} bytes, {time.time() - t0:.1f}s"
-        except Exception as e:  # noqa: BLE001
-            return f"❌ {name}: {type(e).__name__} after {time.time() - t0:.1f}s"
-
-    with ThreadPoolExecutor(max_workers=len(tests)) as ex:
-        lines = list(ex.map(probe, tests))
-    lines.append(f"🔑 FRED_API_KEY set: {'YES' if fred_key else 'NO'}")
-    lines.append(f"🔑 BGEOMETRICS_TOKEN set: {'YES' if os.environ.get('BGEOMETRICS_TOKEN') else 'NO'}")
-    cache = os.path.join(DATA_DIR, "cache_m2sl.csv")
-    lines.append(f"📁 data/cache_m2sl.csv exists: {'YES' if os.path.exists(cache) else 'NO'}")
-    msg = "🔍 تشخیص منبع‌های داده (GitHub Actions)\n" + "\n".join(lines)
-    print(msg, flush=True)
-    if not DRY_RUN and BOT_TOKEN and CHAT_ID:
-        send_text(msg)
+def compose_message(price, money, fcs, errors):
+    now = datetime.now(TEHRAN).strftime("%Y-%m-%d")
+    last = float(price.iloc[-1])
+    L = [f"🟠 <b>بیت‌کوین | گزارش تصمیم‌یار هفتگی</b>  —  {now}"]
+    sma = float(price.rolling(SMA_WINDOW).mean().iloc[-1])
+    L.append(f"قیمت: <b>${last:,.0f}</b>  |  SMA-255: <b>${sma:,.0f}</b>  |  داده تا {price.index[-1]:%Y-%m-%d}")
+    L.append("")
+    if money:
+        L += money["lines"]
+        L.append("")
+    if fcs:
+        L += fcs["lines"]
+        L.append("")
+    if money:
+        L += build_levels(price, money["res_us"], fcs["r"] if fcs else None, fcs["realized"] if fcs else None)
+        L.append("")
+    for e in errors:
+        L.append(f"⚠️ {e}")
+    L.append("ℹ️ ابزار تحلیلی برای کمک به تصمیم؛ رابطه‌ها توصیفی‌اند نه علّی و توصیه خرید/فروش نیستند.")
+    L.append("روش: Sadeghi (2026) — محاسبه: SAINVEST_  |  📢 <a href='https://t.me/GoldSAinvest'>t.me/GoldSAinvest</a>")
+    return "\n".join(L)
 
 
 def run():
@@ -1076,38 +996,38 @@ def run():
     if "btc_price" in STALE:
         print("WARNING: BTC price from cache", flush=True)
 
-    outputs, errors = [], []
+    money = fcs = None
+    errors = []
     if only in ("", "money"):
         try:
-            outputs.append(run_money(price))
-            print(outputs[-1][1], flush=True)
+            money = run_money(price)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
-            errors.append(f"بخش SMA-255 × پول: {e}")
+            errors.append(f"بخش نقدینگی: {e}")
     if only in ("", "fcs"):
         try:
-            outputs.append(run_fcs(price))
-            print(outputs[-1][1], flush=True)
+            fcs = run_fcs(price)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
-            errors.append(f"بخش FCS Sadeqi: {e}")
+            errors.append(f"بخش چرخه: {e}")
+    if not (money or fcs):
+        if BOT_TOKEN and CHAT_ID and not DRY_RUN:
+            send_text("⚠️ ایجنت بیت‌کوین با خطا مواجه شد:\n" + "\n".join(errors))
+        raise RuntimeError("; ".join(errors) or "nothing produced")
 
-    can_send = not (DRY_RUN or not BOT_TOKEN or not CHAT_ID)
-    if not can_send:
+    msg = compose_message(price, money, fcs, errors)
+    caps = (money["caps"] if money else []) + (fcs["caps"] if fcs else [])
+    print(msg, flush=True)
+    if DRY_RUN or not BOT_TOKEN or not CHAT_ID:
         print("DRY RUN / no credentials: not sending to Telegram.", flush=True)
     else:
-        for caps, report in outputs:
-            for p, cap in caps:
-                send_photo(p, cap)
-            send_text(report)
-        if errors:
-            send_text("⚠️ بخشی از ایجنت با خطا مواجه شد:\n" + "\n".join(errors))
+        for p, cap in caps:
+            send_photo(p, cap)
+        send_text(msg)
         print("Sent to Telegram.", flush=True)
-    if not outputs:
-        raise RuntimeError("; ".join(errors) or "nothing produced")
     if errors:
         print("PARTIAL FAILURE:", errors, flush=True)
-    return outputs
+    return [(caps, msg)]
 
 
 def main():
