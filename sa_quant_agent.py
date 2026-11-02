@@ -533,8 +533,8 @@ def run_asset(asset_key, asset):
 
 
 def main():
-    token = os.getenv("BOT_TOKEN") or os.getenv("BOT_TOKEN")
-    chat_id = os.getenv("CHAT_ID") or os.getenv("CHAT_ID")
+    token = os.getenv("BOT_TOKEN") 
+    chat_id = os.getenv("CHAT_ID")
     if not token or not chat_id:
         raise RuntimeError("Set TELEGRAM_TOKEN and TELEGRAM_CHAT_ID in GitHub Secrets")
 
