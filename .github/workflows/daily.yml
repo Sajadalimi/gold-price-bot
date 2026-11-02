@@ -5,7 +5,6 @@ on:
   workflow_dispatch:
 
   schedule:
-    # 09:00 Tehran time (UTC+3:30)
     - cron: "30 5 * * 1-5"
 
 permissions:
@@ -28,7 +27,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
+          cache: pip
           cache-dependency-path: requirements.txt
 
       - name: Install dependencies
@@ -36,10 +35,19 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Verify Telegram Secrets
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: |
+          test -n "$BOT_TOKEN" || (echo "BOT_TOKEN is missing" && exit 1)
+          test -n "$CHAT_ID" || (echo "CHAT_ID is missing" && exit 1)
+          echo "Telegram secrets are configured."
+
       - name: Run SA Quant Agent
         env:
-          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
           PYTHONUNBUFFERED: "1"
         run: |
           python sa_quant_agent.py
