@@ -1,0 +1,30 @@
+# Save this file as: .github/workflows/oil_quant_daily.yml
+
+name: Daily Oil Quant Agent
+
+on:
+  schedule:
+    # Tue-Sat 04:37 UTC (08:07 Tehran) -> covers Mon-Fri NYMEX closes
+    - cron: "37 4 * * 2-6"
+  workflow_dispatch: {}
+
+jobs:
+  run-oil-agent:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install yfinance pandas numpy requests
+
+      - name: Run oil quant agent
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python oil_quant_agent.py
