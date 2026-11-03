@@ -1,9 +1,9 @@
 """
-SA QUANT 4H — ایجنت سیگنال‌دهی طلا / نقره / نفت (Mean-Reversion + Trend Breakout روی مرکز ثقل و لایه‌های ATR)
+SA QUANT 1D — ایجنت تحلیل روزانه طلا / نقره / نفت (Mean-Reversion + Trend Breakout روی مرکز ثقل و باندهای انحراف معیار ±1σ ±2σ ±3σ)
 
 اجرا در GitHub Actions با سکرت‌های BOT_TOKEN و CHAT_ID.
 متغیرهای محیطی اختیاری:
-  SEND_MODE   = signals (پیش‌فرض: فقط سیگنال فعال ارسال شود) | always (گزارش همه دارایی‌ها)
+  SEND_MODE   = always (پیش‌فرض: گزارش روزانه همه دارایی‌ها) | signals (فقط سیگنال فعال)
   DRY_RUN     = 1  → فقط ذخیره فایل‌ها، بدون ارسال به تلگرام
   OPTUNA_TRIALS, WF_TRIALS, COST_BPS_PER_SIDE, SLIPPAGE_BPS_PER_SIDE
 """
@@ -42,19 +42,20 @@ ASSETS = {
 }
 
 # ---------------------------------------------------------------- تنظیمات
-HISTORY_PERIOD = "720d"          # Yahoo برای بازه 1h حداکثر ~730 روز می‌دهد؛ 730d گاهی خطا می‌دهد
-BAR_HOURS = 4
+HISTORY_PERIOD = "10y"
+BAR_HOURS = 24
+BAND_LEVELS = (1, 2, 3)          # باندها در فاصله ±1σ ، ±2σ ، ±3σ از مرکز
 TRAIN_RATIO = 0.70
-CONTEXT_BARS = 400               # کندل‌های قبل از دوره تست برای گرم‌شدن اندیکاتورها (باید از warm-up بیشتر باشد)
-MIN_BARS = 1200
+CONTEXT_BARS = 450               # کندل‌های قبل از دوره تست برای گرم‌شدن اندیکاتورها (باید از warm-up بیشتر باشد)
+MIN_BARS = 800
 OPTUNA_TRIALS = int(os.getenv("OPTUNA_TRIALS", "60"))
 WF_TRIALS = int(os.getenv("WF_TRIALS", "20"))
 COST_BPS_PER_SIDE = float(os.getenv("COST_BPS_PER_SIDE", "2.0"))
 SLIPPAGE_BPS_PER_SIDE = float(os.getenv("SLIPPAGE_BPS_PER_SIDE", "1.0"))
-MIN_TRAIN_TRADES = 25
-MIN_OOS_TRADES = 8
-MAX_SIGNAL_AGE_H = 5.0           # سیگنال قدیمی‌تر از این (مثلاً آخر هفته) معتبر نیست
-SEND_MODE = os.getenv("SEND_MODE", "signals").lower()
+MIN_TRAIN_TRADES = 20
+MIN_OOS_TRADES = 6
+MAX_SIGNAL_AGE_H = 40.0          # سیگنال قدیمی‌تر از این (مثلاً آخر هفته) معتبر نیست
+SEND_MODE = os.getenv("SEND_MODE", "always").lower()
 DRY_RUN = os.getenv("DRY_RUN", "0") == "1"
 
 TRADE_COLS = [
@@ -75,12 +76,12 @@ def normalize_yf_columns(df):
     return df[needed].copy()
 
 
-def download_hourly(ticker, retries=3):
+def download_daily(ticker, retries=3):
     last_err = None
     for attempt in range(retries):
         try:
             raw = yf.download(
-                ticker, period=HISTORY_PERIOD, interval="1h",
+                ticker, period=HISTORY_PERIOD, interval="1d",
                 auto_adjust=False, progress=False, threads=False
             )
             if raw is not None and not raw.empty:
@@ -91,31 +92,27 @@ def download_hourly(ticker, retries=3):
     raise RuntimeError(f"No Yahoo Finance data for {ticker} after {retries} tries: {last_err}")
 
 
-def build_4h(raw):
-    """از کندل‌های 1h، کندل 4h می‌سازد. ایندکس = زمان «شروع» کندل (UTC)."""
+def clean_daily(raw):
+    """کندل روزانه؛ ایندکس = تاریخ شروع کندل (UTC)."""
     raw = normalize_yf_columns(raw).dropna(subset=["Open", "High", "Low", "Close"])
     raw = raw[(raw[["Open", "High", "Low", "Close"]] > 0).all(axis=1) & (raw["High"] >= raw["Low"])]
+    raw.index = pd.to_datetime(raw.index)
     raw.index = raw.index.tz_localize("UTC") if raw.index.tz is None else raw.index.tz_convert("UTC")
+    raw.index = raw.index.normalize()
     raw = raw[~raw.index.duplicated(keep="last")].sort_index()
-
-    grp = raw.resample(f"{BAR_HOURS}h", label="left", closed="left")
-    bars = grp.agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
-    bars["n"] = grp["Close"].count()
-    # بازه‌های ناقص بازار (فقط یک کندل 1h) باعث رنج‌های کاذب در ATR می‌شوند
-    bars = bars[(bars["n"] >= 2)].dropna(subset=["Open", "High", "Low", "Close"])
-    return bars.drop(columns="n").astype(float)
+    return raw.astype(float)
 
 
 def fetch_data(ticker):
-    bars = build_4h(download_hourly(ticker))
+    bars = clean_daily(download_daily(ticker))
 
-    # فقط کندل‌های کاملاً بسته‌شده: زمان پایان کندل <= اکنون
-    now = pd.Timestamp.now(tz="UTC")
-    bars = bars.loc[bars.index + pd.Timedelta(hours=BAR_HOURS) <= now]
+    # فقط کندل‌های کاملاً بسته‌شده: کندل امروز (UTC) هنوز در حال شکل‌گیری است
+    today = pd.Timestamp.now(tz="UTC").normalize()
+    bars = bars.loc[bars.index < today]
 
     if len(bars) < MIN_BARS:
         raise RuntimeError(
-            f"Only {len(bars)} completed 4H bars for {ticker}; need >= {MIN_BARS} for reliable optimization."
+            f"Only {len(bars)} completed daily bars for {ticker}; need >= {MIN_BARS} for reliable optimization."
         )
     return bars
 
@@ -130,36 +127,42 @@ def calc_indicators(df, p):
     length = int(p["center_len"])
     atr_len = int(p["atr_len"])
     trend_len = int(p["trend_len"])
-    mult = float(p["band_mult"])
+    rev_k = float(p["rev_k"])
+    trend_k = float(p["trend_k"])
 
-    x["center"] = x["Close"].ewm(span=length, adjust=False).mean()
+    close = x["Close"]
+    # مرکز ثقل = میانگین متحرک ساده؛ فاصله باندها = انحراف معیار قیمت در همان پنجره
+    x["center"] = close.rolling(length).mean()
+    x["sd"] = close.rolling(length).std(ddof=0)
+    for k in BAND_LEVELS:
+        x[f"u{k}"] = x["center"] + k * x["sd"]
+        x[f"l{k}"] = x["center"] - k * x["sd"]
 
-    prev_close = x["Close"].shift(1)
+    prev_close = close.shift(1)
     tr = pd.concat([
         x["High"] - x["Low"],
         (x["High"] - prev_close).abs(),
         (x["Low"] - prev_close).abs(),
     ], axis=1).max(axis=1)
-    x["atr"] = tr.ewm(alpha=1 / atr_len, adjust=False).mean()
+    x["atr"] = tr.ewm(alpha=1 / atr_len, adjust=False).mean()     # فقط برای حد ضرر / اندازه ریسک
 
-    x["upper"] = x["center"] + mult * x["atr"]
-    x["lower"] = x["center"] - mult * x["atr"]
-    x["trend"] = x["Close"].ewm(span=trend_len, adjust=False).mean()
+    x["trend"] = close.ewm(span=trend_len, adjust=False).mean()
     x["trend_slope"] = x["trend"].diff(3)
-    x["zscore"] = (x["Close"] - x["center"]) / x["atr"].replace(0, np.nan)
+    x["zscore"] = (close - x["center"]) / x["sd"].replace(0, np.nan)   # فاصله از مرکز بر حسب σ
+
+    up_rev, lo_rev = x["center"] + rev_k * x["sd"], x["center"] - rev_k * x["sd"]
+    up_trd, lo_trd = x["center"] + trend_k * x["sd"], x["center"] - trend_k * x["sd"]
 
     # فقط پس از گرم‌شدن اندیکاتورها سیگنال معتبر است
     valid = pd.Series(np.arange(len(x)) >= warmup_bars(p), index=x.index)
 
-    # زیرسیستم بازگشتی: لمس لایه و بسته‌شدن مجدد داخل لایه با کندل تأییدکننده
-    rev_long = valid & (x["Low"] <= x["lower"]) & (x["Close"] > x["lower"]) & (x["Close"] > x["Open"])
-    rev_short = valid & (x["High"] >= x["upper"]) & (x["Close"] < x["upper"]) & (x["Close"] < x["Open"])
+    # زیرسیستم بازگشتی: لمس باند ±rev_k σ و بسته‌شدن مجدد داخل باند با کندل تأییدکننده
+    rev_long = valid & (x["Low"] <= lo_rev) & (close > lo_rev) & (close > x["Open"])
+    rev_short = valid & (x["High"] >= up_rev) & (close < up_rev) & (close < x["Open"])
 
-    # زیرسیستم روندی: عبور close از لایه بیرونی هم‌جهت با شیب روند
-    prev_upper = x["upper"].shift(1)
-    prev_lower = x["lower"].shift(1)
-    trend_long = valid & (x["Close"] > x["upper"]) & (prev_close <= prev_upper) & (x["trend_slope"] > 0)
-    trend_short = valid & (x["Close"] < x["lower"]) & (prev_close >= prev_lower) & (x["trend_slope"] < 0)
+    # زیرسیستم روندی: عبور close از باند ±trend_k σ هم‌جهت با شیب روند
+    trend_long = valid & (close > up_trd) & (prev_close <= up_trd.shift(1)) & (x["trend_slope"] > 0)
+    trend_short = valid & (close < lo_trd) & (prev_close >= lo_trd.shift(1)) & (x["trend_slope"] < 0)
 
     x["signal"] = 0
     x.loc[rev_long, "signal"] = 1
@@ -192,7 +195,7 @@ def backtest(df, p, cost_bps=COST_BPS_PER_SIDE, slippage_bps=SLIPPAGE_BPS_PER_SI
     idx = x.index
 
     round_trip_cost = 2 * (cost_bps + slippage_bps) / 10000.0
-    max_hold = int(p.get("max_hold", 24))
+    max_hold = int(p.get("max_hold", 15))
     sl_atr = float(p["sl_atr"])
     rr = float(p["rr"])
 
@@ -296,13 +299,14 @@ def objective_factory(train):
 
     def objective(trial):
         p = {
-            "center_len": trial.suggest_int("center_len", 18, 80, step=2),
-            "atr_len": trial.suggest_int("atr_len", 10, 35),
-            "trend_len": trial.suggest_int("trend_len", 30, 120, step=5),
-            "band_mult": trial.suggest_float("band_mult", 0.8, 3.0),
+            "center_len": trial.suggest_int("center_len", 10, 80, step=5),
+            "atr_len": trial.suggest_int("atr_len", 10, 25),
+            "trend_len": trial.suggest_int("trend_len", 30, 200, step=10),
+            "rev_k": trial.suggest_categorical("rev_k", [2, 3]),       # باند بازگشتی: ±2σ یا ±3σ
+            "trend_k": trial.suggest_categorical("trend_k", [1, 2]),   # باند شکست روندی: ±1σ یا ±2σ
             "sl_atr": trial.suggest_float("sl_atr", 1.0, 3.5),
             "rr": trial.suggest_float("rr", 0.8, 3.2),
-            "max_hold": trial.suggest_int("max_hold", 8, 36, step=4),
+            "max_hold": trial.suggest_int("max_hold", 5, 30, step=5),
         }
         trades, _ = backtest(train, p)
         m = performance_metrics(trades, years)
@@ -347,7 +351,7 @@ def walk_forward_test(data, folds=3):
     for k in range(folds):
         train_end = first_train + k * fold_size
         test_end = n if k == folds - 1 else min(n, train_end + fold_size)
-        if train_end < 400 or test_end - train_end < 60:
+        if train_end < 500 or test_end - train_end < 60:
             continue
         train, test = data.iloc[:train_end], data.iloc[train_end:test_end]
         try:
@@ -444,6 +448,21 @@ def fmt_pct(v):
     return "N/A" if v is None or not np.isfinite(v) else f"{v:.1%}"
 
 
+def band_position(z):
+    """موقعیت قیمت نسبت به باندهای ±1σ ±2σ ±3σ."""
+    if not np.isfinite(z):
+        return "نامشخص"
+    a = abs(z)
+    sign = "+" if z >= 0 else "-"
+    if a < 1:
+        return f"بین مرکز و {sign}1σ"
+    if a < 2:
+        return f"بین {sign}1σ و {sign}2σ"
+    if a < 3:
+        return f"بین {sign}2σ و {sign}3σ"
+    return f"فراتر از {sign}3σ"
+
+
 def fmt_pf(v):
     return ">10" if v >= 10 else f"{v:.2f}"
 
@@ -454,11 +473,11 @@ UP, DOWN, GOLD, BLUE = "#2E8B6E", "#C0453A", "#B8860B", "#2F5D8C"
 
 def create_chart(asset, ind, signal, oos, wfs, ok, reasons, params, out_path):
     setup_fonts()
-    view = ind.tail(160).copy()
+    view = ind.tail(130).copy()
     m = len(view)
     xs = np.arange(m)
 
-    fig = plt.figure(figsize=(15, 11.5), facecolor=CREAM)
+    fig = plt.figure(figsize=(15, 12.5), facecolor=CREAM)
     gs = fig.add_gridspec(3, 1, height_ratios=[5.2, 1.5, 2.1], hspace=0.12)
     ax = fig.add_subplot(gs[0])
     axz = fig.add_subplot(gs[1], sharex=ax)
@@ -474,10 +493,17 @@ def create_chart(asset, ind, signal, oos, wfs, ok, reasons, params, out_path):
         ax.add_patch(Rectangle((xs[k] - 0.3, min(o[k], c[k])), 0.6, body_h,
                                facecolor=col, edgecolor=col, linewidth=0.7))
 
-    ax.plot(xs, view["center"], color=BLUE, linewidth=1.6, label="Center")
-    ax.plot(xs, view["upper"], color=GOLD, linestyle="--", linewidth=1.0, label="Upper layer")
-    ax.plot(xs, view["lower"], color=GOLD, linestyle="--", linewidth=1.0, label="Lower layer")
-    ax.fill_between(xs, view["lower"].to_numpy(float), view["upper"].to_numpy(float), color=GOLD, alpha=0.07)
+    ax.plot(xs, view["center"], color=BLUE, linewidth=1.7, label="Center (SMA)")
+    styles = {1: ("-", 1.1, 0.16), 2: ("--", 1.0, 0.10), 3: (":", 1.0, 0.06)}
+    prev_u, prev_l = view["center"].to_numpy(float), view["center"].to_numpy(float)
+    for k in BAND_LEVELS:
+        ls, lw, al = styles.get(k, ("-", 0.8, 0.05))
+        u, lo = view[f"u{k}"].to_numpy(float), view[f"l{k}"].to_numpy(float)
+        ax.plot(xs, u, color=GOLD, linestyle=ls, linewidth=lw, label=f"±{k}σ" if k else None)
+        ax.plot(xs, lo, color=GOLD, linestyle=ls, linewidth=lw)
+        ax.fill_between(xs, prev_u, u, color=GOLD, alpha=al)
+        ax.fill_between(xs, lo, prev_l, color=GOLD, alpha=al)
+        prev_u, prev_l = u, lo
 
     sig = view["signal"].to_numpy(int)
     buy, sell = np.where(sig == 1)[0], np.where(sig == -1)[0]
@@ -490,20 +516,20 @@ def create_chart(asset, ind, signal, oos, wfs, ok, reasons, params, out_path):
         for key, col, ls in (("stop", DOWN, ":"), ("target1", UP, ":"), ("target2", UP, "-.")):
             ax.hlines(signal[key], m - 20, m + 2, color=col, linestyle=ls, linewidth=1.2)
 
-    ax.set_title(f"SA QUANT | {asset['ticker']} | 4H", fontsize=15, weight="bold", color=INK)
+    ax.set_title(f"SA QUANT | {asset['ticker']} | 1D", fontsize=15, weight="bold", color=INK)
     ax.set_ylabel("Price", color=INK)
     ax.grid(alpha=0.35, color=GRID)
     ax.legend(loc="upper left", ncol=5, fontsize=8, facecolor=CREAM)
     ax.tick_params(labelbottom=False)
 
     axz.plot(xs, view["zscore"].to_numpy(float), color=BLUE, linewidth=1.0)
-    for lvl, ls in ((0, "-"), (1, "--"), (-1, "--")):
-        axz.axhline(lvl, color=INK, linestyle=ls, linewidth=0.7, alpha=0.6)
-    axz.set_ylabel("(Close-Center)/ATR", color=INK, fontsize=9)
+    for lvl in (0, *BAND_LEVELS, *[-k for k in BAND_LEVELS]):
+        axz.axhline(lvl, color=INK, linestyle="-" if lvl == 0 else "--", linewidth=0.7, alpha=0.6)
+    axz.set_ylabel("Z-score (σ)", color=INK, fontsize=9)
     axz.grid(alpha=0.35, color=GRID)
     step = max(1, m // 10)
     axz.set_xticks(xs[::step])
-    axz.set_xticklabels([t.strftime("%d %b\n%H:%M") for t in view.index[::step]], fontsize=8)
+    axz.set_xticklabels([t.strftime("%d %b\n%Y") for t in view.index[::step]], fontsize=8)
     axz.set_xlim(-1, m + 3)
 
     last = ind.iloc[-1]
@@ -511,14 +537,17 @@ def create_chart(asset, ind, signal, oos, wfs, ok, reasons, params, out_path):
     status = "سیگنال خرید" if side == "BUY" else "سیگنال فروش" if side == "SELL" else "بدون موقعیت معتبر"
     lines = [
         f"{asset['name']} | وضعیت: {status} | نوع: {signal['signal_type']} | Confidence: {signal['confidence']}/8",
-        f"قیمت آخرین کندل بسته‌شده: {fmt_price(float(last['Close']))} | ATR: {fmt_price(float(last['atr']))}",
+        f"قیمت بسته‌شدن روزانه: {fmt_price(float(last['Close']))} | ATR: {fmt_price(float(last['atr']))} | σ: {fmt_price(float(last['sd']))}",
+        f"موقعیت قیمت: {band_position(float(last['zscore']))} | Z = {float(last['zscore']):+.2f}",
+        f"باندها: +1σ={fmt_price(float(last['u1']))} | +2σ={fmt_price(float(last['u2']))} | +3σ={fmt_price(float(last['u3']))} || "
+        f"-1σ={fmt_price(float(last['l1']))} | -2σ={fmt_price(float(last['l2']))} | -3σ={fmt_price(float(last['l3']))}",
         f"ناحیه ورود مرجع: {fmt_price(signal['entry_low'])} تا {fmt_price(signal['entry_high'])}",
         f"حد ضرر: {fmt_price(signal['stop'])} | هدف ۱: {fmt_price(signal['target1'])} | هدف ۲: {fmt_price(signal['target2'])}",
         f"OOS trades: {oos['trades']} | Win rate: {fmt_pct(oos['win_rate'])} | PF: {fmt_pf(oos['profit_factor'])} | "
         f"Sharpe: {oos['sharpe']:.2f} | Max DD: {fmt_pct(oos['max_drawdown'])}",
         f"Walk-Forward: {wfs['positive']}/{wfs['folds']} فولد سودده | median PF: "
         f"{'N/A' if not np.isfinite(wfs['median_pf']) else fmt_pf(wfs['median_pf'])}",
-        f"پارامترها: Center={params['center_len']} | ATR={params['atr_len']} | Band={params['band_mult']:.2f} | "
+        f"پارامترها: SMA/σ={params['center_len']} | ATR={params['atr_len']} | Reversal=±{params['rev_k']}σ | Breakout=±{params['trend_k']}σ | "
         f"SL={params['sl_atr']:.2f} ATR | RR={params['rr']:.2f} | MaxHold={params['max_hold']}",
         "اعتبار مدل: " + ("تأیید شد ✓" if ok else "ضعیف ✗ — " + "؛ ".join(reasons)),
     ]
@@ -626,8 +655,9 @@ def run_asset(asset_key, asset):
     side_fa = {"BUY": "خرید", "SELL": "فروش", "NO TRADE": "بدون معامله"}[signal["side"]]
     caption = (
         f"SA QUANT | {asset['name']} ({asset['ticker']})\n"
-        f"وضعیت: {side_fa} | تایم‌فریم: 4H | نوع: {signal['signal_type']}\n"
+        f"وضعیت: {side_fa} | تایم‌فریم: روزانه | نوع: {signal['signal_type']}\n"
         f"قیمت آخرین کندل بسته‌شده: {fmt_price(float(full_ind['Close'].iloc[-1]))}\n"
+        f"موقعیت قیمت: {band_position(float(full_ind['zscore'].iloc[-1]))} (Z={float(full_ind['zscore'].iloc[-1]):+.2f})\n"
         f"ورود مرجع: {fmt_price(signal['entry_low'])} – {fmt_price(signal['entry_high'])}\n"
         f"حد ضرر: {fmt_price(signal['stop'])} | هدف ۱: {fmt_price(signal['target1'])} | هدف ۲: {fmt_price(signal['target2'])}\n"
         f"بک‌تست خارج از نمونه: PF={fmt_pf(oos['profit_factor'])} | Win={fmt_pct(oos['win_rate'])} | "
