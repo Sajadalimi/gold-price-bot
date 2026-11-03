@@ -422,138 +422,91 @@ def z_label(z):
     return "خیلی ارزان"
 
 
-def build_report(t, bt):
-    now = dt.datetime.now(TZ_TEHRAN).strftime("%Y-%m-%d %H:%M")
+def build_report(t):
     cs = t["carry"]
+    d = t["date"]
     L = []
-    L.append("🛢 <b>SAINVEST_ | گزارش کوانت نفت (WTI)</b>")
-    L.append(f"🕒 {now} تهران | آخرین داده: {t['date']}")
+    L.append("🛢 <b>SAINVEST_ | کوانت نفت (WTI)</b>")
+    L.append(f"📅 {d}")
+    L.append("")
+    L.append(f"💰 <b>${t['price']:.2f}</b>  ({pc(t['d1'], 1)} روز | {pc(t['w1'], 1)} هفته | {pc(t['m1'], 1)} ماه)")
+    L.append(f"🎯 سیگنال: <b>{direction_label(t['signal'])}</b> ({t['signal']:+.2f})")
+    L.append(f"📌 پوزیشن پیشنهادی: <b>{pos_text(t['position'])}</b>")
     L.append("")
 
-    # ---------------- Executive summary
-    L.append("━━━━━━━━━━━━━━━━━━━━")
-    L.append("<b>📌 خلاصه اجرایی</b>")
-    L.append(f"قیمت WTI: <b>${t['price']:.2f}</b> ({pc(t['d1'], 2)} روزانه | {pc(t['w1'])} هفتگی | {pc(t['m1'])} ماهانه)")
-    L.append(f"جهت‌گیری سیستم: <b>{direction_label(t['signal'])}</b>")
-    L.append(f"قدرت سیگنال ترکیبی: <b>{t['signal']:+.2f}</b> (از ۱- تا ۱+)")
-    L.append(f"پوزیشن پیشنهادی (پس از تابع واکنش): <b>{pos_text(t['position'])}</b>")
-    L.append("")
-
-    # ---------------- Three pillars
-    L.append("━━━━━━━━━━━━━━━━━━━━")
-    L.append("<b>1️⃣ مومنتوم (روند)</b>")
-    labs = {"21": "۱ ماه", "63": "۳ ماه", "126": "۶ ماه", "252": "۱۲ ماه"}
-    L.append(" | ".join(f"{labs[k]}: {pc(v)}" for k, v in t["mom_detail"].items()))
-    L.append(f"سیگنال مومنتوم (نرمال‌شده با نوسان): <b>{t['mom']:+.2f}</b>")
-    L.append(f"قیمت نسبت به MA50: {pc(t['price'] / t['ma50'] - 1)} | MA200: {pc(t['price'] / t['ma200'] - 1)} | RSI: {t['rsi']:.0f}")
-    if t["mom_flips_63"] >= 3:
-        L.append("⚠️ سیگنال مومنتوم در ۳ ماه اخیر چند بار جهت عوض کرده؛ بازار رنج/ریسک whipsaw")
-    L.append("")
-
-    L.append("<b>2️⃣ کری (پیام منحنی قراردادها)</b>")
+    L.append("<b>📊 سه ستون مدل</b>")
+    mom_txt = " | ".join(f"{lab} {pc(t['mom_detail'][k], 0)}"
+                         for k, lab in (("21", "۱م"), ("63", "۳م"), ("126", "۶م"), ("252", "۱۲م"))
+                         if k in t["mom_detail"])
+    L.append(f"• <b>مومنتوم {t['mom']:+.2f}</b> — {mom_txt}")
     if cs:
-        state = ("بک‌واردیشن 🔥 (کمیابی فیزیکی)" if cs["slope_ann"] > 0.03 else
-                 "کانتانگو 🧊 (مازاد/هزینه ذخیره)" if cs["slope_ann"] < -0.03 else "تقریباً تخت")
-        L.append(f"ساختار منحنی: <b>{state}</b>")
-        L.append(f"شیب ماه۱ به ماه۲: {pc(cs['slope_1m'], 2)} (سالانه‌شده {pc(cs['slope_ann'])})")
-        L.append(f"شیب ماه۱ تا ماه{cs['k']}: {pc(cs['slope_long_ann'])} سالانه")
-        if cs["cmom"] is not None:
-            tr = "تندتر شدن (اخبار فیزیکی تنگ‌تر می‌شود)" if cs["delta20"] > 0.002 else \
-                 "مسطح‌تر شدن (فشار فیزیکی کم می‌شود)" if cs["delta20"] < -0.002 else "ثابت"
-            L.append(f"مومنتوم روی کری (۲۰ روز): {tr} | تغییر شیب: {cs['delta20'] * 100:+.2f} واحد درصد")
-        L.append(f"سیگنال کری: <b>{cs['carry_sig']:+.2f}</b>")
+        state = ("بک‌واردیشن" if cs["slope_ann"] > 0.03 else
+                 "کانتانگو" if cs["slope_ann"] < -0.03 else "تخت")
+        trend = ""
+        if cs["delta20"] is not None:
+            trend = (" و تندتر می‌شود" if cs["delta20"] > 0.002 else
+                     " و مسطح‌تر می‌شود" if cs["delta20"] < -0.002 else "")
+        L.append(f"• <b>کری {cs['carry_sig']:+.2f}</b> — {state}{trend}؛ شیب ماه۱–۲ {pc(cs['slope_1m'], 2)} ({pc(cs['slope_ann'], 0)} سالانه)")
     else:
-        L.append("داده‌ی منحنی قراردادها از Yahoo در دسترس نبود؛ این ستون از ترکیب حذف شد.")
-    L.append("")
-
-    L.append("<b>3️⃣ ارزش (Value / بازگشت به میانگین)</b>")
+        L.append("• <b>کری</b> — داده‌ی منحنی در دسترس نبود")
+    val_parts = []
     if t["z_price"] is not None:
-        L.append(f"قیمت نسبت به ۵ سال گذشته: Z={t['z_price']:+.2f} ({z_label(t['z_price'])})")
+        val_parts.append(f"قیمت Z={t['z_price']:+.1f} ({z_label(t['z_price'])})")
     if t["z_gold"] is not None:
-        L.append(f"نسبت نفت به طلا (ارزش نسبی): Z={t['z_gold']:+.2f} ({z_label(t['z_gold'])})")
-    if "bw" in t:
-        L.append(f"اسپرد برنت–WTI: ${t['bw']:.2f} (Z={t['bw_z']:+.2f})")
-    if "crack" in t:
-        L.append(f"اسپرد کرک ۳-۲-۱: ${t['crack']:.1f}/bbl (Z={t['crack_z']:+.2f}) — "
-                 + ("حاشیه پالایشی بالا، حمایت از تقاضای نفت خام" if t["crack_z"] > 1 else
-                    "حاشیه پالایشی ضعیف، فشار بر تقاضای نفت خام" if t["crack_z"] < -1 else "حاشیه پالایشی نرمال"))
-    L.append(f"سیگنال ارزش: <b>{t['value']:+.2f}</b> (منفی = گران)")
+        val_parts.append(f"نفت/طلا Z={t['z_gold']:+.1f}")
+    L.append(f"• <b>ارزش {t['value']:+.2f}</b> — " + " | ".join(val_parts))
     L.append("")
 
-    # ---------------- Blending
-    L.append("━━━━━━━━━━━━━━━━━━━━")
-    L.append("<b>🧩 ترکیب شرطی سیگنال‌ها</b>")
-    if t["notes"]:
-        for n in t["notes"]:
-            L.append(f"• {n}")
-    else:
-        L.append("• هیچ قانون شرطی خاصی فعال نشد؛ سیگنال نهایی از ترکیب عادی وزن‌ها به دست آمد")
-    L.append("")
-
-    # ---------------- Reaction function
-    L.append("<b>🎛 تابع واکنش (مدیریت ریسک)</b>")
-    L.append(f"نوسان محقق‌شده: {t['vol'] * 100:.1f}٪ (۲۰ روزه {t['v20'] * 100:.1f}٪ | ۶۰ روزه {t['v60'] * 100:.1f}٪) | صدک تاریخی: {t['vol_pct'] * 100:.0f}٪")
-    L.append(f"هدف نوسان پرتفوی: {TARGET_VOL * 100:.0f}٪ → اندازه‌ی خام پوزیشن: {t['raw_position'] * 100:+.0f}٪")
+    L.append("<b>🎛 ریسک و اندازه‌ی پوزیشن</b>")
     adj = []
     if abs(t["signal"]) < DEADBAND:
-        adj.append("سیگنال زیر آستانه (Dead-band) → فلت")
+        adj.append("زیر آستانه → فلت")
     if t["vol_pct"] >= HIGH_VOL_PCT:
-        adj.append(f"نوسان در محدوده بحرانی → کاهش ×{HIGH_VOL_HAIRCUT}")
+        adj.append(f"نوسان بحرانی → ×{HIGH_VOL_HAIRCUT}")
     if abs(t["raw_position"]) > MAX_LEVERAGE:
-        adj.append(f"سقف اهرم {MAX_LEVERAGE}x اعمال شد")
-    L.append(f"پوزیشن نهایی: <b>{pos_text(t['position'])}</b>" + (f" ({'؛ '.join(adj)})" if adj else ""))
+        adj.append(f"سقف اهرم {MAX_LEVERAGE}x")
+    L.append(f"نوسان {t['vol'] * 100:.0f}٪ (صدک {t['vol_pct'] * 100:.0f}٪) ← هدف {TARGET_VOL * 100:.0f}٪ ← اندازه {t['raw_position'] * 100:+.0f}٪"
+             + (f" ({'، '.join(adj)})" if adj else ""))
     L.append("")
 
-    # ---------------- Full analysis
-    L.append("━━━━━━━━━━━━━━━━━━━━")
-    L.append("<b>🔬 تحلیل کامل بازار نفت</b>")
-    rng = (t["price"] - t["lo52"]) / (t["hi52"] - t["lo52"]) if t["hi52"] > t["lo52"] else 0.5
-    L.append(f"محدوده ۵۲ هفته: ${t['lo52']:.1f} – ${t['hi52']:.1f} (قیمت در {rng * 100:.0f}٪ بازه)")
+    mk = []
     if "brent" in t:
-        L.append(f"برنت: ${t['brent']:.2f}")
+        mk.append(f"برنت ${t['brent']:.1f}")
+    if "bw" in t:
+        mk.append(f"اسپرد برنت–WTI ${t['bw']:.1f} (Z {t['bw_z']:+.1f})")
+    if "crack" in t:
+        mk.append(f"کرک ۳-۲-۱ ${t['crack']:.1f}")
     if "ovx" in t:
-        L.append(f"شاخص نوسان نفت (OVX): {t['ovx']:.1f} (صدک ۳ ساله {t['ovx_pct'] * 100:.0f}٪)")
+        mk.append(f"OVX {t['ovx']:.0f}")
     if "dxy" in t:
-        L.append(f"شاخص دلار: {t['dxy']:.2f} ({pc(t['dxy_m1'])} ماهانه) — "
-                 + ("دلار قوی‌تر فشار نزولی بر نفت" if t["dxy_m1"] > 0.01 else
-                    "دلار ضعیف‌تر حمایت‌کننده" if t["dxy_m1"] < -0.01 else "اثر خنثی"))
+        mk.append(f"DXY {t['dxy']:.1f}")
+    if mk:
+        L.append("<b>🔬 بازار</b>")
+        L.append(" | ".join(mk))
+        L.append("")
 
     story = []
     if cs and cs["slope_ann"] > 0.03 and t["mom"] > 0.2:
-        story.append("روند صعودی با منحنی بک‌واردیشن هم‌جهت است: بازار فیزیکی تنگ است و قیمت مالی آن را تأیید می‌کند.")
+        story.append("روند صعودی و بک‌واردیشن هم‌جهت‌اند؛ بازار فیزیکی تنگ است و قیمت آن را تأیید می‌کند.")
     elif cs and cs["slope_ann"] < -0.03 and t["mom"] < -0.2:
-        story.append("روند نزولی با کانتانگو هم‌جهت است: مازاد عرضه و فشار ذخیره‌سازی در قیمت‌ها دیده می‌شود.")
+        story.append("روند نزولی و کانتانگو هم‌جهت‌اند؛ مازاد عرضه در قیمت‌ها دیده می‌شود.")
     elif cs and cs["slope_ann"] * t["mom"] < 0 and abs(cs["slope_ann"]) > 0.03 and abs(t["mom"]) > 0.2:
-        story.append("تضاد بین روند قیمت و ساختار منحنی؛ تغییر رژیم یا بازگشت ناگهانی (Reversal) محتمل‌تر از حالت عادی است.")
-    if abs(t["value"]) > 0.6:
-        story.append("قیمت از لنگر ارزشی خود فاصله‌ی افراطی گرفته؛ ریسک بازگشت به میانگین جدی است (مگر تغییر ساختاری).")
-    if t["vol_pct"] >= HIGH_VOL_PCT:
-        story.append("نوسان در رژیم بالا است؛ سیستم به‌طور خودکار اندازه‌ی پوزیشن را کوچک کرده تا ریسک نقدشوندگی کنترل شود.")
+        story.append("تضاد روند و منحنی؛ احتمال تغییر رژیم یا برگشت ناگهانی بالاتر است.")
+    if t["value"] < -0.5 and t["signal"] > 0 or t["value"] > 0.5 and t["signal"] < 0:
+        story.append("ارزش در مخالفت با روند است؛ ریسک بازگشت به میانگین.")
+    if "bw_z" in t and abs(t["bw_z"]) >= 1.5:
+        story.append(f"اسپرد برنت–WTI در سطح افراطی (Z={t['bw_z']:+.1f}) و مستعد بازگشت است.")
+    if t["vol_pct"] >= HIGH_VOL_PCT or ("ovx_pct" in t and t["ovx_pct"] >= 0.85):
+        story.append("نوسان در رژیم بالاست؛ اندازه‌ی پوزیشن عمداً کوچک نگه داشته می‌شود.")
+    if t["mom_flips_63"] >= 3:
+        story.append("مومنتوم اخیراً چند بار جهت عوض کرده؛ ریسک whipsaw.")
     if not story:
-        story.append("سیگنال‌ها اجماع قوی ندارند؛ تمرکز روی مدیریت ریسک و انتظار برای تأیید بهتر است.")
-    L.append("")
-    L.append("<b>🧠 برداشت سیستم:</b>")
-    for s in story:
+        story.append("اجماع قوی بین سیگنال‌ها نیست؛ تمرکز روی مدیریت ریسک.")
+    L.append("<b>🧠 برداشت</b>")
+    for s in story[:4]:
         L.append(f"• {s}")
     L.append("")
-
-    # ---------------- Backtest
-    L.append("━━━━━━━━━━━━━━━━━━━━")
-    L.append("<b>🧪 بک‌تست همین مدل روی WTI</b>")
-    s, b, l12 = bt["strategy"], bt["buyhold"], bt["last12m"]
-    if s and b:
-        L.append(f"دوره: {bt['start']} تا {bt['end']} (مومنتوم + ارزش + تابع واکنش، هزینه {COST_BPS:.0f}bps)")
-        L.append(f"استراتژی: CAGR {pc(s['cagr'])} | نوسان {pc(s['vol'], 1, False)} | شارپ {s['sharpe']:.2f} | حداکثر افت {pc(s['mdd'])}")
-        L.append(f"خرید و نگهداری: CAGR {pc(b['cagr'])} | نوسان {pc(b['vol'], 1, False)} | شارپ {b['sharpe']:.2f} | حداکثر افت {pc(b['mdd'])}")
-        if l12:
-            L.append(f"۱۲ ماه اخیر استراتژی: بازده {pc(l12['total'])} | شارپ {l12['sharpe']:.2f} | تغییر جهت پوزیشن: {bt['flips_12m']} بار")
-    else:
-        L.append("داده کافی برای بک‌تست نبود.")
-    L.append("")
-    L.append("ℹ️ بک‌تست بدون سیگنال کری است (تاریخچه‌ی رایگان منحنی موجود نیست) و روی قرارداد پیوسته‌ی CL=F انجام شده؛ "
-             "جهش‌های رول (Roll) در آن لحاظ نشده است. نتایج گذشته تضمین آینده نیست.")
-    L.append("⚠️ این گزارش تحلیل کمی/آماری است و توصیه سرمایه‌گذاری محسوب نمی‌شود.")
-    L.append("📢 <a href='https://t.me/GoldSAinvest'>t.me/GoldSAinvest</a>")
+    L.append("⚠️ تحلیل کمی، نه توصیه سرمایه‌گذاری  |  @GoldSAinvest")
     return "\n".join(L)
 
 
@@ -597,8 +550,7 @@ def main():
         print(f"[WARN] curve fetch failed: {e}")
 
     today = compute_today(df, contracts)
-    bt = run_backtest(df)
-    report = build_report(today, bt)
+    report = build_report(today)
     print(report)
     send_telegram(report)
     print("Done.")
