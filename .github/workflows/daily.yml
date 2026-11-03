@@ -1,62 +1,44 @@
-
-name: SA Quant Commodity Agent
+name: SA QUANT 4H Signals (Gold / Silver / Oil)
 
 on:
-  workflow_dispatch:
-
   schedule:
-    - cron: "30 5 * * 1-5"
+    # ۱۷ دقیقه بعد از بسته‌شدن هر کندل 4H (00,04,08,12,16,20 UTC) — فقط سیگنال فعال ارسال می‌شود
+    - cron: "17 0,4,8,12,16,20 * * 1-5"
+    # گزارش روزانه کامل (۰۸:۱۳ تهران) — وضعیت هر سه دارایی ارسال می‌شود
+    - cron: "43 4 * * 1-5"
 
-permissions:
-  contents: read
-
-concurrency:
-  group: sa-quant-commodity-agent
-  cancel-in-progress: false
+  workflow_dispatch:
+    inputs:
+      send_mode:
+        description: "signals = فقط سیگنال فعال | always = همه دارایی‌ها"
+        default: "always"
 
 jobs:
   run-agent:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-
+    timeout-minutes: 20
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
-          cache-dependency-path: requirements.txt
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+        run: pip install -r requirements.txt
 
-      - name: Verify Telegram Secrets
+      - name: Run agent
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-        run: |
-          test -n "$BOT_TOKEN" || (echo "BOT_TOKEN is missing" && exit 1)
-          test -n "$CHAT_ID" || (echo "CHAT_ID is missing" && exit 1)
-          echo "Telegram secrets are configured."
-
-      - name: Run SA Quant Agent
-        env:
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          CHAT_ID: ${{ secrets.CHAT_ID }}
-          PYTHONUNBUFFERED: "1"
-        run: |
-          python sa_quant_agent.py
+          SEND_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.send_mode || (github.event.schedule == '43 4 * * 1-5' && 'always' || 'signals') }}
+        run: python sa_quant_4h.py
 
       - name: Upload reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sa-quant-reports-${{ github.run_number }}
+          name: sa-quant-reports
           path: reports/
-          if-no-files-found: warn
-          retention-days: 30
+          retention-days: 7
