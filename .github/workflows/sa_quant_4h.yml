@@ -1,16 +1,13 @@
-name: SA QUANT 4H Signals (Gold / Silver / Oil)
+name: SA QUANT Daily (Gold / Silver / Oil - Sigma Bands)
 
 on:
   schedule:
-    # ۱۷ دقیقه بعد از بسته‌شدن هر کندل 4H (00,04,08,12,16,20 UTC) — فقط سیگنال فعال ارسال می‌شود
-    - cron: "17 0,4,8,12,16,20 * * 1-5"
-    # گزارش روزانه کامل (۰۸:۱۳ تهران) — وضعیت هر سه دارایی ارسال می‌شود
-    - cron: "43 4 * * 1-5"
+    - cron: "41 3 * * 2-6"   # 07:11 صبح تهران، سه‌شنبه تا شنبه (بعد از بسته‌شدن کندل روزانه دیروز)
 
   workflow_dispatch:
     inputs:
       send_mode:
-        description: "signals = فقط سیگنال فعال | always = همه دارایی‌ها"
+        description: "always = همه دارایی‌ها | signals = فقط سیگنال فعال"
         default: "always"
 
 jobs:
@@ -32,8 +29,8 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-          SEND_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.send_mode || (github.event.schedule == '43 4 * * 1-5' && 'always' || 'signals') }}
-        run: python sa_quant_4h.py
+          SEND_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.send_mode || 'always' }}
+        run: python sa_quant_daily.py
 
       - name: Upload reports
         if: always()
