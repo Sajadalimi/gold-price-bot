@@ -1,1593 +1,676 @@
+"""
+SA QUANT 4H — ایجنت سیگنال‌دهی طلا / نقره / نفت (Mean-Reversion + Trend Breakout روی مرکز ثقل و لایه‌های ATR)
 
-# ============================================================
-# SA QUANT COMMODITY AGENT
-# Gold | Silver | WTI Crude Oil
-# 4H Strategy | Optuna | OOS | Walk Forward | Telegram
-# ============================================================
-
+اجرا در GitHub Actions با سکرت‌های BOT_TOKEN و CHAT_ID.
+متغیرهای محیطی اختیاری:
+  SEND_MODE   = signals (پیش‌فرض: فقط سیگنال فعال ارسال شود) | always (گزارش همه دارایی‌ها)
+  DRY_RUN     = 1  → فقط ذخیره فایل‌ها، بدون ارسال به تلگرام
+  OPTUNA_TRIALS, WF_TRIALS, COST_BPS_PER_SIDE, SLIPPAGE_BPS_PER_SIDE
+"""
 import os
-import json
-import warnings
 import html
-from pathlib import Path
+import json
+import time
+import warnings
 from datetime import datetime, timezone
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import yfinance as yf
 import optuna
-import requests
-
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
+from matplotlib import font_manager
 from matplotlib.patches import Rectangle
+import requests
+import arabic_reshaper
+from bidi.algorithm import get_display
 
 warnings.filterwarnings("ignore")
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
-
-# ============================================================
-# 1. CONFIGURATION
-# ============================================================
-
-BASE_DIR = Path(__file__).resolve().parent
-REPORT_DIR = BASE_DIR / "reports"
-REPORT_DIR.mkdir(exist_ok=True)
+ROOT = Path(__file__).resolve().parent
+OUT = ROOT / "reports"
+OUT.mkdir(exist_ok=True)
 
 ASSETS = {
-    "GOLD": {
-        "ticker": "GC=F",
-        "name": "GOLD",
-        "emoji": "🥇"
-    },
-    "SILVER": {
-        "ticker": "SI=F",
-        "name": "SILVER",
-        "emoji": "🥈"
-    },
-    "OIL": {
-        "ticker": "CL=F",
-        "name": "WTI CRUDE OIL",
-        "emoji": "🛢"
-    }
+    "GOLD": {"ticker": "GC=F", "name": "طلا"},
+    "SILVER": {"ticker": "SI=F", "name": "نقره"},
+    "OIL": {"ticker": "CL=F", "name": "نفت خام WTI"},
 }
 
-HISTORY_PERIOD = "730d"
-DATA_INTERVAL = "1h"
-
-OPTUNA_TRIALS = int(os.getenv("OPTUNA_TRIALS", "35"))
-WF_TRIALS = int(os.getenv("WF_TRIALS", "12"))
-
+# ---------------------------------------------------------------- تنظیمات
+HISTORY_PERIOD = "720d"          # Yahoo برای بازه 1h حداکثر ~730 روز می‌دهد؛ 730d گاهی خطا می‌دهد
+BAR_HOURS = 4
 TRAIN_RATIO = 0.70
-WF_FOLDS = 3
+CONTEXT_BARS = 400               # کندل‌های قبل از دوره تست برای گرم‌شدن اندیکاتورها (باید از warm-up بیشتر باشد)
+MIN_BARS = 1200
+OPTUNA_TRIALS = int(os.getenv("OPTUNA_TRIALS", "60"))
+WF_TRIALS = int(os.getenv("WF_TRIALS", "20"))
+COST_BPS_PER_SIDE = float(os.getenv("COST_BPS_PER_SIDE", "2.0"))
+SLIPPAGE_BPS_PER_SIDE = float(os.getenv("SLIPPAGE_BPS_PER_SIDE", "1.0"))
+MIN_TRAIN_TRADES = 25
+MIN_OOS_TRADES = 8
+MAX_SIGNAL_AGE_H = 5.0           # سیگنال قدیمی‌تر از این (مثلاً آخر هفته) معتبر نیست
+SEND_MODE = os.getenv("SEND_MODE", "signals").lower()
+DRY_RUN = os.getenv("DRY_RUN", "0") == "1"
 
-MIN_DATA_BARS = 300
-MIN_TRAIN_TRADES = 12
-MIN_OOS_TRADES = 5
-
-# Cost assumptions per side, expressed in basis points.
-COST_BPS_PER_SIDE = float(
-    os.getenv("COST_BPS_PER_SIDE", "2.0")
-)
-
-SLIPPAGE_BPS_PER_SIDE = float(
-    os.getenv("SLIPPAGE_BPS_PER_SIDE", "1.0")
-)
-
-RANDOM_SEED = 42
-
-
-# ============================================================
-# 2. TELEGRAM
-# ============================================================
-
-def get_telegram_credentials():
-
-    token = os.getenv("BOT_TOKEN")
-    chat_id = os.getenv("CHAT_ID")
-
-    if not token or not chat_id:
-        raise RuntimeError(
-            "BOT_TOKEN or CHAT_ID is missing. "
-            "Check GitHub Repository Secrets."
-        )
-
-    return token, chat_id
+TRADE_COLS = [
+    "entry_time", "exit_time", "direction", "entry", "exit", "stop", "target",
+    "gross_return", "net_return", "R_multiple", "exit_reason", "signal_type",
+]
 
 
-def telegram_send_message(message):
-
-    token, chat_id = get_telegram_credentials()
-
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-
-    response = requests.post(
-        url,
-        data={
-            "chat_id": chat_id,
-            "text": message[:4096],
-            "parse_mode": "HTML"
-        },
-        timeout=45
-    )
-
-    response.raise_for_status()
-
-    result = response.json()
-
-    if not result.get("ok"):
-        raise RuntimeError(str(result))
-
-
-def telegram_send_photo(photo_path, caption):
-
-    token, chat_id = get_telegram_credentials()
-
-    url = f"https://api.telegram.org/bot{token}/sendPhoto"
-
-    with open(photo_path, "rb") as photo:
-
-        response = requests.post(
-            url,
-            data={
-                "chat_id": chat_id,
-                "caption": caption[:1024]
-            },
-            files={"photo": photo},
-            timeout=60
-        )
-
-    response.raise_for_status()
-
-    result = response.json()
-
-    if not result.get("ok"):
-        raise RuntimeError(str(result))
-
-
-# ============================================================
-# 3. DATA DOWNLOAD AND 4H RESAMPLING
-# ============================================================
-
-def download_data(ticker):
-
-    print(f"Downloading {ticker}...")
-
-    raw = yf.download(
-        ticker,
-        period=HISTORY_PERIOD,
-        interval=DATA_INTERVAL,
-        auto_adjust=False,
-        progress=False,
-        threads=False
-    )
-
-    if raw is None or raw.empty:
-        raise RuntimeError(
-            f"No data returned for {ticker}"
-        )
-
-    if isinstance(raw.columns, pd.MultiIndex):
-        raw.columns = raw.columns.get_level_values(0)
-
-    raw.columns = [
-        str(col).title() for col in raw.columns
-    ]
-
-    required = [
-        "Open", "High", "Low", "Close", "Volume"
-    ]
-
-    missing = [
-        col for col in required
-        if col not in raw.columns
-    ]
-
+# ---------------------------------------------------------------- داده
+def normalize_yf_columns(df):
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df.columns = [str(c).title() for c in df.columns]
+    needed = ["Open", "High", "Low", "Close", "Volume"]
+    missing = [c for c in needed if c not in df.columns]
     if missing:
+        raise ValueError(f"Yahoo Finance columns missing: {missing}")
+    return df[needed].copy()
+
+
+def download_hourly(ticker, retries=3):
+    last_err = None
+    for attempt in range(retries):
+        try:
+            raw = yf.download(
+                ticker, period=HISTORY_PERIOD, interval="1h",
+                auto_adjust=False, progress=False, threads=False
+            )
+            if raw is not None and not raw.empty:
+                return raw
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+        time.sleep(5 * (attempt + 1))
+    raise RuntimeError(f"No Yahoo Finance data for {ticker} after {retries} tries: {last_err}")
+
+
+def build_4h(raw):
+    """از کندل‌های 1h، کندل 4h می‌سازد. ایندکس = زمان «شروع» کندل (UTC)."""
+    raw = normalize_yf_columns(raw).dropna(subset=["Open", "High", "Low", "Close"])
+    raw = raw[(raw[["Open", "High", "Low", "Close"]] > 0).all(axis=1) & (raw["High"] >= raw["Low"])]
+    raw.index = raw.index.tz_localize("UTC") if raw.index.tz is None else raw.index.tz_convert("UTC")
+    raw = raw[~raw.index.duplicated(keep="last")].sort_index()
+
+    grp = raw.resample(f"{BAR_HOURS}h", label="left", closed="left")
+    bars = grp.agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
+    bars["n"] = grp["Close"].count()
+    # بازه‌های ناقص بازار (فقط یک کندل 1h) باعث رنج‌های کاذب در ATR می‌شوند
+    bars = bars[(bars["n"] >= 2)].dropna(subset=["Open", "High", "Low", "Close"])
+    return bars.drop(columns="n").astype(float)
+
+
+def fetch_data(ticker):
+    bars = build_4h(download_hourly(ticker))
+
+    # فقط کندل‌های کاملاً بسته‌شده: زمان پایان کندل <= اکنون
+    now = pd.Timestamp.now(tz="UTC")
+    bars = bars.loc[bars.index + pd.Timedelta(hours=BAR_HOURS) <= now]
+
+    if len(bars) < MIN_BARS:
         raise RuntimeError(
-            f"Missing columns: {missing}"
+            f"Only {len(bars)} completed 4H bars for {ticker}; need >= {MIN_BARS} for reliable optimization."
         )
-
-    raw = raw[required].copy()
-
-    raw = raw.dropna(
-        subset=["Open", "High", "Low", "Close"]
-    )
-
-    if raw.index.tz is None:
-        raw.index = raw.index.tz_localize("UTC")
-    else:
-        raw.index = raw.index.tz_convert("UTC")
-
-    raw = raw.sort_index()
-
-    # Yahoo 1H timestamps are treated as bar-start timestamps.
-    # Left-closed / right-labeled bins create 4H bars.
-
-    data = raw.resample(
-        "4h",
-        label="right",
-        closed="left",
-        origin="start_day"
-    ).agg({
-        "Open": "first",
-        "High": "max",
-        "Low": "min",
-        "Close": "last",
-        "Volume": "sum"
-    })
-
-    data = data.dropna(
-        subset=["Open", "High", "Low", "Close"]
-    )
-
-    # Keep only bars whose closing boundary has been reached
-    # by the latest downloaded hourly timestamp.
-
-    latest_hour = raw.index.max()
-
-    data = data.loc[
-        data.index <= latest_hour
-    ].copy()
-
-    data = data[
-        ~data.index.duplicated(keep="last")
-    ]
-
-    if len(data) < MIN_DATA_BARS:
-        raise RuntimeError(
-            f"Insufficient data: {len(data)} bars"
-        )
-
-    return data.astype(float)
+    return bars
 
 
-# ============================================================
-# 4. INDICATOR ENGINE
-# ============================================================
+# ---------------------------------------------------------------- اندیکاتورها
+def warmup_bars(p):
+    return int(2 * max(int(p["center_len"]), int(p["atr_len"]), int(p["trend_len"])))
 
-def calculate_indicators(data, params):
 
-    x = data.copy()
+def calc_indicators(df, p):
+    x = df.copy()
+    length = int(p["center_len"])
+    atr_len = int(p["atr_len"])
+    trend_len = int(p["trend_len"])
+    mult = float(p["band_mult"])
 
-    center_len = int(params["center_len"])
-    atr_len = int(params["atr_len"])
-    trend_len = int(params["trend_len"])
+    x["center"] = x["Close"].ewm(span=length, adjust=False).mean()
 
-    band_mult = float(params["band_mult"])
+    prev_close = x["Close"].shift(1)
+    tr = pd.concat([
+        x["High"] - x["Low"],
+        (x["High"] - prev_close).abs(),
+        (x["Low"] - prev_close).abs(),
+    ], axis=1).max(axis=1)
+    x["atr"] = tr.ewm(alpha=1 / atr_len, adjust=False).mean()
 
-    # Adaptive center
-
-    x["center"] = x["Close"].ewm(
-        span=center_len,
-        adjust=False
-    ).mean()
-
-    # ATR
-
-    previous_close = x["Close"].shift(1)
-
-    tr = pd.concat(
-        [
-            x["High"] - x["Low"],
-            (x["High"] - previous_close).abs(),
-            (x["Low"] - previous_close).abs()
-        ],
-        axis=1
-    ).max(axis=1)
-
-    x["atr"] = tr.ewm(
-        alpha=1 / atr_len,
-        adjust=False
-    ).mean()
-
-    # Volatility bands
-
-    x["upper"] = (
-        x["center"] + band_mult * x["atr"]
-    )
-
-    x["lower"] = (
-        x["center"] - band_mult * x["atr"]
-    )
-
-    # Trend
-
-    x["trend"] = x["Close"].ewm(
-        span=trend_len,
-        adjust=False
-    ).mean()
-
+    x["upper"] = x["center"] + mult * x["atr"]
+    x["lower"] = x["center"] - mult * x["atr"]
+    x["trend"] = x["Close"].ewm(span=trend_len, adjust=False).mean()
     x["trend_slope"] = x["trend"].diff(3)
+    x["zscore"] = (x["Close"] - x["center"]) / x["atr"].replace(0, np.nan)
 
-    # Normalized deviation
+    # فقط پس از گرم‌شدن اندیکاتورها سیگنال معتبر است
+    valid = pd.Series(np.arange(len(x)) >= warmup_bars(p), index=x.index)
 
-    x["zscore"] = (
-        (x["Close"] - x["center"]) /
-        x["atr"].replace(0, np.nan)
-    )
+    # زیرسیستم بازگشتی: لمس لایه و بسته‌شدن مجدد داخل لایه با کندل تأییدکننده
+    rev_long = valid & (x["Low"] <= x["lower"]) & (x["Close"] > x["lower"]) & (x["Close"] > x["Open"])
+    rev_short = valid & (x["High"] >= x["upper"]) & (x["Close"] < x["upper"]) & (x["Close"] < x["Open"])
 
-    # Mean reversion conditions
-
-    reversal_long = (
-        (x["Low"] <= x["lower"]) &
-        (x["Close"] > x["lower"]) &
-        (x["Close"] > x["Open"])
-    )
-
-    reversal_short = (
-        (x["High"] >= x["upper"]) &
-        (x["Close"] < x["upper"]) &
-        (x["Close"] < x["Open"])
-    )
-
-    # Trend breakout conditions
-
-    previous_upper = x["upper"].shift(1)
-    previous_lower = x["lower"].shift(1)
-
-    breakout_long = (
-        (x["Close"] > x["upper"]) &
-        (x["Close"].shift(1) <= previous_upper) &
-        (x["trend_slope"] > 0)
-    )
-
-    breakout_short = (
-        (x["Close"] < x["lower"]) &
-        (x["Close"].shift(1) >= previous_lower) &
-        (x["trend_slope"] < 0)
-    )
+    # زیرسیستم روندی: عبور close از لایه بیرونی هم‌جهت با شیب روند
+    prev_upper = x["upper"].shift(1)
+    prev_lower = x["lower"].shift(1)
+    trend_long = valid & (x["Close"] > x["upper"]) & (prev_close <= prev_upper) & (x["trend_slope"] > 0)
+    trend_short = valid & (x["Close"] < x["lower"]) & (prev_close >= prev_lower) & (x["trend_slope"] < 0)
 
     x["signal"] = 0
-
-    x.loc[reversal_long, "signal"] = 1
-    x.loc[reversal_short, "signal"] = -1
-
-    x.loc[breakout_long, "signal"] = 1
-    x.loc[breakout_short, "signal"] = -1
-
+    x.loc[rev_long, "signal"] = 1
+    x.loc[rev_short, "signal"] = -1
+    x.loc[trend_long, "signal"] = 1       # سیگنال روندی اولویت دارد
+    x.loc[trend_short, "signal"] = -1
     x["signal_type"] = np.select(
-        [
-            breakout_long | breakout_short,
-            reversal_long | reversal_short
-        ],
-        [
-            "TREND BREAKOUT",
-            "MEAN REVERSION"
-        ],
-        default="NONE"
+        [(trend_long | trend_short).values, (rev_long | rev_short).values],
+        ["TREND_BREAKOUT", "MEAN_REVERSION"], default="NONE",
     )
-
     return x
 
 
-# ============================================================
-# 5. BACKTEST ENGINE
-# ============================================================
+# ---------------------------------------------------------------- بک‌تست
+def backtest(df, p, cost_bps=COST_BPS_PER_SIDE, slippage_bps=SLIPPAGE_BPS_PER_SIDE):
+    """
+    ورود: open کندل بعد از کندل سیگنال. خروج: حد ضرر / حد سود / خروج زمانی.
+    اگر در یک کندل هر دو لمس شوند، حد ضرر فرض می‌شود. گپ‌ها با قیمت open پر می‌شوند.
+    معاملاتی که قبل از پایان داده به نتیجه نرسیده‌اند ثبت نمی‌شوند (عدم سوگیری).
+    """
+    x = calc_indicators(df, p)
+    n = len(x)
+    O = x["Open"].to_numpy(float)
+    H = x["High"].to_numpy(float)
+    L = x["Low"].to_numpy(float)
+    C = x["Close"].to_numpy(float)
+    sigs = x["signal"].to_numpy(int)
+    atrs = x["atr"].to_numpy(float)
+    stypes = x["signal_type"].to_numpy(str)
+    idx = x.index
 
-def run_backtest(
-    data,
-    params,
-    start_time=None
-):
-
-    x = calculate_indicators(
-        data,
-        params
-    )
-
-    x = x.dropna(
-        subset=[
-            "center",
-            "atr",
-            "upper",
-            "lower",
-            "trend_slope"
-        ]
-    ).copy()
+    round_trip_cost = 2 * (cost_bps + slippage_bps) / 10000.0
+    max_hold = int(p.get("max_hold", 24))
+    sl_atr = float(p["sl_atr"])
+    rr = float(p["rr"])
 
     trades = []
-
-    round_trip_cost = (
-        2 * (
-            COST_BPS_PER_SIDE +
-            SLIPPAGE_BPS_PER_SIDE
-        ) / 10000
-    )
-
-    max_hold = int(params["max_hold"])
-
-    if start_time is not None:
-
-        start_position = x.index.searchsorted(
-            pd.Timestamp(start_time)
-        )
-
-        i = max(1, int(start_position))
-
-    else:
-        i = 1
-
-    while i < len(x) - 1:
-
-        # Signal is generated at previous candle close.
-        # Entry is at current candle open.
-
-        signal = int(x["signal"].iloc[i - 1])
-
-        if signal == 0:
+    i = 1
+    while i < n:
+        s = int(sigs[i - 1])
+        atr = atrs[i - 1]
+        if s == 0 or not np.isfinite(atr) or atr <= 0:
             i += 1
             continue
 
-        entry_i = i
+        entry = O[i]
+        sl_dist = sl_atr * atr
+        stop = entry - s * sl_dist
+        target = entry + s * rr * sl_dist
 
-        entry = float(x["Open"].iloc[entry_i])
-
-        atr = float(x["atr"].iloc[entry_i - 1])
-
-        if not np.isfinite(atr) or atr <= 0:
-            i += 1
-            continue
-
-        sl_distance = float(params["sl_atr"]) * atr
-
-        tp_distance = (
-            float(params["rr"]) * sl_distance
-        )
-
-        stop = entry - signal * sl_distance
-
-        target = entry + signal * tp_distance
-
-        exit_i = None
-        exit_price = None
-        exit_reason = "TIME EXIT"
-
-        last_i = min(
-            entry_i + max_hold,
-            len(x) - 1
-        )
-
-        for j in range(entry_i, last_i + 1):
-
-            high = float(x["High"].iloc[j])
-            low = float(x["Low"].iloc[j])
-
-            # Conservative assumption:
-            # If SL and TP are both touched in one candle,
-            # assume SL was executed first.
-
-            if signal == 1:
-
-                if low <= stop:
-                    exit_i = j
-                    exit_price = stop
-                    exit_reason = "STOP LOSS"
+        exit_i, exit_price, reason = None, None, "TIME_EXIT"
+        for j in range(i, min(i + max_hold, n - 1) + 1):
+            if s == 1:
+                if L[j] <= stop:
+                    exit_i, exit_price, reason = j, min(stop, O[j]), "STOP"
                     break
-
-                if high >= target:
-                    exit_i = j
-                    exit_price = target
-                    exit_reason = "TAKE PROFIT"
+                if H[j] >= target:
+                    exit_i, exit_price, reason = j, max(target, O[j]), "TARGET"
                     break
-
             else:
-
-                if high >= stop:
-                    exit_i = j
-                    exit_price = stop
-                    exit_reason = "STOP LOSS"
+                if H[j] >= stop:
+                    exit_i, exit_price, reason = j, max(stop, O[j]), "STOP"
                     break
-
-                if low <= target:
-                    exit_i = j
-                    exit_price = target
-                    exit_reason = "TAKE PROFIT"
+                if L[j] <= target:
+                    exit_i, exit_price, reason = j, min(target, O[j]), "TARGET"
                     break
 
         if exit_i is None:
+            if i + max_hold > n - 1:      # هنوز فرصت max_hold کامل نشده → معامله ناتمام
+                break
+            exit_i, exit_price = i + max_hold, C[i + max_hold]
 
-            exit_i = last_i
-
-            exit_price = float(
-                x["Close"].iloc[exit_i]
-            )
-
-        gross_return = (
-            signal * (exit_price - entry) / entry
-        )
-
-        net_return = (
-            gross_return - round_trip_cost
-        )
-
-        risk_fraction = sl_distance / entry
-
-        r_multiple = (
-            net_return / risk_fraction
-            if risk_fraction > 0
-            else 0
-        )
-
+        gross = s * (exit_price - entry) / entry
+        net = gross - round_trip_cost
         trades.append({
-
-            "entry_time": x.index[entry_i],
-            "exit_time": x.index[exit_i],
-
-            "direction": (
-                "LONG" if signal == 1 else "SHORT"
-            ),
-
-            "entry": entry,
-            "exit": float(exit_price),
-
-            "stop": float(stop),
-            "target": float(target),
-
-            "gross_return": float(gross_return),
-            "net_return": float(net_return),
-
-            "R_multiple": float(r_multiple),
-
-            "exit_reason": exit_reason,
-
-            "signal_type": str(
-                x["signal_type"].iloc[entry_i - 1]
-            )
+            "entry_time": idx[i], "exit_time": idx[exit_i],
+            "direction": "LONG" if s == 1 else "SHORT",
+            "entry": entry, "exit": float(exit_price), "stop": stop, "target": target,
+            "gross_return": gross, "net_return": net,
+            "R_multiple": net / (sl_dist / entry),
+            "exit_reason": reason, "signal_type": str(stypes[i - 1]),
         })
-
-        # One position at a time.
-
         i = exit_i + 1
 
-    return pd.DataFrame(trades), x
+    return pd.DataFrame(trades, columns=TRADE_COLS), x
 
 
-# ============================================================
-# 6. PERFORMANCE METRICS
-# ============================================================
+def span_years(df):
+    if len(df) < 2:
+        return 0.0
+    return max((df.index[-1] - df.index[0]).total_seconds() / (365.25 * 86400), 1e-9)
 
-def calculate_metrics(trades):
 
-    if trades.empty:
+def performance_metrics(trades, years=None):
+    empty = {
+        "trades": 0, "win_rate": np.nan, "profit_factor": 0.0, "expectancy": 0.0,
+        "avg_R": 0.0, "sharpe": 0.0, "sortino": 0.0, "max_drawdown": 0.0, "net_return": 0.0,
+    }
+    if trades is None or trades.empty:
+        return empty
 
-        return {
-            "trades": 0,
-            "win_rate": 0.0,
-            "profit_factor": 0.0,
-            "expectancy": 0.0,
-            "sharpe": 0.0,
-            "sortino": 0.0,
-            "max_drawdown": 0.0,
-            "net_return": 0.0
-        }
+    r = trades["net_return"].astype(float).to_numpy()
+    wins = r[r > 0].sum()
+    losses = abs(r[r < 0].sum())
+    pf = wins / losses if losses > 0 else (10.0 if wins > 0 else 0.0)
+    pf = min(float(pf), 10.0)
 
-    returns = trades["net_return"].astype(float)
+    equity = np.concatenate([[1.0], np.cumprod(1 + r)])
+    dd = equity / np.maximum.accumulate(equity) - 1
 
-    wins = returns[returns > 0].sum()
-
-    losses = abs(
-        returns[returns < 0].sum()
-    )
-
-    if losses > 0:
-        profit_factor = wins / losses
-    elif wins > 0:
-        profit_factor = 99.0
-    else:
-        profit_factor = 0.0
-
-    equity = (1 + returns).cumprod()
-
-    drawdown = (
-        equity / equity.cummax()
-    ) - 1
-
-    std = returns.std(ddof=1)
-
-    sharpe = (
-        returns.mean() / std
-        if pd.notna(std) and std > 0
-        else 0.0
-    )
-
-    # Downside deviation using all returns,
-    # with positive returns assigned zero downside.
-
-    downside = np.minimum(
-        returns.to_numpy(),
-        0
-    )
-
-    downside_deviation = np.sqrt(
-        np.mean(downside ** 2)
-    )
-
-    sortino = (
-        returns.mean() / downside_deviation
-        if downside_deviation > 0
-        else 0.0
-    )
+    # Sharpe روی بازده هر معامله، سالانه‌شده با تعداد معامله در سال (نه sqrt(252))
+    per_year = len(r) / years if years and years > 0 else float(len(r))
+    std = r.std(ddof=1) if len(r) > 1 else 0.0
+    downside = np.sqrt(np.mean(np.minimum(r, 0.0) ** 2))
+    sharpe = r.mean() / std * np.sqrt(per_year) if std > 0 else 0.0
+    sortino = r.mean() / downside * np.sqrt(per_year) if downside > 0 else 0.0
 
     return {
-
-        "trades": int(len(returns)),
-
-        "win_rate": float(
-            (returns > 0).mean()
-        ),
-
-        "profit_factor": float(profit_factor),
-
-        "expectancy": float(
-            returns.mean()
-        ),
-
-        # Per-trade ratios; not annualized.
+        "trades": int(len(r)),
+        "win_rate": float((r > 0).mean()),
+        "profit_factor": pf,
+        "expectancy": float(r.mean()),
+        "avg_R": float(trades["R_multiple"].mean()),
         "sharpe": float(sharpe),
-
         "sortino": float(sortino),
-
-        "max_drawdown": float(
-            abs(drawdown.min())
-        ),
-
-        "net_return": float(
-            equity.iloc[-1] - 1
-        )
+        "max_drawdown": float(abs(dd.min())),
+        "net_return": float(equity[-1] - 1),
     }
 
 
-# ============================================================
-# 7. OPTUNA PARAMETER OPTIMIZATION
-# ============================================================
-
-def objective_factory(train_data):
+# ---------------------------------------------------------------- بهینه‌سازی
+def objective_factory(train):
+    years = span_years(train)
 
     def objective(trial):
-
-        params = {
-
-            "center_len": trial.suggest_int(
-                "center_len", 18, 80, step=2
-            ),
-
-            "atr_len": trial.suggest_int(
-                "atr_len", 10, 35
-            ),
-
-            "trend_len": trial.suggest_int(
-                "trend_len", 30, 120, step=5
-            ),
-
-            "band_mult": trial.suggest_float(
-                "band_mult", 0.8, 3.0
-            ),
-
-            "sl_atr": trial.suggest_float(
-                "sl_atr", 1.0, 3.5
-            ),
-
-            "rr": trial.suggest_float(
-                "rr", 0.8, 3.2
-            ),
-
-            "max_hold": trial.suggest_int(
-                "max_hold", 8, 36, step=4
-            )
+        p = {
+            "center_len": trial.suggest_int("center_len", 18, 80, step=2),
+            "atr_len": trial.suggest_int("atr_len", 10, 35),
+            "trend_len": trial.suggest_int("trend_len", 30, 120, step=5),
+            "band_mult": trial.suggest_float("band_mult", 0.8, 3.0),
+            "sl_atr": trial.suggest_float("sl_atr", 1.0, 3.5),
+            "rr": trial.suggest_float("rr", 0.8, 3.2),
+            "max_hold": trial.suggest_int("max_hold", 8, 36, step=4),
         }
-
-        trades, _ = run_backtest(
-            train_data,
-            params
-        )
-
-        metrics = calculate_metrics(trades)
-
-        if metrics["trades"] < MIN_TRAIN_TRADES:
+        trades, _ = backtest(train, p)
+        m = performance_metrics(trades, years)
+        if m["trades"] < MIN_TRAIN_TRADES:
             return -5.0
 
-        pf = min(
-            metrics["profit_factor"],
-            3.0
-        )
-
-        dd = min(
-            metrics["max_drawdown"],
-            0.80
-        )
-
+        pf_score = min(m["profit_factor"], 3.0)
+        dd_penalty = min(m["max_drawdown"], 0.80)
         score = (
-            0.40 * np.tanh(
-                metrics["sharpe"] / 2
-            )
-            +
-            0.30 * np.tanh(pf - 1)
-            +
-            0.20 * np.tanh(
-                metrics["expectancy"] * 100
-            )
-            -
-            0.35 * dd
+            0.40 * np.tanh(m["sharpe"] / 2.0)
+            + 0.30 * np.tanh(pf_score - 1.0)
+            + 0.20 * np.tanh(m["expectancy"] * 100)
+            - 0.35 * dd_penalty
         )
-
-        if metrics["profit_factor"] < 1:
+        if m["profit_factor"] < 1.0:
             score -= 0.5
-
         return float(score)
 
     return objective
 
 
-def optimize_parameters(
-    data,
-    trials=OPTUNA_TRIALS,
-    seed=RANDOM_SEED
-):
-
-    study = optuna.create_study(
-        direction="maximize",
-        sampler=optuna.samplers.TPESampler(
-            seed=seed
-        )
-    )
-
-    study.optimize(
-        objective_factory(data),
-        n_trials=trials,
-        show_progress_bar=False
-    )
-
-    return (
-        study.best_params,
-        float(study.best_value)
-    )
+def optimize_params(data, trials=OPTUNA_TRIALS, seed=42):
+    study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=seed))
+    study.optimize(objective_factory(data), n_trials=trials, show_progress_bar=False)
+    return study.best_params, float(study.best_value)
 
 
-# ============================================================
-# 8. WALK-FORWARD VALIDATION
-# ============================================================
+def score_on_holdout(train, test, params):
+    """معیارهای خارج از نمونه؛ فقط معاملاتی که ورودشان داخل دوره تست است."""
+    context = pd.concat([train.tail(CONTEXT_BARS), test])
+    trades, _ = backtest(context, params)
+    trades = trades[trades["entry_time"] >= test.index[0]].reset_index(drop=True)
+    return performance_metrics(trades, span_years(test))
 
-def walk_forward_validation(
-    data,
-    folds=WF_FOLDS
-):
 
+def walk_forward_test(data, folds=3):
+    """Expanding-window: هر فولد فقط با گذشته خودش بهینه می‌شود."""
     n = len(data)
-
     first_train = int(n * 0.50)
-
-    remaining = n - first_train
-
-    fold_size = max(
-        1,
-        remaining // folds
-    )
-
-    results = []
-
-    for fold in range(folds):
-
-        train_end = (
-            first_train + fold * fold_size
-        )
-
-        test_end = (
-            n
-            if fold == folds - 1
-            else min(
-                n,
-                train_end + fold_size
-            )
-        )
-
-        if train_end < 180:
+    fold_size = max(1, (n - first_train) // folds)
+    rows = []
+    for k in range(folds):
+        train_end = first_train + k * fold_size
+        test_end = n if k == folds - 1 else min(n, train_end + fold_size)
+        if train_end < 400 or test_end - train_end < 60:
             continue
-
-        if test_end - train_end < 30:
-            continue
-
-        train = data.iloc[:train_end]
-
-        test = data.iloc[train_end:test_end]
-
+        train, test = data.iloc[:train_end], data.iloc[train_end:test_end]
         try:
-
-            params, _ = optimize_parameters(
-                train,
-                trials=WF_TRIALS,
-                seed=100 + fold
-            )
-
-            # Keep historical context for indicators,
-            # but only execute trades in the test period.
-
-            context = pd.concat([
-                train.tail(200),
-                test
-            ])
-
-            trades, _ = run_backtest(
-                context,
-                params,
-                start_time=test.index[0]
-            )
-
-            metrics = calculate_metrics(trades)
-
-            results.append({
-                "fold": fold + 1,
-                **metrics
-            })
-
-        except Exception as exc:
-
-            print(
-                f"WF fold {fold + 1} failed: {exc}"
-            )
-
-    return pd.DataFrame(results)
+            p, _ = optimize_params(train, trials=WF_TRIALS, seed=100 + k)
+            rows.append({"fold": k + 1, **score_on_holdout(train, test, p)})
+        except Exception as exc:  # noqa: BLE001
+            print(f"Walk-forward fold {k + 1} failed: {exc}")
+    return pd.DataFrame(rows)
 
 
-# ============================================================
-# 9. LATEST SIGNAL
-# ============================================================
+def wf_summary(wf):
+    if wf is None or wf.empty:
+        return {"folds": 0, "positive": 0, "median_pf": np.nan, "trades": 0}
+    return {
+        "folds": int(len(wf)),
+        "positive": int((wf["expectancy"] > 0).sum()),
+        "median_pf": float(wf["profit_factor"].median()),
+        "trades": int(wf["trades"].sum()),
+    }
 
-def get_latest_signal(indicators):
 
-    row = indicators.iloc[-1]
+def validate_model(oos, wfs):
+    reasons = []
+    if oos["trades"] < MIN_OOS_TRADES:
+        reasons.append(f"تعداد معاملات خارج از نمونه کم است ({oos['trades']})")
+    if oos["profit_factor"] <= 1.0:
+        reasons.append("Profit Factor خارج از نمونه ≤ 1")
+    if oos["expectancy"] <= 0:
+        reasons.append("امید ریاضی خارج از نمونه منفی")
+    if wfs["folds"] and wfs["positive"] / wfs["folds"] < 0.5:
+        reasons.append("کمتر از نیمی از فولدهای Walk-Forward سودده‌اند")
+    return len(reasons) == 0, reasons
 
+
+# ---------------------------------------------------------------- سیگنال فعلی
+NO_SIGNAL = {
+    "side": "NO TRADE", "entry_low": np.nan, "entry_high": np.nan, "stop": np.nan,
+    "target1": np.nan, "target2": np.nan, "confidence": 0, "signal_type": "NONE", "note": "",
+}
+
+
+def latest_signal(ind, params, bar_end, now):
+    row = ind.iloc[-1]
     signal = int(row["signal"])
+    if signal == 0:
+        return dict(NO_SIGNAL)
+
+    age_h = (now - bar_end).total_seconds() / 3600.0
+    if age_h > MAX_SIGNAL_AGE_H:
+        return {**NO_SIGNAL, "note": f"آخرین کندل {age_h:.0f} ساعت پیش بسته شده (بازار بسته/داده قدیمی)"}
 
     close = float(row["Close"])
     atr = float(row["atr"])
+    sl_dist = float(params["sl_atr"]) * atr          # دقیقاً مطابق بک‌تست
+    tp_dist = float(params["rr"]) * sl_dist
 
-    if signal == 0:
-
-        return {
-            "side": "NO TRADE",
-            "entry_low": np.nan,
-            "entry_high": np.nan,
-            "stop": np.nan,
-            "target1": np.nan,
-            "target2": np.nan,
-            "confidence": 0,
-            "signal_type": "NONE"
-        }
-
-    entry_low = close - 0.10 * atr
-    entry_high = close + 0.10 * atr
-
-    sl_distance = 1.5 * atr
-
-    stop = close - signal * sl_distance
-
-    target1 = close + signal * 1.5 * atr
-
-    target2 = close + signal * 2.5 * atr
-
-    slope_agrees = (
-        row["trend_slope"] > 0
-        if signal == 1
-        else row["trend_slope"] < 0
-    )
-
-    band_clear = abs(row["zscore"]) >= 0.5
-
-    confidence = (
-        5
-        + 2 * int(slope_agrees)
-        + int(band_clear)
-    )
-
+    slope_agrees = (row["trend_slope"] > 0) if signal == 1 else (row["trend_slope"] < 0)
+    band_clear = abs(float(row["zscore"])) >= 0.5
+    confidence = 5 + int(slope_agrees) * 2 + int(band_clear)
     return {
-
-        "side": (
-            "BUY" if signal == 1 else "SELL"
-        ),
-
-        "entry_low": float(entry_low),
-        "entry_high": float(entry_high),
-
-        "stop": float(stop),
-
-        "target1": float(target1),
-        "target2": float(target2),
-
-        "confidence": min(
-            confidence,
-            8
-        ),
-
-        "signal_type": str(
-            row["signal_type"]
-        )
+        "side": "BUY" if signal == 1 else "SELL",
+        "entry_low": close - 0.10 * atr, "entry_high": close + 0.10 * atr,
+        "stop": close - signal * sl_dist,
+        "target1": close + signal * tp_dist,
+        "target2": close + signal * 1.5 * tp_dist,
+        "confidence": min(confidence, 8),
+        "signal_type": str(row["signal_type"]), "note": "",
     }
 
 
-# ============================================================
-# 10. CHART GENERATION
-# ============================================================
+# ---------------------------------------------------------------- نمودار
+def setup_fonts():
+    avail = {f.name for f in font_manager.fontManager.ttflist}
+    for name in ["Vazirmatn", "Vazir", "Noto Naskh Arabic", "Noto Sans Arabic", "DejaVu Sans"]:
+        if name in avail:
+            plt.rcParams["font.family"] = name
+            return name
+    return "DejaVu Sans"
 
-def create_chart(
-    asset_key,
-    asset,
-    indicators,
-    signal,
-    oos_metrics,
-    params
-):
 
-    view = indicators.tail(180).copy()
+def shape_arabic(text):
+    """شکل‌دهی متن فارسی برای Matplotlib."""
+    try:
+        return get_display(arabic_reshaper.reshape(str(text)))
+    except Exception:  # noqa: BLE001
+        return str(text)
 
-    fig = plt.figure(
-        figsize=(15, 11)
-    )
 
-    grid = fig.add_gridspec(
-        3,
-        1,
-        height_ratios=[5, 1.5, 1.8],
-        hspace=0.12
-    )
+def fmt_price(v):
+    return "—" if v is None or not np.isfinite(v) else f"{v:,.2f}"
 
-    ax = fig.add_subplot(grid[0])
 
-    ax_z = fig.add_subplot(
-        grid[1],
-        sharex=ax
-    )
+def fmt_pct(v):
+    return "N/A" if v is None or not np.isfinite(v) else f"{v:.1%}"
 
-    ax_stats = fig.add_subplot(grid[2])
 
-    dates = mdates.date2num(
-        view.index.to_pydatetime()
-    )
+def fmt_pf(v):
+    return ">10" if v >= 10 else f"{v:.2f}"
 
-    if len(dates) > 1:
-        width = (
-            dates[1] - dates[0]
-        ) * 0.62
-    else:
-        width = 0.02
 
-    # Candlesticks
+CREAM, INK, GRID = "#FBF7EE", "#1F2933", "#D8D2C4"
+UP, DOWN, GOLD, BLUE = "#2E8B6E", "#C0453A", "#B8860B", "#2F5D8C"
 
-    for date, (_, row) in zip(
-        dates,
-        view.iterrows()
-    ):
 
-        open_price = float(row["Open"])
-        high_price = float(row["High"])
-        low_price = float(row["Low"])
-        close_price = float(row["Close"])
+def create_chart(asset, ind, signal, oos, wfs, ok, reasons, params, out_path):
+    setup_fonts()
+    view = ind.tail(160).copy()
+    m = len(view)
+    xs = np.arange(m)
 
-        bullish = close_price >= open_price
+    fig = plt.figure(figsize=(15, 11.5), facecolor=CREAM)
+    gs = fig.add_gridspec(3, 1, height_ratios=[5.2, 1.5, 2.1], hspace=0.12)
+    ax = fig.add_subplot(gs[0])
+    axz = fig.add_subplot(gs[1], sharex=ax)
+    axt = fig.add_subplot(gs[2])
+    for a in (ax, axz, axt):
+        a.set_facecolor(CREAM)
 
-        candle_color = (
-            "green" if bullish else "red"
-        )
+    o, h, l, c = (view[k].to_numpy(float) for k in ("Open", "High", "Low", "Close"))
+    for k in range(m):
+        col = UP if c[k] >= o[k] else DOWN
+        ax.vlines(xs[k], l[k], h[k], color=col, linewidth=0.9)
+        body_h = max(abs(c[k] - o[k]), abs(c[k]) * 0.00005)
+        ax.add_patch(Rectangle((xs[k] - 0.3, min(o[k], c[k])), 0.6, body_h,
+                               facecolor=col, edgecolor=col, linewidth=0.7))
 
-        ax.vlines(
-            date,
-            low_price,
-            high_price,
-            color=candle_color,
-            linewidth=0.8
-        )
+    ax.plot(xs, view["center"], color=BLUE, linewidth=1.6, label="Center")
+    ax.plot(xs, view["upper"], color=GOLD, linestyle="--", linewidth=1.0, label="Upper layer")
+    ax.plot(xs, view["lower"], color=GOLD, linestyle="--", linewidth=1.0, label="Lower layer")
+    ax.fill_between(xs, view["lower"].to_numpy(float), view["upper"].to_numpy(float), color=GOLD, alpha=0.07)
 
-        body_bottom = min(
-            open_price,
-            close_price
-        )
-
-        body_height = max(
-            abs(close_price - open_price),
-            abs(close_price) * 0.00005
-        )
-
-        rect = Rectangle(
-            (
-                date - width / 2,
-                body_bottom
-            ),
-            width,
-            body_height,
-            facecolor=candle_color,
-            edgecolor=candle_color,
-            alpha=0.75
-        )
-
-        ax.add_patch(rect)
-
-    # Indicator lines
-
-    ax.plot(
-        view.index,
-        view["center"],
-        label="Adaptive Center",
-        linewidth=1.4
-    )
-
-    ax.plot(
-        view.index,
-        view["upper"],
-        linestyle="--",
-        alpha=0.7,
-        label="Upper Band"
-    )
-
-    ax.plot(
-        view.index,
-        view["lower"],
-        linestyle="--",
-        alpha=0.7,
-        label="Lower Band"
-    )
-
-    ax.plot(
-        view.index,
-        view["trend"],
-        linewidth=1.3,
-        label="Trend"
-    )
-
-    # Latest signal levels
+    sig = view["signal"].to_numpy(int)
+    buy, sell = np.where(sig == 1)[0], np.where(sig == -1)[0]
+    if len(buy):
+        ax.scatter(buy, l[buy] * 0.9985, marker="^", s=70, color=UP, label="BUY", zorder=5)
+    if len(sell):
+        ax.scatter(sell, h[sell] * 1.0015, marker="v", s=70, color=DOWN, label="SELL", zorder=5)
 
     if signal["side"] != "NO TRADE":
+        for key, col, ls in (("stop", DOWN, ":"), ("target1", UP, ":"), ("target2", UP, "-.")):
+            ax.hlines(signal[key], m - 20, m + 2, color=col, linestyle=ls, linewidth=1.2)
 
-        ax.axhline(
-            signal["stop"],
-            linestyle=":",
-            color="red",
-            label="Stop Loss"
-        )
+    ax.set_title(f"SA QUANT | {asset['ticker']} | 4H", fontsize=15, weight="bold", color=INK)
+    ax.set_ylabel("Price", color=INK)
+    ax.grid(alpha=0.35, color=GRID)
+    ax.legend(loc="upper left", ncol=5, fontsize=8, facecolor=CREAM)
+    ax.tick_params(labelbottom=False)
 
-        ax.axhline(
-            signal["target1"],
-            linestyle=":",
-            color="green",
-            label="Target 1"
-        )
+    axz.plot(xs, view["zscore"].to_numpy(float), color=BLUE, linewidth=1.0)
+    for lvl, ls in ((0, "-"), (1, "--"), (-1, "--")):
+        axz.axhline(lvl, color=INK, linestyle=ls, linewidth=0.7, alpha=0.6)
+    axz.set_ylabel("(Close-Center)/ATR", color=INK, fontsize=9)
+    axz.grid(alpha=0.35, color=GRID)
+    step = max(1, m // 10)
+    axz.set_xticks(xs[::step])
+    axz.set_xticklabels([t.strftime("%d %b\n%H:%M") for t in view.index[::step]], fontsize=8)
+    axz.set_xlim(-1, m + 3)
 
-        ax.axhline(
-            signal["target2"],
-            linestyle=":",
-            color="blue",
-            label="Target 2"
-        )
+    last = ind.iloc[-1]
+    side = signal["side"]
+    status = "سیگنال خرید" if side == "BUY" else "سیگنال فروش" if side == "SELL" else "بدون موقعیت معتبر"
+    lines = [
+        f"{asset['name']} | وضعیت: {status} | نوع: {signal['signal_type']} | Confidence: {signal['confidence']}/8",
+        f"قیمت آخرین کندل بسته‌شده: {fmt_price(float(last['Close']))} | ATR: {fmt_price(float(last['atr']))}",
+        f"ناحیه ورود مرجع: {fmt_price(signal['entry_low'])} تا {fmt_price(signal['entry_high'])}",
+        f"حد ضرر: {fmt_price(signal['stop'])} | هدف ۱: {fmt_price(signal['target1'])} | هدف ۲: {fmt_price(signal['target2'])}",
+        f"OOS trades: {oos['trades']} | Win rate: {fmt_pct(oos['win_rate'])} | PF: {fmt_pf(oos['profit_factor'])} | "
+        f"Sharpe: {oos['sharpe']:.2f} | Max DD: {fmt_pct(oos['max_drawdown'])}",
+        f"Walk-Forward: {wfs['positive']}/{wfs['folds']} فولد سودده | median PF: "
+        f"{'N/A' if not np.isfinite(wfs['median_pf']) else fmt_pf(wfs['median_pf'])}",
+        f"پارامترها: Center={params['center_len']} | ATR={params['atr_len']} | Band={params['band_mult']:.2f} | "
+        f"SL={params['sl_atr']:.2f} ATR | RR={params['rr']:.2f} | MaxHold={params['max_hold']}",
+        "اعتبار مدل: " + ("تأیید شد ✓" if ok else "ضعیف ✗ — " + "؛ ".join(reasons)),
+    ]
+    if signal.get("note"):
+        lines.append("توجه: " + signal["note"])
+    lines.append("Confidence امتیاز قواعدی است نه احتمال موفقیت؛ ناحیه ورود مرجع تحلیلی است. توصیه سرمایه‌گذاری نیست.")
 
-    ax.set_title(
-        f"SA QUANT | {asset['name']} | 4H",
-        fontsize=15,
-        fontweight="bold"
-    )
-
-    ax.set_ylabel("Price")
-
-    ax.legend(
-        loc="upper left",
-        fontsize=8,
-        ncol=3
-    )
-
-    ax.grid(
-        alpha=0.2
-    )
-
-    # Z-score panel
-
-    ax_z.plot(
-        view.index,
-        view["zscore"],
-        label="Normalized Deviation"
-    )
-
-    ax_z.axhline(
-        0,
-        color="black",
-        linewidth=0.8
-    )
-
-    ax_z.axhline(
-        2,
-        color="red",
-        linestyle="--",
-        alpha=0.5
-    )
-
-    ax_z.axhline(
-        -2,
-        color="green",
-        linestyle="--",
-        alpha=0.5
-    )
-
-    ax_z.set_ylabel("Z-score")
-
-    ax_z.grid(alpha=0.2)
-
-    # Performance panel
-
-    ax_stats.axis("off")
-
-    stats_text = (
-        f"OOS TRADES: {oos_metrics['trades']}\n"
-        f"WIN RATE: {oos_metrics['win_rate']:.1%}\n"
-        f"PROFIT FACTOR: {oos_metrics['profit_factor']:.2f}\n"
-        f"NET RETURN: {oos_metrics['net_return']:.2%}\n"
-        f"MAX DRAWDOWN: {oos_metrics['max_drawdown']:.2%}\n"
-        f"PER-TRADE SHARPE: {oos_metrics['sharpe']:.2f}\n"
-        f"OPTIMIZED PARAMETERS: {json.dumps(params)}"
-    )
-
-    ax_stats.text(
-        0.02,
-        0.95,
-        stats_text,
-        va="top",
-        ha="left",
-        fontsize=9,
-        family="monospace"
-    )
-
-    ax_z.xaxis.set_major_formatter(
-        mdates.DateFormatter("%Y-%m-%d")
-    )
-
-    plt.setp(
-        ax.get_xticklabels(),
-        visible=False
-    )
-
-    fig.autofmt_xdate()
-
-    fig.suptitle(
-        "SA FINANCIAL | QUANTITATIVE COMMODITY SYSTEM",
-        fontsize=17,
-        fontweight="bold"
-    )
-
-    output_path = (
-        REPORT_DIR /
-        f"{asset_key}_{datetime.now(timezone.utc):%Y%m%d_%H%M}.png"
-    )
-
-    fig.savefig(
-        output_path,
-        dpi=150,
-        bbox_inches="tight"
-    )
-
+    axt.axis("off")
+    axt.text(0.99, 0.98, "\n".join(shape_arabic(s) for s in lines), va="top", ha="right",
+             fontsize=10.5, linespacing=1.7, color=INK, transform=axt.transAxes)
+    fig.subplots_adjust(top=0.94, bottom=0.04, left=0.07, right=0.97)
+    fig.savefig(out_path, dpi=150, facecolor=CREAM, bbox_inches="tight")
     plt.close(fig)
 
-    return output_path
-
-
-# ============================================================
-# 11. REPORT GENERATION
-# ============================================================
 
-def create_telegram_report(
-    asset,
-    signal,
-    train_metrics,
-    oos_metrics,
-    wf_results,
-    last_price,
-    best_score
-):
-
-    side = signal["side"]
-
-    if side == "BUY":
-        side_text = "🟢 BUY"
-    elif side == "SELL":
-        side_text = "🔴 SELL"
-    else:
-        side_text = "⚪ NO TRADE"
-
-    if signal["side"] == "NO TRADE":
-
-        trade_levels = (
-            "No active signal on the latest completed candle."
-        )
-
-    else:
-
-        trade_levels = (
-            f"Entry zone: "
-            f"{signal['entry_low']:,.2f} - "
-            f"{signal['entry_high']:,.2f}\n"
-            f"Stop Loss: {signal['stop']:,.2f}\n"
-            f"Target 1: {signal['target1']:,.2f}\n"
-            f"Target 2: {signal['target2']:,.2f}\n"
-            f"Confidence score: "
-            f"{signal['confidence']}/8\n"
-            f"Signal type: {signal['signal_type']}"
-        )
-
-    if not wf_results.empty:
-
-        wf_avg_return = (
-            wf_results["net_return"].mean()
-        )
-
-        wf_avg_pf = (
-            wf_results["profit_factor"].mean()
-        )
-
-        wf_text = (
-            f"WF folds: {len(wf_results)}\n"
-            f"WF average return: {wf_avg_return:.2%}\n"
-            f"WF average PF: {wf_avg_pf:.2f}"
-        )
-
-    else:
-
-        wf_text = "Walk-forward: insufficient results"
-
-    report = f"""
-<b>SA QUANT COMMODITY REPORT</b>
-
-{asset['emoji']} <b>{asset['name']}</b>
-Timeframe: 4H
-
-<b>Latest Market Price</b>
-{last_price:,.2f}
-
-<b>Latest Signal</b>
-{side_text}
-
-{trade_levels}
-
-<b>Out-of-Sample Performance</b>
-Trades: {oos_metrics['trades']}
-Win Rate: {oos_metrics['win_rate']:.1%}
-Profit Factor: {oos_metrics['profit_factor']:.2f}
-Net Return: {oos_metrics['net_return']:.2%}
-Max Drawdown: {oos_metrics['max_drawdown']:.2%}
-Per-trade Sharpe: {oos_metrics['sharpe']:.2f}
-
-<b>Training Performance</b>
-Trades: {train_metrics['trades']}
-Win Rate: {train_metrics['win_rate']:.1%}
-Profit Factor: {train_metrics['profit_factor']:.2f}
-
-<b>Walk Forward</b>
-{wf_text}
-
-Optimization Score: {best_score:.4f}
-
-<i>Signal is based on the latest completed 4H candle.
-Execution, if any, is assumed at the next candle open.
-This is a quantitative research report, not investment advice.</i>
-"""
-
-    return report.strip()
-
-
-# ============================================================
-# 12. ASSET PROCESSING
-# ============================================================
-
-def process_asset(asset_key, asset):
-
-    print("\n" + "=" * 60)
-
-    print(
-        f"PROCESSING {asset['name']}"
-    )
-
-    print("=" * 60)
-
-    # Download
-
-    data = download_data(
-        asset["ticker"]
-    )
-
-    # Chronological train / test split
-
-    split = int(
-        len(data) * TRAIN_RATIO
-    )
-
-    train = data.iloc[:split].copy()
-
-    test = data.iloc[split:].copy()
-
-    if len(train) < 180 or len(test) < 40:
-        raise RuntimeError(
-            "Insufficient train/test observations."
-        )
-
-    print(
-        f"Data bars: {len(data)} | "
-        f"Train: {len(train)} | "
-        f"Test: {len(test)}"
-    )
-
-    # Optimize using training data only
-
-    print("Starting Optuna optimization...")
-
-    best_params, best_score = optimize_parameters(
-        train,
-        trials=OPTUNA_TRIALS
-    )
-
-    print("Best parameters:")
-    print(best_params)
-
-    # Training metrics
-
-    train_trades, _ = run_backtest(
-        train,
-        best_params
-    )
-
-    train_metrics = calculate_metrics(
-        train_trades
-    )
-
-    # Out-of-sample test
-
-    print("Running out-of-sample test...")
-
-    test_context = pd.concat([
-        train.tail(200),
-        test
-    ])
-
-    oos_trades, _ = run_backtest(
-        test_context,
-        best_params,
-        start_time=test.index[0]
-    )
-
-    oos_metrics = calculate_metrics(
-        oos_trades
-    )
-
-    # Walk-forward validation
-
-    print("Running walk-forward validation...")
-
-    wf_results = walk_forward_validation(
-        data,
-        folds=WF_FOLDS
-    )
-
-    # Current indicator and signal
-
-    full_indicators = calculate_indicators(
-        data,
-        best_params
-    )
-
-    full_indicators = full_indicators.dropna(
-        subset=[
-            "center",
-            "atr",
-            "upper",
-            "lower",
-            "trend_slope"
-        ]
-    )
-
-    signal = get_latest_signal(
-        full_indicators
-    )
-
-    last_price = float(
-        full_indicators["Close"].iloc[-1]
-    )
-
-    # Chart
-
-    chart_path = create_chart(
-        asset_key=asset_key,
-        asset=asset,
-        indicators=full_indicators,
-        signal=signal,
-        oos_metrics=oos_metrics,
-        params=best_params
-    )
-
-    # Telegram report
-
-    report = create_telegram_report(
-        asset=asset,
-        signal=signal,
-        train_metrics=train_metrics,
-        oos_metrics=oos_metrics,
-        wf_results=wf_results,
-        last_price=last_price,
-        best_score=best_score
-    )
-
-    telegram_send_photo(
-        chart_path,
-        report
-    )
-
-    # Save trades and results
-
-    prefix = (
-        REPORT_DIR /
-        f"{asset_key}_{datetime.now(timezone.utc):%Y%m%d_%H%M}"
-    )
-
-    train_trades.to_csv(
-        f"{prefix}_train_trades.csv",
-        index=False
-    )
-
-    oos_trades.to_csv(
-        f"{prefix}_oos_trades.csv",
-        index=False
-    )
-
-    wf_results.to_csv(
-        f"{prefix}_walk_forward.csv",
-        index=False
-    )
-
-    result = {
-
-        "asset": asset_key,
-
-        "ticker": asset["ticker"],
-
-        "timestamp_utc": datetime.now(
-            timezone.utc
-        ).isoformat(),
-
-        "last_price": last_price,
-
-        "signal": signal,
-
-        "best_params": best_params,
-
-        "optimization_score": best_score,
-
-        "train_metrics": train_metrics,
-
-        "oos_metrics": oos_metrics,
-
-        "walk_forward": (
-            wf_results.to_dict("records")
-        )
+# ---------------------------------------------------------------- تلگرام
+def telegram_creds():
+    token = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN")
+    chat_id = os.getenv("CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID")
+    return token, chat_id
+
+
+def _telegram_post(method, retries=3, **kwargs):
+    token, chat_id = telegram_creds()
+    if not token or not chat_id:
+        raise RuntimeError("Missing BOT_TOKEN / CHAT_ID")
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    for attempt in range(retries):
+        resp = requests.post(url, timeout=60, **kwargs)
+        if resp.status_code == 429:
+            time.sleep(int(resp.json().get("parameters", {}).get("retry_after", 5)) + 1)
+            continue
+        resp.raise_for_status()
+        payload = resp.json()
+        if not payload.get("ok"):
+            raise RuntimeError(f"Telegram API error: {payload}")
+        return payload
+    raise RuntimeError("Telegram rate limit: retries exhausted")
+
+
+def telegram_send_photo(photo_path, caption):
+    _, chat_id = telegram_creds()
+    with open(photo_path, "rb") as f:
+        _telegram_post("sendPhoto", data={"chat_id": chat_id, "caption": caption[:1024]}, files={"photo": f})
+
+
+def telegram_send_message(text):
+    _, chat_id = telegram_creds()
+    _telegram_post("sendMessage", data={"chat_id": chat_id, "text": text[:4000], "parse_mode": "HTML"})
+
+
+# ---------------------------------------------------------------- اجرا
+def _jsonable(o):
+    if isinstance(o, (np.integer,)):
+        return int(o)
+    if isinstance(o, (np.floating, float)):
+        return None if not np.isfinite(o) else float(o)
+    if isinstance(o, (pd.Timestamp, datetime)):
+        return str(o)
+    return str(o)
+
+
+def run_asset(asset_key, asset):
+    print(f"\n=== {asset_key} / {asset['ticker']} ===")
+    data = fetch_data(asset["ticker"])
+    now = pd.Timestamp.now(tz="UTC")
+    bar_end = data.index[-1] + pd.Timedelta(hours=BAR_HOURS)
+
+    split = int(len(data) * TRAIN_RATIO)
+    train, test = data.iloc[:split], data.iloc[split:]
+
+    params, train_score = optimize_params(train, trials=OPTUNA_TRIALS, seed=42)
+    train_ok = train_score > -4.0                      # -5 یعنی هیچ پارامتری به حداقل معامله نرسیده
+    oos = score_on_holdout(train, test, params)
+
+    wf = walk_forward_test(data, folds=3)
+    wfs = wf_summary(wf)
+    ok, reasons = validate_model(oos, wfs)
+    if not train_ok:
+        ok, reasons = False, ["بهینه‌سازی به حداقل تعداد معامله نرسید"] + reasons
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M")
+    key = asset_key.lower()
+    if not wf.empty:
+        wf.to_csv(OUT / f"{key}_walk_forward.csv", index=False)
+
+    full_ind = calc_indicators(data, params)
+    signal = latest_signal(full_ind, params, bar_end, now)
+    if not train_ok:
+        signal = {**NO_SIGNAL, "note": "پارامتر معتبری پیدا نشد"}
+
+    chart_path = OUT / f"{key}_{stamp}.png"
+    create_chart(asset, full_ind, signal, oos, wfs, ok, reasons, params, chart_path)
+
+    summary = {
+        "asset": asset_key, "ticker": asset["ticker"], "bars": len(data),
+        "last_bar_start_utc": str(data.index[-1]), "last_bar_end_utc": str(bar_end),
+        "params": params, "train_objective": train_score,
+        "oos_metrics": oos, "walk_forward": wf.to_dict(orient="records"), "wf_summary": wfs,
+        "model_valid": ok, "invalid_reasons": reasons, "signal": signal,
     }
+    with open(OUT / f"{key}_{stamp}.json", "w", encoding="utf-8") as f:
+        json.dump(summary, f, ensure_ascii=False, indent=2, default=_jsonable)
 
-    with open(
-        f"{prefix}_result.json",
-        "w",
-        encoding="utf-8"
-    ) as file:
-
-        json.dump(
-            result,
-            file,
-            ensure_ascii=False,
-            indent=4,
-            default=str
-        )
-
-    print(
-        f"{asset_key} completed successfully."
+    side_fa = {"BUY": "خرید", "SELL": "فروش", "NO TRADE": "بدون معامله"}[signal["side"]]
+    caption = (
+        f"SA QUANT | {asset['name']} ({asset['ticker']})\n"
+        f"وضعیت: {side_fa} | تایم‌فریم: 4H | نوع: {signal['signal_type']}\n"
+        f"قیمت آخرین کندل بسته‌شده: {fmt_price(float(full_ind['Close'].iloc[-1]))}\n"
+        f"ورود مرجع: {fmt_price(signal['entry_low'])} – {fmt_price(signal['entry_high'])}\n"
+        f"حد ضرر: {fmt_price(signal['stop'])} | هدف ۱: {fmt_price(signal['target1'])} | هدف ۲: {fmt_price(signal['target2'])}\n"
+        f"بک‌تست خارج از نمونه: PF={fmt_pf(oos['profit_factor'])} | Win={fmt_pct(oos['win_rate'])} | "
+        f"Trades={oos['trades']} | MaxDD={fmt_pct(oos['max_drawdown'])}\n"
+        f"اعتبار مدل: {'تأیید شد' if ok else 'ضعیف (با احتیاط)'}\n"
+        "اعداد مربوط به آزمون تاریخی‌اند؛ سیگنال تضمین سود نیست."
     )
 
-    return result
+    should_send = SEND_MODE == "always" or signal["side"] != "NO TRADE"
+    if should_send and not DRY_RUN:
+        telegram_send_photo(chart_path, caption)
+    else:
+        print(f"Not sent (mode={SEND_MODE}, side={signal['side']}, dry_run={DRY_RUN})")
+    summary["sent"] = bool(should_send and not DRY_RUN)
+    return summary
 
-
-# ============================================================
-# 13. MAIN
-# ============================================================
 
 def main():
+    token, chat_id = telegram_creds()
+    if not DRY_RUN and (not token or not chat_id):
+        raise RuntimeError("Set BOT_TOKEN and CHAT_ID in GitHub Secrets")
 
-    print("=" * 60)
-
-    print("SA QUANT COMMODITY AGENT STARTED")
-
-    print(
-        datetime.now(timezone.utc).isoformat()
-    )
-
-    print("=" * 60)
-
-    # Validate credentials before processing.
-
-    get_telegram_credentials()
-
-    successful = []
-    failures = []
-
-    for asset_key, asset in ASSETS.items():
-
+    results, errors = [], []
+    for key, asset in ASSETS.items():
         try:
+            results.append(run_asset(key, asset))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{key}: {type(exc).__name__}: {exc}")
+            print(errors[-1])
 
-            result = process_asset(
-                asset_key,
-                asset
+    if errors and not DRY_RUN:
+        try:
+            telegram_send_message(
+                "<b>SA QUANT - خطا در اجرا</b>\n" + "\n".join(html.escape(e) for e in errors)
             )
+        except Exception as exc:  # noqa: BLE001
+            print(f"Could not send error message: {exc}")
+    if not results:
+        raise RuntimeError("No asset report was generated. Check Actions logs.")
 
-            successful.append(result)
+    sent = sum(1 for r in results if r["sent"])
+    print(f"Completed {len(results)} asset reports, {sent} sent to Telegram.")
 
-        except Exception as exc:
-
-            error = (
-                f"{asset_key}: "
-                f"{type(exc).__name__}: {exc}"
-            )
-
-            print("ERROR:", error)
-
-            failures.append(error)
-
-    # Summary message
-
-    summary = [
-        "<b>SA QUANT SYSTEM SUMMARY</b>",
-        "",
-        f"Successful assets: {len(successful)}",
-        f"Failed assets: {len(failures)}",
-        ""
-    ]
-
-    for result in successful:
-
-        signal = result["signal"]
-
-        summary.append(
-            f"<b>{html.escape(result['asset'])}</b>"
-        )
-
-        summary.append(
-            f"Price: {result['last_price']:,.2f}"
-        )
-
-        summary.append(
-            f"Signal: {html.escape(signal['side'])}"
-        )
-
-        summary.append(
-            f"OOS Return: "
-            f"{result['oos_metrics']['net_return']:.2%}"
-        )
-
-        summary.append("")
-
-    if failures:
-
-        summary.append("<b>Errors</b>")
-
-        for error in failures:
-
-            summary.append(
-                html.escape(error[:500])
-            )
-
-    telegram_send_message(
-        "\n".join(summary)[:4000]
-    )
-
-    print("\nSYSTEM FINISHED")
-
-    if failures and not successful:
-        raise RuntimeError(
-            "All asset processes failed."
-        )
-
-
-# ============================================================
-# ENTRY POINT
-# ============================================================
 
 if __name__ == "__main__":
     main()
