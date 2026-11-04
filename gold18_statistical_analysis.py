@@ -2,6 +2,7 @@ import os
 import numpy as np
 import pandas as pd
 import requests
+import algotik_tse as att
 from datetime import datetime, timedelta
 from scipy import stats
 import warnings
@@ -9,48 +10,74 @@ warnings.filterwarnings('ignore')
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
-NAVASAN_API_KEY = os.environ["NAVASAN_API_KEY"]
+# فقط برای fallback (اختیاری)؛ منبع اصلی دیگر نوسان نیست
+NAVASAN_API_KEY = os.environ.get("NAVASAN_API_KEY", "").strip()
 
-ITEM = "18ayar"  # طلای 18 عیار (هر گرم)
+# منبع اصلی: TGJU از طریق algotik_tse (مثل agent.py) — روی GitHub Actions کار می‌کند
+# چند نام محتمل برای طلای ۱۸ عیار؛ اولین نامی که داده برگرداند استفاده می‌شود
+ALGOTIK_NAME_CANDIDATES = ["geram18", "gold_18", "gold18", "18ayar"]
+LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "730"))
+NAVASAN_ITEM = "18ayar"
 YEARS_OF_HISTORY = 2
 
 
-def fetch_usd_history():
-    """
-    دریافت تاریخچه OHLC طلای 18 عیار از وب سرویس نوسان
-    """
+def fetch_from_algotik():
+    last_err = None
+    for name in ALGOTIK_NAME_CANDIDATES:
+        try:
+            print(f"Trying algotik_tse.get_currency(name='{name}') ...")
+            df = att.get_currency(
+                name=name,
+                limit=LOOKBACK_DAYS,
+                date_format="gregorian",
+                ascending=True,
+                progress=False,
+            ).copy()
+            if df is None or df.empty:
+                continue
+            df["close"] = pd.to_numeric(df["Close"], errors="coerce")
+            df = df[["close"]].dropna()
+            df = df[df["close"] > 0]
+            if len(df) < 60:
+                continue
+            df = df.reset_index(drop=True)
+            print(f"Gold 18k from algotik_tse ('{name}'): {df.shape}")
+            return df
+        except Exception as e:
+            last_err = e
+            print(f"  '{name}' failed: {type(e).__name__}: {e}")
+    raise RuntimeError(f"algotik_tse: داده طلای ۱۸ عیار دریافت نشد ({last_err})")
+
+
+def fetch_from_navasan():
     end_ts = int(datetime.utcnow().timestamp())
     start_ts = int((datetime.utcnow() - timedelta(days=365 * YEARS_OF_HISTORY)).timestamp())
-
-    print(f"Fetching Gold 18k OHLC history from Navasan API...")
-    url = "http://api.navasan.tech/ohlcSearch/"
-    params = {
-        "api_key": NAVASAN_API_KEY,
-        "item": ITEM,
-        "start": start_ts,
-        "end": end_ts,
-    }
-    r = requests.get(url, params=params, timeout=20)
+    print("Fallback: fetching Gold 18k OHLC history from Navasan API...")
+    r = requests.get(
+        "http://api.navasan.tech/ohlcSearch/",
+        params={"api_key": NAVASAN_API_KEY, "item": NAVASAN_ITEM, "start": start_ts, "end": end_ts},
+        timeout=20,
+    )
     r.raise_for_status()
     data = r.json()
-
-    # پاسخ ممکن است آرایه یا دیکشنری از رکوردها باشد؛ هر دو حالت را پوشش می‌دهیم
-    if isinstance(data, dict):
-        records = list(data.values())
-    else:
-        records = data
-
+    records = list(data.values()) if isinstance(data, dict) else data
     if not records:
         raise RuntimeError("داده‌ای از نوسان دریافت نشد")
-
     df = pd.DataFrame(records)
-    for col in ["open", "high", "low", "close"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df["close"] = pd.to_numeric(df["close"], errors="coerce")
     df["timestamp"] = pd.to_numeric(df["timestamp"], errors="coerce")
     df = df.dropna(subset=["close"]).sort_values("timestamp").reset_index(drop=True)
+    return df[["close"]]
 
-    print(f"Gold 18k history shape: {df.shape}")
-    return df
+
+def fetch_gold18_history():
+    try:
+        return fetch_from_algotik(), "TGJU (algotik_tse)"
+    except Exception as e:
+        print(f"Primary source failed: {e}")
+        if not NAVASAN_API_KEY:
+            raise
+        return fetch_from_navasan(), "Navasan API (fallback)"
 
 
 def monte_carlo_simulation(prices, n_simulations=2000, n_days=7):
@@ -149,13 +176,6 @@ def format_ma19_section(ma_result):
 
 
 def advanced_valuation_analysis(prices, window=19, forward_days=30, similarity_tolerance=3.0):
-    """
-    تحلیل آماری پیشرفته برای تشخیص گران/ارزان بودن قیمت فعلی:
-    ۱) z-score فاصله از میانگین نسبت به کل تاریخچه
-    ۲) رتبه صدکی قیمت فعلی در کل تاریخچه قیمت
-    ۳) بک‌تست بازده آینده: در تاریخچه، وقتی فاصله از MA در محدوده فعلی بوده،
-       طی forward_days روز بعد به‌طور میانگین چقدر تغییر کرده و چند درصد اوقات مثبت بوده
-    """
     ma_series = prices.rolling(window).mean()
     distance_pct_series = ((prices - ma_series) / ma_series * 100)
 
@@ -244,7 +264,7 @@ def statistical_diagnostics(prices):
     return diagnostics
 
 
-def build_caption(prices, mc_mean, mc_lower, mc_upper, markov_pred, diagnostics, ma19_result, advanced_result):
+def build_caption(prices, mc_mean, mc_lower, mc_upper, markov_pred, diagnostics, ma19_result, advanced_result, source_label):
     current_price = float(prices.iloc[-1])
     today_g = datetime.now().strftime("%Y-%m-%d")
 
@@ -269,7 +289,7 @@ def build_caption(prices, mc_mean, mc_lower, mc_upper, markov_pred, diagnostics,
 
     caption = (
         "🟡 <b>تحلیل آماری طلای ۱۸ عیار (هر گرم)</b>\n"
-        f"منبع: Navasan API | تاریخ گزارش: {today_g}\n\n"
+        f"منبع: {source_label} | تاریخ گزارش: {today_g}\n\n"
         f"💰 قیمت فعلی: {current_price:,.0f} تومان (هر گرم)\n\n"
         f"{ma19_section}\n"
         f"{advanced_section}\n"
@@ -305,8 +325,8 @@ def send_message_to_telegram(text):
 
 
 def main():
-    print("🚀 Starting daily Gold 18k statistical analysis (Navasan API)...")
-    df = fetch_usd_history()
+    print("🚀 Starting daily Gold 18k statistical analysis (TGJU via algotik_tse)...")
+    df, source_label = fetch_gold18_history()
     prices = df["close"].astype(float)
 
     print("Running Monte Carlo simulation...")
@@ -324,7 +344,8 @@ def main():
     print("Computing advanced valuation analysis (z-score, percentile, backtest)...")
     advanced_result = advanced_valuation_analysis(prices)
 
-    caption = build_caption(prices, mc_mean, mc_lower, mc_upper, markov_pred, diagnostics, ma19_result, advanced_result)
+    caption = build_caption(prices, mc_mean, mc_lower, mc_upper, markov_pred, diagnostics,
+                            ma19_result, advanced_result, source_label)
     send_message_to_telegram(caption)
     print("Sent to Telegram successfully.")
 
