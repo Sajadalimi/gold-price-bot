@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """
-SAINVEST_ | Daily market digest -> Telegram
+SAINVEST_ | Daily market charts -> Telegram
 
 Assets
   Global (yfinance) : Gold GC=F, Silver SI=F, WTI Oil CL=F
-  Iran   (TGJU)     : USD free market (price_dollar_rl), 18k gold gram (geram18)
-                      full daily history from api.tgju.org, converted Rial -> Toman.
+  Iran   (TGJU)     : USD free market (price_dollar_rl), 18k gold gram (geram18)  [Rial -> Toman]
 
-Track record (same rule for every asset, no parameter tuning)
-  Rolling log-price Z-score, 250-day window.
-  Enter long when Z <= -1.5, exit when Z >= 0. Long/flat only.
-  Signal at close t -> executed at close t+1. No fees, no leverage.
+Indicator: Python port of "AHANIFX | Trade Assistant v2" (Pine v6), same-timeframe case
+(Zone timeframe = chart timeframe = Daily), default settings.
+Ported : pivot supply/demand zones (full lifecycle), fair value gaps, linear regression,
+         Moving Average 1 (EMA 20) and Moving Average 2 (EMA 50).
+Visible by default in the original: pivot zones + both MAs (FVG and LR are off by default).
+Not ported: liquidity boxes, dashboards/tables, alerts.
 
-Env: BOT_TOKEN, CHAT_ID   (DRY_RUN=1 prints instead of sending)
+Only fully closed daily candles are used (today's candle is dropped), like barstate.isconfirmed.
+
+Env: BOT_TOKEN, CHAT_ID   (DRY_RUN=1 saves PNGs and prints the text instead of sending)
 """
 import io
+import json
 import os
 import re
 from datetime import datetime
@@ -24,10 +28,37 @@ import numpy as np
 import pandas as pd
 import requests
 
-WIN = 250
-ENTRY_Z = -1.5
-EXIT_Z = 0.0
 TZ = ZoneInfo("Asia/Tehran")
+
+# ───────────── indicator inputs (defaults of the Pine script) ─────────────
+SHOW_PIVOTS = True
+SHOW_FVG = False
+SHOW_LR = False
+SHOW_MA1 = True
+SHOW_MA2 = True
+LEFT_BARS = 5
+RIGHT_BARS = 5
+SHOW_HIGH = True            # supply zones
+SHOW_LOW = True             # demand zones
+ZONE_RANGE = "Wicks"        # "Wicks" | "Body"
+EVENT_RANGE = "Wicks"       # touch / break price range
+AFTER_BREAK = "Shorten near pivot"   # | "Stop at break candle"
+SHORT_BARS = 5
+KEEP_COUNT = 150            # maximum stored zones
+GAP_LIMIT = 60              # maximum stored gaps
+SHOW_MID = True
+SHOW_PRICE = True
+TRANSPARENCY = 82
+MA1 = ("EMA", 20)
+MA2 = ("EMA", 50)
+LR_LEN = 100
+LR_SMOOTH = ("None", 5)
+
+# TradingView palette
+C_ORANGE, C_AQUA, C_FUCHSIA, C_GRAY = "#FF9800", "#00BCD4", "#E040FB", "#787B86"
+C_TEAL, C_MAROON, C_BLUE, C_RED, C_LIME = "#089981", "#880E4F", "#2962FF", "#F23645", "#00E676"
+
+PLOT_BARS = 260
 
 GLOBAL_ASSETS = [
     ("🥇", "طلا (XAUUSD)", "GC=F", "$", 2, "Gold XAUUSD"),
@@ -41,27 +72,34 @@ IRR_ASSETS = [
 
 
 # ───────────────────────── data ─────────────────────────
-def fetch_yf(ticker: str) -> pd.Series:
+def _drop_open_candle(df: pd.DataFrame) -> pd.DataFrame:
+    today = pd.Timestamp(datetime.now(TZ).date())
+    return df[df.index < today]
+
+
+def fetch_yf(ticker: str) -> pd.DataFrame:
     import yfinance as yf
 
     df = yf.download(ticker, start="2012-01-01", auto_adjust=True, progress=False)
     df.columns = df.columns.get_level_values(0)
-    s = df["Close"].dropna().astype(float)
-    s.index = pd.to_datetime(s.index).tz_localize(None).normalize()
-    return s[~s.index.duplicated(keep="last")]
+    df = df[["Open", "High", "Low", "Close"]].dropna().astype(float)
+    df.columns = ["o", "h", "l", "c"]
+    df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    return _drop_open_candle(df)
 
 
-def tgju_history(slug: str) -> pd.Series:
-    """Daily close history from TGJU (Rial -> Toman)."""
+def tgju_history(slug: str) -> pd.DataFrame:
+    """Daily OHLC history from TGJU (Rial -> Toman)."""
     r = requests.get(
         f"https://api.tgju.org/v1/market/indicator/summary-table-data/{slug}",
         headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
         timeout=60,
     )
     r.raise_for_status()
-    rows = r.json()["data"]
+    num = lambda x: float(re.sub(r"<[^>]+>|,", "", str(x)))
     out = {}
-    for row in rows:
+    for row in r.json()["data"]:
         # row: open, low, high, close, change, change%, gregorian date, jalali date
         greg = next(
             (c for c in row if isinstance(c, str) and re.fullmatch(r"(19|20)\d\d/\d\d/\d\d", c.strip())),
@@ -69,122 +107,266 @@ def tgju_history(slug: str) -> pd.Series:
         )
         if greg is None:
             continue
-        close = float(re.sub(r"<[^>]+>|,", "", str(row[3])))
-        if close > 0:
-            out[pd.Timestamp(greg.strip().replace("/", "-"))] = close / 10
-    s = pd.Series(out).sort_index()
-    if s.empty:
+        o, a, b, c = (num(row[i]) for i in range(4))
+        if c <= 0:
+            continue
+        vals = [o, a, b, c]
+        out[pd.Timestamp(greg.strip().replace("/", "-"))] = (
+            o / 10, max(vals) / 10, min(vals) / 10, c / 10
+        )
+    df = pd.DataFrame.from_dict(out, orient="index", columns=["o", "h", "l", "c"]).sort_index()
+    if df.empty:
         raise RuntimeError(f"{slug}: no rows parsed")
-    return s
+    return _drop_open_candle(df)
 
 
-# ───────────────────────── backtest ─────────────────────────
-def analyze(close: pd.Series) -> dict | None:
-    close = close.dropna()
-    if len(close) < WIN + 60:
-        return None
+# ───────────────────────── indicator port ─────────────────────────
+class Zone:
+    __slots__ = ("top", "bottom", "supply", "active", "armed", "touched", "origin", "short_end", "right", "price")
 
-    lc = np.log(close)
-    z = (lc - lc.rolling(WIN).mean()) / lc.rolling(WIN).std()
-
-    # signal state machine (decided at close t)
-    sig, pos = [], 0
-    for zi in z.values:
-        if not np.isnan(zi):
-            if pos == 0 and zi <= ENTRY_Z:
-                pos = 1
-            elif pos == 1 and zi >= EXIT_Z:
-                pos = 0
-        sig.append(pos)
-    sig = pd.Series(sig, index=close.index)
-
-    # executed one close later -> earns returns from t+2
-    held = sig.shift(2).fillna(0)
-    equity = (1 + held * close.pct_change().fillna(0)).cumprod()
-    mdd = (equity / equity.cummax() - 1).min()
-
-    # closed trades (entry/exit at close following the signal)
-    px, sg, trades, entry = close.values, sig.values, [], None
-    for i in range(1, len(sg)):
-        if i + 1 >= len(sg):
-            break
-        if sg[i] == 1 and sg[i - 1] == 0:
-            entry = px[i + 1]
-        elif sg[i] == 0 and sg[i - 1] == 1 and entry is not None:
-            trades.append(px[i + 1] / entry - 1)
-            entry = None
-
-    first = z.first_valid_index()
-    return {
-        "price": float(close.iloc[-1]),
-        "chg": float(close.iloc[-1] / close.iloc[-2] - 1),
-        "z": float(z.iloc[-1]),
-        "in_pos": bool(sg[-1] == 1),
-        "n": len(trades),
-        "win": float(np.mean([t > 0 for t in trades]) * 100) if trades else float("nan"),
-        "total": float(equity.iloc[-1] - 1) * 100,
-        "mdd": float(mdd) * 100,
-        "bh": float(close.iloc[-1] / close.loc[first] - 1) * 100,
-        "since": first.year,
-        "_close": close,
-        "_z": z,
-        "_sig": sig,
-        "_mu": lc.rolling(WIN).mean(),
-        "_sd": lc.rolling(WIN).std(),
-    }
+    def __init__(self, top, bottom, supply, origin, price):
+        self.top, self.bottom, self.supply = top, bottom, supply
+        self.active, self.armed, self.touched = True, False, False
+        self.origin, self.short_end, self.right, self.price = origin, None, None, price
 
 
+class Gap:
+    __slots__ = ("top", "bottom", "bear", "active", "touched", "origin", "short_end", "right")
 
-# ───────────────────────── charts ─────────────────────────
-def chart_png(label: str, r: dict, days: int = 520) -> bytes:
+    def __init__(self, top, bottom, bear, origin):
+        self.top, self.bottom, self.bear = top, bottom, bear
+        self.active, self.touched, self.origin = True, False, origin
+        self.short_end, self.right = None, None
+
+
+def pivots(h: np.ndarray, l: np.ndarray):
+    """ta.pivothigh/ta.pivotlow(left, right): value reported on the confirmation bar."""
+    n = len(h)
+    ph, pl = np.full(n, np.nan), np.full(n, np.nan)
+    for i in range(LEFT_BARS + RIGHT_BARS, n):
+        k = i - RIGHT_BARS
+        if h[k] > h[k - LEFT_BARS:k].max() and h[k] >= h[k + 1:i + 1].max():
+            ph[i] = h[k]
+        if l[k] < l[k - LEFT_BARS:k].min() and l[k] <= l[k + 1:i + 1].min():
+            pl[i] = l[k]
+    return ph, pl
+
+
+def run_indicator(df: pd.DataFrame):
+    o, h, l, c = (df[k].values for k in ("o", "h", "l", "c"))
+    n = len(df)
+    ph, pl = pivots(h, l)
+    zones: list[Zone] = []
+    gaps: list[Gap] = []
+
+    def rng(j):
+        return (h[j], l[j]) if EVENT_RANGE == "Wicks" else (max(o[j], c[j]), min(o[j], c[j]))
+
+    def finish_of(obj, edge):
+        if AFTER_BREAK == "Shorten near pivot" and obj.short_end is not None:
+            return obj.short_end
+        return edge
+
+    def source_update(z: Zone, j: int, replay: bool):
+        if not z.active:
+            return
+        if j - z.origin == SHORT_BARS:
+            z.short_end = j
+        if replay:
+            hi, lo = rng(j)
+            broken = hi > z.top if z.supply else lo < z.bottom
+            if not z.touched and hi >= z.bottom and lo <= z.top and (z.armed or broken):
+                z.touched = True
+            if broken:
+                z.active = False
+                z.right = finish_of(z, j + 1)
+            elif (hi < z.bottom if z.supply else lo > z.top):
+                z.armed = True
+
+    def add_zone(supply: bool, price: float, i: int):
+        p = i - RIGHT_BARS
+        top = max(o[p], c[p]) if ZONE_RANGE == "Body" else h[p]
+        bottom = min(o[p], c[p]) if ZONE_RANGE == "Body" else l[p]
+        if top > bottom:
+            if len(zones) >= KEEP_COUNT:
+                zones.pop(0)
+            z = Zone(top, bottom, supply, p, price)
+            for j in range(p + 1, i + 1):
+                source_update(z, j, True)
+            zones.append(z)
+
+    for i in range(n):
+        # fair value gaps (confirmed after the third candle)
+        if SHOW_FVG:
+            for g in gaps:
+                if g.active and i - g.origin == SHORT_BARS:
+                    g.short_end = i
+            if i >= 2:
+                if l[i] > h[i - 2]:
+                    if len(gaps) >= GAP_LIMIT:
+                        gaps.pop(0)
+                    gaps.append(Gap(l[i], h[i - 2], False, i))
+                elif h[i] < l[i - 2]:
+                    if len(gaps) >= GAP_LIMIT:
+                        gaps.pop(0)
+                    gaps.append(Gap(l[i - 2], h[i], True, i))
+
+        for z in zones:
+            source_update(z, i, False)
+
+        if i >= RIGHT_BARS:
+            if SHOW_PIVOTS and SHOW_HIGH and not np.isnan(ph[i]):
+                add_zone(True, ph[i], i)
+            if SHOW_PIVOTS and SHOW_LOW and not np.isnan(pl[i]):
+                add_zone(False, pl[i], i)
+
+        # chart-timeframe events on this closed candle
+        hi, lo = rng(i)
+        edge = i + 1
+        if SHOW_FVG:
+            for g in gaps:
+                if g.origin != i and g.active:
+                    if not g.touched and hi >= g.bottom and lo <= g.top:
+                        g.touched = True
+                    if (hi > g.top) if g.bear else (lo < g.bottom):
+                        g.active = False
+                        g.right = finish_of(g, edge)
+
+        for z in zones:
+            if z.active and z.origin + RIGHT_BARS != i:
+                crosses = hi > z.top if z.supply else lo < z.bottom
+                overlap = hi >= z.bottom and lo <= z.top
+                if crosses:
+                    if overlap and not z.touched:
+                        z.touched = True
+                    z.active = False
+                    z.right = finish_of(z, edge)
+                elif not z.touched:
+                    if overlap and z.armed:
+                        z.touched = True
+                    elif (hi < z.bottom) if z.supply else (lo > z.top):
+                        z.armed = True
+    return zones, gaps
+
+
+def ma(series: pd.Series, kind: str, length: int) -> pd.Series:
+    if kind == "EMA":
+        return series.ewm(span=length, adjust=False).mean()
+    return series.rolling(length).mean()
+
+
+def linreg(series: pd.Series, length: int) -> pd.Series:
+    y = series.values
+    x = np.arange(length)
+    xm = x.mean()
+    ssx = ((x - xm) ** 2).sum()
+    out = np.full(len(y), np.nan)
+    for i in range(length - 1, len(y)):
+        w = y[i - length + 1:i + 1]
+        ym = w.mean()
+        slope = ((x - xm) * (w - ym)).sum() / ssx
+        out[i] = ym + slope * (length - 1 - xm)
+    r = pd.Series(out, index=series.index)
+    kind, ln = LR_SMOOTH
+    if kind == "EMA":
+        r = r.ewm(span=ln, adjust=False).mean()
+    elif kind == "SMA":
+        r = r.rolling(ln).mean()
+    return r
+
+
+# ───────────────────────── chart ─────────────────────────
+def chart_png(label: str, df: pd.DataFrame, dec: int) -> bytes:
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.patches import Rectangle
 
-    c, z, sig = r["_close"], r["_z"], r["_sig"]
-    mu, sd = r["_mu"], r["_sd"]
-    band = lambda k: np.exp(mu + k * sd)
-    sl = c.index[-days:]
+    zones, gaps = run_indicator(df)
+    n = len(df)
+    start = max(0, n - PLOT_BARS)
+    xmax = n - 1 + 10
+    alpha = 1 - TRANSPARENCY / 100
+    o, h, l, c = (df[k].values for k in ("o", "h", "l", "c"))
     bg, ink = "#FAF6EC", "#1F2937"
 
-    fig, (ax, az) = plt.subplots(
-        2, 1, figsize=(11, 7.2), dpi=130, sharex=True,
-        gridspec_kw={"height_ratios": [3, 1.3], "hspace": 0.06},
-    )
+    fig, ax = plt.subplots(figsize=(11, 6.8), dpi=130)
     fig.patch.set_facecolor(bg)
-    for a in (ax, az):
-        a.set_facecolor(bg)
-        a.grid(alpha=0.25)
-        for sp in ("top", "right"):
-            a.spines[sp].set_visible(False)
+    ax.set_facecolor(bg)
+    ax.grid(alpha=0.25)
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
 
-    ax.plot(sl, c.loc[sl], color=ink, lw=1.6, label="Close")
-    ax.plot(sl, band(0).loc[sl], color="#6B7280", lw=1, ls="--", label=f"{WIN}d mean")
-    ax.fill_between(sl, band(ENTRY_Z).loc[sl], band(-ENTRY_Z).loc[sl], color="#D97706", alpha=0.12,
-                    label=f"±{abs(ENTRY_Z)}σ band")
-    ax.plot(sl, band(ENTRY_Z).loc[sl], color="#16A34A", lw=0.9)
-    ax.plot(sl, band(-ENTRY_Z).loc[sl], color="#DC2626", lw=0.9)
+    lo_y, hi_y = l[start:].min(), h[start:].max()
+    pad = (hi_y - lo_y) * 0.04
+    ylim = (lo_y - pad, hi_y + pad)
 
-    # executed entries/exits (one close after the signal)
-    chg = sig.diff().fillna(0)
-    idx = list(c.index)
-    for i, d in enumerate(idx[:-1]):
-        if d in sl and chg.iloc[i] != 0:
-            x = idx[i + 1]
-            up = chg.iloc[i] > 0
-            ax.scatter(x, c.iloc[i + 1], marker="^" if up else "v", s=70,
-                       color="#16A34A" if up else "#DC2626", zorder=5)
-    ax.set_title(f"{label}   |   Z = {r['z']:+.2f}", color=ink, fontsize=13, loc="left", fontweight="bold")
+    # pivot zones
+    for z in zones:
+        right = xmax if z.active else z.right
+        if right < start:
+            continue
+        fill = C_AQUA if z.touched else (C_ORANGE if z.active else C_GRAY)
+        edge = C_AQUA if (z.touched and z.active) else (C_ORANGE if z.active else C_GRAY)
+        ax.add_patch(Rectangle((z.origin, z.bottom), right - z.origin, z.top - z.bottom,
+                               facecolor=fill, alpha=alpha, edgecolor="none", zorder=1))
+        ax.add_patch(Rectangle((z.origin, z.bottom), right - z.origin, z.top - z.bottom,
+                               facecolor="none", edgecolor=edge, lw=0.9,
+                               ls="-" if z.active else ":", zorder=2))
+        if SHOW_MID:
+            m = (z.top + z.bottom) / 2
+            ax.plot([z.origin, right], [m, m], color=C_FUCHSIA if z.active else C_GRAY,
+                    lw=0.9, ls="--", zorder=2)
+        if SHOW_PRICE and z.origin >= start and ylim[0] <= z.price <= ylim[1]:
+            ax.annotate(f"{z.price:,.{dec}f}", (z.origin, z.price), fontsize=6.5, color="black",
+                        ha="center", va="bottom" if z.supply else "top",
+                        xytext=(0, 4 if z.supply else -4), textcoords="offset points",
+                        bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="#CBD5E1", lw=0.5), zorder=6)
+
+    # fair value gaps
+    for g in gaps:
+        right = xmax if g.active else g.right
+        if right < start:
+            continue
+        col = C_AQUA if g.touched else (C_MAROON if g.bear else C_TEAL)
+        ax.add_patch(Rectangle((g.origin, g.bottom), right - g.origin, g.top - g.bottom,
+                               facecolor=col, alpha=alpha, edgecolor=col if g.active else C_GRAY,
+                               lw=0.8, ls="-" if g.active else ":", zorder=1))
+
+    # candles
+    x = np.arange(start, n)
+    up = c[start:] >= o[start:]
+    cols = np.where(up, C_TEAL, C_RED)
+    ax.vlines(x, l[start:], h[start:], colors=cols, lw=0.9, zorder=3)
+    ax.bar(x, np.abs(c[start:] - o[start:]), bottom=np.minimum(o[start:], c[start:]),
+           width=0.62, color=cols, zorder=3)
+
+    # moving averages / regression
+    if SHOW_MA1:
+        ax.plot(x, ma(df["c"], *MA1).values[start:], color=C_BLUE, lw=1.6, zorder=4,
+                label=f"{MA1[0]} {MA1[1]}")
+    if SHOW_MA2:
+        ax.plot(x, ma(df["c"], *MA2).values[start:], color=C_RED, lw=1.6, zorder=4,
+                label=f"{MA2[0]} {MA2[1]}")
+    if SHOW_LR:
+        lr = linreg(df["c"], LR_LEN).values
+        for i in range(max(start, 1), n):
+            if not np.isnan(lr[i]) and not np.isnan(lr[i - 1]):
+                ax.plot([i - 1, i], [lr[i - 1], lr[i]], lw=1.8, zorder=4,
+                        color=C_LIME if lr[i] >= lr[i - 1] else C_RED)
+
+    ax.set_xlim(start - 1, xmax)
+    ax.set_ylim(*ylim)
+    idx = [int(t) for t in np.linspace(start, n - 1, 7)]
+    ax.set_xticks(idx)
+    ax.set_xticklabels([df.index[t].strftime("%Y-%m-%d") for t in idx], fontsize=8)
+    ax.yaxis.tick_right()
+    ax.tick_params(axis="y", labelsize=8)
+    ax.set_title(f"{label}  |  1D  |  last closed {df.index[-1]:%Y-%m-%d}", color=ink,
+                 fontsize=12.5, loc="left", fontweight="bold")
     ax.legend(loc="upper left", frameon=False, fontsize=9)
-
-    az.plot(sl, z.loc[sl], color="#2563EB", lw=1.3)
-    az.axhline(0, color="#6B7280", lw=1, ls="--")
-    az.axhline(ENTRY_Z, color="#16A34A", lw=1)
-    az.axhline(-ENTRY_Z, color="#DC2626", lw=1)
-    az.fill_between(sl, z.loc[sl], ENTRY_Z, where=(z.loc[sl] <= ENTRY_Z), color="#16A34A", alpha=0.25)
-    az.set_ylabel("Z-Score", color=ink)
-    az.text(0.995, 0.86, "SAINVEST_", transform=az.transAxes, ha="right", color="#9CA3AF", fontsize=10)
+    ax.text(0.995, 0.02, "SAINVEST_", transform=ax.transAxes, ha="right", color="#9CA3AF", fontsize=10)
 
     buf = io.BytesIO()
     fig.savefig(buf, format="png", facecolor=bg, bbox_inches="tight")
@@ -192,15 +374,34 @@ def chart_png(label: str, r: dict, days: int = 520) -> bytes:
     return buf.getvalue()
 
 
+# ───────────────────────── telegram ─────────────────────────
+def jalali(now: datetime) -> str:
+    import jdatetime
+
+    return jdatetime.date.fromgregorian(date=now.date()).strftime("%Y/%m/%d")
+
+
+def send_text(text: str) -> None:
+    if os.environ.get("DRY_RUN") == "1":
+        print(text)
+        return
+    token = os.environ["BOT_TOKEN"].strip()
+    chat = os.environ["CHAT_ID"].strip()
+    r = requests.post(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        json={"chat_id": chat, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True},
+        timeout=30,
+    )
+    r.raise_for_status()
+
+
 def send_charts(charts: list[tuple[str, bytes]]) -> None:
     if not charts:
         return
     if os.environ.get("DRY_RUN") == "1":
-        for i, (label, png) in enumerate(charts):
+        for i, (_, png) in enumerate(charts):
             open(f"chart_{i}.png", "wb").write(png)
         return
-    import json
-
     token = os.environ["BOT_TOKEN"].strip()
     chat = os.environ["CHAT_ID"].strip()
     base = f"https://api.telegram.org/bot{token}"
@@ -215,85 +416,29 @@ def send_charts(charts: list[tuple[str, bytes]]) -> None:
     r.raise_for_status()
 
 
-# ───────────────────────── message ─────────────────────────
-def block(emoji: str, name: str, close: pd.Series, unit: str, dec: int,
-          label: str = "", charts: list | None = None) -> str:
-    r = analyze(close)
-    if r is not None and charts is not None:
-        try:
-            charts.append((label, chart_png(label, r)))
-        except Exception as e:
-            print(f"[chart {label}] {e}")
-    if r is None:
-        return f"{emoji} <b>{name}</b>\n⚠️ تاریخچه برای محاسبه کافی نیست"
-    state = "در موقعیت خرید" if r["in_pos"] else "خارج از بازار"
-    win = "—" if np.isnan(r["win"]) else f"{r['win']:.0f}%"
-    return (
-        f"{emoji} <b>{name}</b>\n"
-        f"قیمت: <b>{r['price']:,.{dec}f}</b> {unit} ({r['chg'] * 100:+.2f}%)\n"
-        f"Z-Score: {r['z']:+.2f} | {state}\n"
-        f"سابقه از {r['since']}: {r['n']} معامله · برد {win} · بازده {r['total']:+.0f}% · "
-        f"حداکثر افت {r['mdd']:.0f}% · نگهداری {r['bh']:+.0f}%"
-    )
-
-
-def fail_block(emoji: str, name: str) -> str:
-    return f"{emoji} <b>{name}</b>\n⚠️ دریافت داده ناموفق"
-
-
-def jalali(now: datetime) -> str:
-    import jdatetime
-
-    return jdatetime.date.fromgregorian(date=now.date()).strftime("%Y/%m/%d")
-
-
-def send(text: str) -> None:
-    if os.environ.get("DRY_RUN") == "1":
-        print(text)
-        return
-    token = os.environ["BOT_TOKEN"].strip()
-    chat = os.environ["CHAT_ID"].strip()
-    r = requests.post(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        json={
-            "chat_id": chat,
-            "text": text,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        },
-        timeout=30,
-    )
-    r.raise_for_status()
+def line(emoji: str, name: str, df: pd.DataFrame, unit: str, dec: int) -> str:
+    last, prev = df["c"].iloc[-1], df["c"].iloc[-2]
+    return f"{emoji} <b>{name}</b>: {last:,.{dec}f} {unit} ({(last / prev - 1) * 100:+.2f}%)"
 
 
 def main() -> None:
     now = datetime.now(TZ)
-    blocks, charts = [], []
+    lines, charts = [], []
+    jobs = [(a, lambda t=a[2]: fetch_yf(t)) for a in GLOBAL_ASSETS] + \
+           [(a, lambda t=a[2]: tgju_history(t)) for a in IRR_ASSETS]
 
-    for emoji, name, ticker, unit, dec, label in GLOBAL_ASSETS:
+    for (emoji, name, key, unit, dec, label), loader in jobs:
         try:
-            blocks.append(block(emoji, name, fetch_yf(ticker), unit, dec, label, charts))
-        except Exception as e:  # keep the report alive if one source fails
+            df = loader()
+            lines.append(line(emoji, name, df, unit, dec))
+            charts.append((label, chart_png(label, df, dec)))
+        except Exception as e:  # keep the report alive if one asset fails
             print(f"[{name}] {e}")
-            blocks.append(fail_block(emoji, name))
+            lines.append(f"{emoji} <b>{name}</b>: ⚠️ دریافت داده ناموفق")
 
-    for emoji, name, slug, unit, dec, label in IRR_ASSETS:
-        try:
-            blocks.append(block(emoji, name, tgju_history(slug), unit, dec, label, charts))
-        except Exception as e:
-            print(f"[{name}] {e}")
-            blocks.append(fail_block(emoji, name))
-
-    header = f"📊 <b>SAINVEST_ | گزارش روزانه بازار</b>\n🗓 {jalali(now)} · {now:%Y-%m-%d}"
-    footer = (
-        "<i>قانون سابقه: ورود Z ≤ −1.5 · خروج Z ≥ 0 · پنجره ۲۵۰ روزه · "
-        "ورود/خروج کلوز روز بعد · بدون کارمزد و اهرم</i>\n@GoldSAinvest"
-    )
-    send("\n\n".join([header, *blocks, footer]))
-    try:
-        send_charts(charts)
-    except Exception as e:
-        print(f"[charts] {e}")
+    header = f"📊 <b>SAINVEST_ | نمودار روزانه بازار</b>\n🗓 {jalali(now)} · {now:%Y-%m-%d}"
+    send_text("\n".join([header, "", *lines, "", "@GoldSAinvest"]))
+    send_charts(charts)
 
 
 if __name__ == "__main__":
