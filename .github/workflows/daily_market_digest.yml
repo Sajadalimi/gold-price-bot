@@ -16,7 +16,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install
-        run: pip install yfinance pandas numpy requests jdatetime
+        run: pip install yfinance pandas numpy requests jdatetime matplotlib
 
       - name: Run digest
         env:
