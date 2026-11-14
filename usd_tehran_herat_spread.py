@@ -1,4 +1,5 @@
 import os
+import re
 import numpy as np
 import pandas as pd
 import requests
@@ -9,59 +10,79 @@ warnings.filterwarnings('ignore')
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
-NAVASAN_API_KEY = os.environ["NAVASAN_API_KEY"]
 
 YEARS_OF_HISTORY = 2
 
-ITEMS = {
-    "tehran_sell": "usd_sell",
-    "tehran_buy": "usd_buy",
-    "herat_sell": "harat_naghdi_sell",
+# منبع داده: TGJU (نمادهای صفحات پروفایل tgju.org/profile/<slug>)
+TGJU_SLUGS = {
+    "tehran": "price_dollar_rl",   # دلار بازار آزاد تهران
+    "herat": "afghan_usd",         # دلار هرات
+}
+# قیمت‌های TGJU به ریال هستند؛ برای نمایش به تومان تقسیم بر ۱۰
+RIAL_TO_TOMAN = 10
+
+TGJU_URL = "https://api.tgju.org/v1/market/indicator/summary-table-data/{slug}"
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Referer": "https://www.tgju.org/",
 }
 
 
-def fetch_item_history(item):
-    end_ts = int(datetime.utcnow().timestamp())
-    start_ts = int((datetime.utcnow() - timedelta(days=365 * YEARS_OF_HISTORY)).timestamp())
+def _to_number(cell):
+    """تبدیل سلول متنی TGJU (ممکن است HTML و کاما داشته باشد) به عدد"""
+    text = re.sub(r"<[^>]+>", "", str(cell)).replace(",", "").strip()
+    try:
+        return float(text)
+    except ValueError:
+        return np.nan
 
-    print(f"Fetching history for item={item} ...")
-    url = "http://api.navasan.tech/ohlcSearch/"
-    params = {
-        "api_key": NAVASAN_API_KEY,
-        "item": item,
-        "start": start_ts,
-        "end": end_ts,
-    }
-    r = requests.get(url, params=params, timeout=20)
+
+def _to_date(row):
+    """تاریخ میلادی ردیف (yyyy/mm/dd با سال > 1900) را پیدا می‌کند"""
+    for cell in row:
+        text = re.sub(r"<[^>]+>", "", str(cell)).strip()
+        m = re.fullmatch(r"(\d{4})[/-](\d{2})[/-](\d{2})", text)
+        if m and int(m.group(1)) > 1900:
+            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+    return None
+
+
+def fetch_item_history(name, slug):
+    print(f"Fetching TGJU history for {name} ({slug}) ...")
+    r = requests.get(TGJU_URL.format(slug=slug), headers=HEADERS, timeout=30)
     r.raise_for_status()
-    data = r.json()
+    payload = r.json()
+    rows = payload.get("data") if isinstance(payload, dict) else payload
+    if not rows:
+        raise RuntimeError(f"داده‌ای از TGJU برای {slug} دریافت نشد")
 
-    records = list(data.values()) if isinstance(data, dict) else data
+    # ستون‌ها: [open, low, high, close, change, change%, date(میلادی), date(شمسی)]
+    records = []
+    for row in rows:
+        d = _to_date(row)
+        close = _to_number(row[3])
+        if d is not None and not np.isnan(close) and close > 0:
+            records.append({"date": d, name: close / RIAL_TO_TOMAN})
+
     if not records:
-        raise RuntimeError(f"داده‌ای برای {item} دریافت نشد")
+        raise RuntimeError(f"فرمت پاسخ TGJU برای {slug} قابل پردازش نبود")
 
-    df = pd.DataFrame(records)
-    df["close"] = pd.to_numeric(df["close"], errors="coerce")
-    df["timestamp"] = pd.to_numeric(df["timestamp"], errors="coerce")
-    df = df.dropna(subset=["close", "timestamp"])
-    df["date"] = pd.to_datetime(df["timestamp"], unit="s").dt.date
-    df = df.sort_values("timestamp").drop_duplicates(subset="date", keep="last")
-    return df[["date", "close"]].rename(columns={"close": item})
+    df = pd.DataFrame(records).sort_values("date").drop_duplicates("date", keep="last")
+    cutoff = (datetime.utcnow() - timedelta(days=365 * YEARS_OF_HISTORY)).date()
+    return df[df["date"] >= cutoff].reset_index(drop=True)
 
 
 def build_merged_dataset():
-    dfs = []
-    for key, item in ITEMS.items():
-        df = fetch_item_history(item)
-        dfs.append(df)
-
+    dfs = [fetch_item_history(name, slug) for name, slug in TGJU_SLUGS.items()]
     merged = dfs[0]
     for df in dfs[1:]:
         merged = pd.merge(merged, df, on="date", how="inner")
 
     merged = merged.sort_values("date").reset_index(drop=True)
     if len(merged) < 30:
-        raise RuntimeError("داده مشترک کافی بین سه سری قیمتی وجود ندارد")
+        raise RuntimeError("داده مشترک کافی بین دو سری قیمتی وجود ندارد")
 
     print(f"Merged dataset shape: {merged.shape}")
     return merged
@@ -69,7 +90,7 @@ def build_merged_dataset():
 
 def compute_spread_stats(spread_series, label):
     """
-    تحلیل آماری کامل‌تر اسپرد:
+    تحلیل آماری اسپرد:
     - z-score و رتبه صدکی نسبت به کل تاریخچه
     - بازه‌های عددی دقیق کف/سقف بر پایه صدک‌های ۵، ۱۰، ۹۰، ۹۵ تاریخچه
     - مومنتوم کوتاه‌مدت (مقایسه با میانگین ۳۰ روز اخیر خود اسپرد)
@@ -80,7 +101,6 @@ def compute_spread_stats(spread_series, label):
     z_score = (current - mean) / std if std > 0 else 0.0
     percentile_rank = float((spread_series <= current).mean() * 100)
 
-    # بازه‌های عددی دقیق بر پایه صدک‌های تاریخی
     p05 = float(np.percentile(spread_series, 5))
     p10 = float(np.percentile(spread_series, 10))
     p25 = float(np.percentile(spread_series, 25))
@@ -103,7 +123,6 @@ def compute_spread_stats(spread_series, label):
     else:
         zone = f"🟡 پایین‌تر از میانه، ولی هنوز به کف نرسیده (بین صدک ۱۰ و ۲۵ = {p10:+.2f}% تا {p25:+.2f}%)"
 
-    # مومنتوم کوتاه‌مدت: مقایسه اسپرد فعلی با میانگین ۳۰ روز اخیر خودش
     recent_window = min(30, len(spread_series))
     recent_mean = spread_series.tail(recent_window).mean()
     if current > recent_mean * 1.02:
@@ -147,34 +166,22 @@ def build_message(merged):
     latest = merged.iloc[-1]
     today_g = datetime.now().strftime("%Y-%m-%d")
 
-    tehran_sell = merged["usd_sell"]
-    tehran_buy = merged["usd_buy"]
-    herat_sell = merged["harat_naghdi_sell"]
+    tehran = merged["tehran"]
+    herat = merged["herat"]
 
     # اسپرد تهران-هرات (به درصد نسبت به نرخ هرات)
-    tehran_herat_spread_pct = (tehran_sell - herat_sell) / herat_sell * 100
-    th_stats = compute_spread_stats(tehran_herat_spread_pct, "🌍 اختلاف دلار تهران و هرات")
-
-    # اسپرد خرید-فروش تهران (به درصد نسبت به نرخ خرید)
-    buy_sell_spread_pct = (tehran_sell - tehran_buy) / tehran_buy * 100
-    bs_stats = compute_spread_stats(buy_sell_spread_pct, "🏦 اختلاف خرید و فروش دلار تهران")
-
-    current_tehran_sell = float(latest["usd_sell"])
-    current_tehran_buy = float(latest["usd_buy"])
-    current_herat = float(latest["harat_naghdi_sell"])
+    spread_pct = (tehran - herat) / herat * 100
+    th_stats = compute_spread_stats(spread_pct, "🌍 اختلاف دلار تهران و هرات")
 
     message = (
-        "💵 <b>گزارش روزانه اسپرد دلار (تهران / هرات)</b>\n"
-        f"تاریخ گزارش: {today_g}\n\n"
-        f"💰 دلار فروش تهران: {current_tehran_sell:,.0f} تومان\n"
-        f"💰 دلار خرید تهران: {current_tehran_buy:,.0f} تومان\n"
-        f"💰 دلار هرات: {current_herat:,.0f} تومان\n\n"
+        "💵 <b>گزارش اسپرد دلار (تهران / هرات)</b>\n"
+        f"منبع: TGJU | تاریخ گزارش: {today_g}\n\n"
+        f"💰 دلار تهران: {float(latest['tehran']):,.0f} تومان\n"
+        f"💰 دلار هرات: {float(latest['herat']):,.0f} تومان\n\n"
         f"{format_spread_section(th_stats)}\n"
-        f"{format_spread_section(bs_stats)}\n"
         "ℹ️ این تحلیل بر پایه z-score و رتبه صدکی نسبت به کل تاریخچه موجود (تا ۲ سال) محاسبه می‌شود؛ "
         "اسپرد بسیار بالاتر از حد معمول معمولاً نشانه تنش/عدم‌قطعیت بازار و اسپرد بسیار پایین‌تر نشانه آرامش نسبی بازار است.\n\n"
-        "⚠️ این گزارش صرفاً تحلیل آماری بر پایه داده تاریخی است و توصیه سرمایه‌گذاری محسوب نمی‌شود.\n\n"
-        "📢 <a href='https://t.me/GoldSAinvest'>t.me/GoldSAinvest</a>"
+        "⚠️ این گزارش صرفاً تحلیل آماری بر پایه داده تاریخی است و توصیه سرمایه‌گذاری محسوب نمی‌شود."
     )
     return message
 
@@ -194,7 +201,7 @@ def send_message_to_telegram(text):
 
 
 def main():
-    print("🚀 Starting daily Tehran/Herat USD spread analysis...")
+    print("🚀 Starting Tehran/Herat USD spread analysis (TGJU)...")
     merged = build_merged_dataset()
     message = build_message(merged)
     send_message_to_telegram(message)
@@ -203,3 +210,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
