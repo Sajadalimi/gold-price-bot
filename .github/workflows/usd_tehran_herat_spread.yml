@@ -2,7 +2,7 @@ name: USD Tehran Herat Spread Analysis to Telegram
 
 on:
   schedule:
-    - cron: "0 9 */3 * *"  # هر ۳ روز، ساعت ۱۲:۳۰ ظهر تهران (UTC+3:30) = 09:00 UTC
+    - cron: "13 9 * * *"  # هر روز، ساعت ۱۲:۴۳ ظهر تهران (UTC+3:30) = 09:13 UTC
   workflow_dispatch: {}
 
 jobs:
