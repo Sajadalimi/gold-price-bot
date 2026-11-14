@@ -241,7 +241,6 @@ def build_caption(rows, eff_now: float, today: dt.date) -> str:
         "📊 <b>احتمال تغییر نرخ فدرال‌رزرو</b>\n"
         f"جلسه بعدی ({first['date']}): <b>{move_fa[first['move']]} نرخ</b> با احتمال {prob:.0f}٪\n"
         f"نرخ مؤثر فعلی {eff_now:.2f}٪ | مسیر ضمنی بازار: {abs(total):.0f} bps {direction}\n\n"
-        "📢 <a href='https://t.me/GoldSAinvest'>t.me/GoldSAinvest</a>"
     )
 
 
