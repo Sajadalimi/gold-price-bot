@@ -88,102 +88,149 @@ def build_merged_dataset():
     return merged
 
 
-def compute_spread_stats(spread_series, label):
-    """
-    تحلیل آماری اسپرد:
-    - z-score و رتبه صدکی نسبت به کل تاریخچه
-    - بازه‌های عددی دقیق کف/سقف بر پایه صدک‌های ۵، ۱۰، ۹۰، ۹۵ تاریخچه
-    - مومنتوم کوتاه‌مدت (مقایسه با میانگین ۳۰ روز اخیر خود اسپرد)
-    """
-    current = spread_series.iloc[-1]
-    mean = spread_series.mean()
-    std = spread_series.std()
-    z_score = (current - mean) / std if std > 0 else 0.0
-    percentile_rank = float((spread_series <= current).mean() * 100)
+def pct_change(series, days):
+    if len(series) <= days:
+        return None
+    return (series.iloc[-1] / series.iloc[-1 - days] - 1) * 100
 
-    p05 = float(np.percentile(spread_series, 5))
-    p10 = float(np.percentile(spread_series, 10))
-    p25 = float(np.percentile(spread_series, 25))
-    p75 = float(np.percentile(spread_series, 75))
-    p90 = float(np.percentile(spread_series, 90))
-    p95 = float(np.percentile(spread_series, 95))
 
-    if current >= p95:
-        zone = f"🔴 سقف افراطی (بالای صدک ۹۵ = {p95:+.2f}%)"
-    elif current >= p90:
-        zone = f"🟠 نزدیک سقف (بین صدک ۹۰ و ۹۵ = {p90:+.2f}% تا {p95:+.2f}%)"
-    elif current <= p05:
-        zone = f"🟢 کف افراطی (زیر صدک ۵ = {p05:+.2f}%)"
-    elif current <= p10:
-        zone = f"🟢 نزدیک کف (بین صدک ۵ و ۱۰ = {p05:+.2f}% تا {p10:+.2f}%)"
-    elif p25 <= current <= p75:
-        zone = f"⚪ محدوده مرکزی/عادی (بین صدک ۲۵ و ۷۵ = {p25:+.2f}% تا {p75:+.2f}%)"
-    elif current > p75:
-        zone = f"🟡 بالاتر از میانه، ولی هنوز به سقف نرسیده (بین صدک ۷۵ و ۹۰ = {p75:+.2f}% تا {p90:+.2f}%)"
-    else:
-        zone = f"🟡 پایین‌تر از میانه، ولی هنوز به کف نرسیده (بین صدک ۱۰ و ۲۵ = {p10:+.2f}% تا {p25:+.2f}%)"
+def fmt_chg(v):
+    if v is None:
+        return "—"
+    arrow = "🔺" if v > 0 else ("🔻" if v < 0 else "➖")
+    return f"{arrow} {v:+.2f}%"
 
-    recent_window = min(30, len(spread_series))
-    recent_mean = spread_series.tail(recent_window).mean()
-    if current > recent_mean * 1.02:
-        momentum = "🔺 در حال گسترش نسبت به میانگین ۳۰ روز اخیر"
-    elif current < recent_mean * 0.98:
-        momentum = "🔻 در حال کاهش نسبت به میانگین ۳۰ روز اخیر"
-    else:
-        momentum = "➖ نسبتاً پایدار نسبت به میانگین ۳۰ روز اخیر"
 
+def half_life(series):
+    """نیم‌عمر بازگشت به میانگین اسپرد (روز) با مدل AR(1)؛ None اگر معنادار نبود"""
+    x = series.values[:-1] - series.mean()
+    y = series.values[1:] - series.mean()
+    denom = float(np.sum(x * x))
+    if denom == 0:
+        return None
+    phi = float(np.sum(x * y) / denom)
+    if 0 < phi < 1:
+        return float(-np.log(2) / np.log(phi))
+    return None
+
+
+def historical_analog(spread, horizon=7, band=10.0, min_samples=15):
+    """در تاریخچه، وقتی رتبه صدکی اسپرد نزدیک وضعیت فعلی بوده، ۷ روز بعد چه شده؟"""
+    ranks = spread.rank(pct=True) * 100
+    cur_rank = ranks.iloc[-1]
+    fwd = spread.shift(-horizon) - spread
+    mask = (ranks - cur_rank).abs() <= band
+    sample = fwd[mask].dropna()
+    if len(sample) < min_samples:
+        return None
     return {
-        "label": label,
-        "current": current,
-        "mean": mean,
-        "std": std,
-        "z_score": z_score,
-        "percentile_rank": percentile_rank,
-        "p05": p05, "p10": p10, "p25": p25, "p75": p75, "p90": p90, "p95": p95,
-        "zone": zone,
-        "momentum": momentum,
+        "n": int(len(sample)),
+        "avg_change": float(sample.mean()),
+        "down_pct": float((sample < 0).mean() * 100),
+        "horizon": horizon,
     }
 
 
-def format_spread_section(stats_dict, unit="%"):
-    return (
-        f"<b>{stats_dict['label']}</b>\n"
-        f"مقدار فعلی: {stats_dict['current']:+.2f}{unit}\n"
-        f"میانگین تاریخی: {stats_dict['mean']:+.2f}{unit} | انحراف معیار: {stats_dict['std']:.2f}{unit}\n"
-        f"z-score: {stats_dict['z_score']:+.2f} | رتبه صدکی: {stats_dict['percentile_rank']:.1f}٪\n\n"
-        f"📐 <u>بازه‌های دقیق کف و سقف (بر پایه صدک‌های تاریخی):</u>\n"
-        f"   کف افراطی (صدک ۵): زیر {stats_dict['p05']:+.2f}{unit}\n"
-        f"   نزدیک کف (صدک ۵ تا ۱۰): {stats_dict['p05']:+.2f}{unit} تا {stats_dict['p10']:+.2f}{unit}\n"
-        f"   محدوده عادی (صدک ۲۵ تا ۷۵): {stats_dict['p25']:+.2f}{unit} تا {stats_dict['p75']:+.2f}{unit}\n"
-        f"   نزدیک سقف (صدک ۹۰ تا ۹۵): {stats_dict['p90']:+.2f}{unit} تا {stats_dict['p95']:+.2f}{unit}\n"
-        f"   سقف افراطی (صدک ۹۵): بالای {stats_dict['p95']:+.2f}{unit}\n\n"
-        f"📍 وضعیت فعلی: {stats_dict['zone']}\n"
-        f"📈 مومنتوم کوتاه‌مدت: {stats_dict['momentum']}\n"
-    )
+def analyze_spread(merged):
+    tehran, herat = merged["tehran"], merged["herat"]
+    spread = (tehran - herat) / herat * 100
+    spread_abs = tehran - herat
+
+    cur = float(spread.iloc[-1])
+    mean, std = float(spread.mean()), float(spread.std())
+    z = (cur - mean) / std if std > 0 else 0.0
+    pct_rank = float((spread <= cur).mean() * 100)
+    p10, p25, p75, p90 = [float(np.percentile(spread, q)) for q in (10, 25, 75, 90)]
+
+    ma7 = float(spread.tail(7).mean())
+    ma30 = float(spread.tail(30).mean())
+
+    if z >= 1.5 or cur >= p90:
+        status, note = "🔴 اسپرد بالا", "فاصله تهران از هرات بیش از حد معمول است؛ نشانه فشار تقاضا یا تنش در بازار تهران."
+    elif z <= -1.5 or cur <= p10:
+        status, note = "🟢 اسپرد فشرده", "فاصله تهران از هرات کمتر از حد معمول است؛ نشانه آرامش نسبی بازار."
+    elif z >= 0.5:
+        status, note = "🟡 کمی بالاتر از نرمال", "اسپرد بالاتر از میانگین است ولی هنوز در بازه عادی قرار دارد."
+    elif z <= -0.5:
+        status, note = "🟡 کمی پایین‌تر از نرمال", "اسپرد پایین‌تر از میانگین است ولی هنوز در بازه عادی قرار دارد."
+    else:
+        status, note = "⚪ نرمال", "اسپرد نزدیک میانگین تاریخی و در بازه عادی است."
+
+    if cur > ma7 * 1.05 and cur > ma30 * 1.05:
+        trend = "🔺 در حال گسترش"
+    elif cur < ma7 * 0.95 and cur < ma30 * 0.95:
+        trend = "🔻 در حال انقباض"
+    else:
+        trend = "➖ پایدار"
+
+    return {
+        "cur": cur, "cur_abs": float(spread_abs.iloc[-1]),
+        "mean": mean, "std": std, "z": z, "rank": pct_rank,
+        "p10": p10, "p25": p25, "p75": p75, "p90": p90,
+        "ma7": ma7, "ma30": ma30, "trend": trend,
+        "status": status, "note": note,
+        "half_life": half_life(spread),
+        "analog": historical_analog(spread),
+        "min": float(spread.min()), "max": float(spread.max()),
+        "chg1": float(spread.iloc[-1] - spread.iloc[-2]),
+        "chg7": float(spread.iloc[-1] - spread.iloc[-8]) if len(spread) > 8 else None,
+    }
 
 
 def build_message(merged):
-    latest = merged.iloc[-1]
+    a = analyze_spread(merged)
+    tehran, herat = merged["tehran"], merged["herat"]
     today_g = datetime.now().strftime("%Y-%m-%d")
 
-    tehran = merged["tehran"]
-    herat = merged["herat"]
+    lines = [
+        "💵 <b>گزارش روزانه اسپرد دلار تهران / هرات</b>",
+        f"📅 {today_g}  |  منبع: TGJU",
+        "",
+        "━━━━━━━━━━━━━━",
+        "<b>قیمت‌ها</b>",
+        f"تهران: <b>{tehran.iloc[-1]:,.0f}</b> تومان  (روزانه {fmt_chg(pct_change(tehran, 1))} | هفتگی {fmt_chg(pct_change(tehran, 7))} | ماهانه {fmt_chg(pct_change(tehran, 30))})",
+        f"هرات: <b>{herat.iloc[-1]:,.0f}</b> تومان  (روزانه {fmt_chg(pct_change(herat, 1))} | هفتگی {fmt_chg(pct_change(herat, 7))} | ماهانه {fmt_chg(pct_change(herat, 30))})",
+        "",
+        "━━━━━━━━━━━━━━",
+        "<b>اسپرد تهران − هرات</b>",
+        f"مقدار فعلی: <b>{a['cur']:+.2f}%</b>  ({a['cur_abs']:+,.0f} تومان)",
+        f"تغییر نسبت به دیروز: {a['chg1']:+.2f} واحد درصد" + (f" | نسبت به ۷ روز قبل: {a['chg7']:+.2f}" if a['chg7'] is not None else ""),
+        f"وضعیت: {a['status']}",
+        f"روند: {a['trend']}  (میانگین ۷ روزه {a['ma7']:+.2f}% | ۳۰ روزه {a['ma30']:+.2f}%)",
+        "",
+        "━━━━━━━━━━━━━━",
+        "<b>موقعیت در تاریخچه (تا ۲ سال)</b>",
+        f"میانگین: {a['mean']:+.2f}%  |  انحراف معیار: {a['std']:.2f}%",
+        f"z-score: <b>{a['z']:+.2f}</b>  |  رتبه صدکی: <b>{a['rank']:.0f}٪</b>",
+        f"بازه عادی (صدک ۲۵–۷۵): {a['p25']:+.2f}% تا {a['p75']:+.2f}%",
+        f"کف/سقف افراطی (صدک ۱۰ / ۹۰): {a['p10']:+.2f}% / {a['p90']:+.2f}%",
+        f"حداقل و حداکثر ثبت‌شده: {a['min']:+.2f}% / {a['max']:+.2f}%",
+        "",
+        "━━━━━━━━━━━━━━",
+        "<b>تحلیل آماری</b>",
+    ]
 
-    # اسپرد تهران-هرات (به درصد نسبت به نرخ هرات)
-    spread_pct = (tehran - herat) / herat * 100
-    th_stats = compute_spread_stats(spread_pct, "🌍 اختلاف دلار تهران و هرات")
+    if a["half_life"] is not None:
+        hl = a["half_life"]
+        hl_txt = "کمتر از ۱ روز" if hl < 1 else ("بیش از ۹۰ روز" if hl > 90 else f"حدود {hl:.0f} روز")
+        lines.append(f"⏱ سرعت بازگشت به میانگین: نیم‌عمر {hl_txt}")
+    else:
+        lines.append("⏱ سرعت بازگشت به میانگین: الگوی پایدار و معناداری در داده دیده نمی‌شود")
 
-    message = (
-        "💵 <b>گزارش اسپرد دلار (تهران / هرات)</b>\n"
-        f"منبع: TGJU | تاریخ گزارش: {today_g}\n\n"
-        f"💰 دلار تهران: {float(latest['tehran']):,.0f} تومان\n"
-        f"💰 دلار هرات: {float(latest['herat']):,.0f} تومان\n\n"
-        f"{format_spread_section(th_stats)}\n"
-        "ℹ️ این تحلیل بر پایه z-score و رتبه صدکی نسبت به کل تاریخچه موجود (تا ۲ سال) محاسبه می‌شود؛ "
-        "اسپرد بسیار بالاتر از حد معمول معمولاً نشانه تنش/عدم‌قطعیت بازار و اسپرد بسیار پایین‌تر نشانه آرامش نسبی بازار است.\n\n"
-        "⚠️ این گزارش صرفاً تحلیل آماری بر پایه داده تاریخی است و توصیه سرمایه‌گذاری محسوب نمی‌شود."
-    )
-    return message
+    an = a["analog"]
+    if an:
+        direction = "کاهش" if an["avg_change"] < 0 else "افزایش"
+        lines.append(
+            f"📚 در {an['n']} موقعیت مشابه تاریخی، اسپرد طی {an['horizon']} روز بعد به‌طور میانگین "
+            f"{abs(an['avg_change']):.2f} واحد درصد {direction} داشته (در {an['down_pct']:.0f}٪ موارد کاهشی)"
+        )
+    lines += [
+        "",
+        f"🧭 <b>جمع‌بندی:</b> {a['note']}",
+        "",
+        "⚠️ تحلیل آماری بر پایه داده تاریخی است و توصیه سرمایه‌گذاری نیست.",
+    ]
+    return "\n".join(lines)
 
 
 def send_message_to_telegram(text):
@@ -210,4 +257,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
