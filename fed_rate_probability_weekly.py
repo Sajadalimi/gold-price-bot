@@ -220,7 +220,7 @@ def render_table(rows, eff_now: float, path: str):
                                             boxstyle="round,pad=0,rounding_size=5.5",
                                             color=BAR[k], lw=0))
 
-    ax.text(W / 2, H - 28, "t.me/GoldSAinvest  |  Source: CME Fed Funds Futures (ZQ)  |  Statistical estimate, not investment advice",
+    ax.text(W / 2, H - 28, "Source: CME Fed Funds Futures (ZQ)  |  Statistical estimate, not investment advice",
             color="#6b6b70", fontsize=11, ha="center", va="center")
 
     fig.savefig(path, facecolor=BG)
@@ -240,7 +240,7 @@ def build_caption(rows, eff_now: float, today: dt.date) -> str:
     return (
         "📊 <b>احتمال تغییر نرخ فدرال‌رزرو</b>\n"
         f"جلسه بعدی ({first['date']}): <b>{move_fa[first['move']]} نرخ</b> با احتمال {prob:.0f}٪\n"
-        f"نرخ مؤثر فعلی {eff_now:.2f}٪ | مسیر ضمنی بازار: {abs(total):.0f} bps {direction}\n\n"
+        f"نرخ مؤثر فعلی {eff_now:.2f}٪ | مسیر ضمنی بازار: {abs(total):.0f} bps {direction}"
     )
 
 
