@@ -1,0 +1,27 @@
+name: Fed Rate Probability Weekly to Telegram
+
+on:
+  schedule:
+    - cron: "37 5 * * 1"  # دوشنبه، 9:07 صبح تهران (UTC+3:30) = 05:37 UTC
+  workflow_dispatch: {}
+
+jobs:
+  send-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install yfinance pandas numpy matplotlib requests
+
+      - name: Run script
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python fed_rate_probability_weekly.py
