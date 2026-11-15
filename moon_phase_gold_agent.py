@@ -1,38 +1,48 @@
 #!/usr/bin/env python3
 """
-Moon Phase <-> Gold (XAU/USD) Correlation Agent
-=================================================
+Moon Phase <-> Gold (XAU/USD) Correlation Agent  (v2 - statistically hardened)
+===============================================================================
 Part of the SAINVEST_ automated financial intelligence system.
 
-Purpose:
-    Weekly (Sunday) statistical check of whether historical gold price
-    behavior shows any meaningful relationship with lunar phase, and
-    what the current phase implies (directionally) based on that history.
+What changed vs v1 (and why the output is more accurate)
+---------------------------------------------------------
+1. Excess return, not raw return.
+   v1 judged a phase by its raw mean 5-day return (> +0.2% => "bullish"), but
+   gold has a positive drift of its own, so almost every phase looked bullish.
+   v2 measures each phase against the unconditional (all-days) mean.
 
-Methodology (kept honest — this is a statistical curiosity, not a
-causal signal):
-    1. Pull ~8 years of daily gold futures data (GC=F) via yfinance.
-    2. Compute the moon phase (illumination %, age in days, and a
-       named phase bucket) for every trading day using `ephem`.
-    3. Compute forward N-day returns (default 5 trading days) from
-       each date.
-    4. Group forward returns by phase bucket (8 buckets) and by the
-       simpler waxing/waning split (the basis of the classic "buy new
-       moon, sell full moon" retail claim).
-    5. Run a one-way ANOVA across the 8 buckets and a t-test between
-       New Moon vs Full Moon buckets specifically.
-    6. Determine current phase bucket -> look up its historical mean
-       forward return and p-value -> produce a plain verdict:
-       "احتمال بیشتر اصلاح" / "احتمال بیشتر ادامه صعود" / "بدون سیگنال معنادار"
-    7. Send a concise, professional Persian summary to Telegram.
+2. Phase buckets are now CENTERED on the real principal phases.
+   v1 labelled days 0-3.7 after the new moon as "New Moon", i.e. the label
+   was shifted by half a bucket. v2 centers "New Moon" on age 0, "First
+   Quarter" on age ~7.4, "Full Moon" on ~14.8, etc.
 
-Environment variables required (same convention as other SAINVEST_ agents):
-    TELEGRAM_BOT_TOKEN
-    TELEGRAM_CHAT_ID
+3. Honest p-values for overlapping returns.
+   5-day forward returns of consecutive days overlap heavily, so ANOVA /
+   t-tests (which assume independence) hugely overstate significance.
+   v2 uses a circular-shift permutation test: the return series is rotated
+   against the lunar-phase series thousands of times, which keeps the
+   autocorrelation/volatility clustering of gold intact and builds the null
+   distribution from real data.
 
-Schedule:
-    Designed to run weekly via GitHub Actions cron, Sunday morning
-    (Iran time). See accompanying workflow YAML.
+4. Multiple-comparison control.
+   Looking at 8 phases and reporting the best one is p-hacking. The current
+   phase is tested with a max-|z| permutation (family-wise error control).
+
+5. Cluster bootstrap CI per lunar cycle (cycles are the independent unit),
+   plus year-by-year stability and multi-horizon consistency.
+
+6. Harmonic (cos/sin) regression: a more powerful 2-parameter test for a
+   smooth monthly cycle than the 8-bucket ANOVA.
+
+7. New verdict logic: a 4-point checklist. "Bullish/bearish tilt" is only
+   stated when the evidence passes; otherwise the verdict is "no signal"
+   (v1 said "probably continues up" even with ANOVA p=0.53).
+
+8. Upcoming new / full moon dates added.
+
+Environment variables (same as other SAINVEST_ agents):
+    BOT_TOKEN, CHAT_ID
+Dependencies: yfinance pandas numpy scipy ephem requests  (unchanged)
 """
 
 import os
@@ -45,7 +55,6 @@ import pandas as pd
 import requests
 import yfinance as yf
 import ephem
-from scipy import stats
 
 logging.basicConfig(
     level=logging.INFO,
@@ -56,14 +65,22 @@ log = logging.getLogger("moon_gold_agent")
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-TICKER = "GC=F"          # COMEX Gold futures (fallback-friendly, liquid, long history)
-LOOKBACK_YEARS = 8
-FORWARD_DAYS = 5          # forward return window in trading days
-MIN_SAMPLES_PER_BUCKET = 15
-ALPHA = 0.10              # significance threshold we're willing to flag (soft, not strict 0.05)
+TICKER = "GC=F"
+LOOKBACK_YEARS = 20            # more lunar cycles => more statistical power
+FORWARD_DAYS = 5               # primary horizon (trading days)
+ROBUST_HORIZONS = (1, 5, 10)   # sign-consistency check only (no p-hacking)
+N_PERM = 3000                  # circular-shift permutations
+N_BOOT = 3000                  # cycle-level bootstrap resamples
+ALPHA = 0.10                   # soft significance threshold
+MIN_YEARS_FOR_STABILITY = 8
+STABILITY_THRESHOLD = 0.65     # share of years with the same sign as overall
+SEED = 42
 
-TELEGRAM_BOT_TOKEN = os.environ.get("BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.environ.get("CHAT_ID")
+SYNODIC = 29.530588
+CLOSE_HOUR_UTC = 18.5          # COMEX gold settlement ~ 13:30 ET
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+CHAT_ID = os.environ.get("CHAT_ID")
 
 PHASE_BUCKETS = [
     "New Moon", "Waxing Crescent", "First Quarter", "Waxing Gibbous",
@@ -87,196 +104,307 @@ PHASE_EMOJI = {
 
 
 # ---------------------------------------------------------------------------
-# Moon phase math
+# Moon math
 # ---------------------------------------------------------------------------
-def moon_bucket_for_date(dt: datetime) -> tuple[str, float, float]:
-    """Return (bucket_name, illumination_fraction, age_in_days) for a given date."""
-    obs_date = ephem.Date(dt)
-    moon = ephem.Moon(obs_date)
-    illum = moon.phase / 100.0  # 0..1
-
-    prev_new = ephem.previous_new_moon(obs_date)
-    age_days = obs_date - prev_new  # days since last new moon (0..~29.53)
-
-    # 8 equal buckets across the ~29.53 day synodic cycle
-    synodic = 29.530588
-    idx = int((age_days / synodic) * 8) % 8
-    bucket = PHASE_BUCKETS[idx]
-    return bucket, illum, age_days
+def bucket_index(age_days: float) -> int:
+    """8 buckets CENTERED on the principal phases (New=0, 1stQ=2, Full=4, LastQ=6)."""
+    return int(np.floor(age_days / SYNODIC * 8 + 0.5)) % 8
 
 
-def waxing_or_waning(age_days: float) -> str:
-    synodic = 29.530588
-    return "Waxing" if age_days < synodic / 2 else "Waning"
+def moon_state(dt_utc: datetime):
+    """Return (age_days, illumination 0..1, cycle_id) for a naive UTC datetime."""
+    d = ephem.Date(dt_utc)
+    prev_new = ephem.previous_new_moon(d)
+    age = float(d - prev_new)
+    illum = ephem.Moon(d).phase / 100.0
+    return age, illum, int(float(prev_new))
+
+
+def next_events(now: datetime):
+    d = ephem.Date(now)
+    nn = ephem.next_new_moon(d).datetime()
+    nf = ephem.next_full_moon(d).datetime()
+    return nn, nf
 
 
 # ---------------------------------------------------------------------------
-# Data + analysis
+# Data
 # ---------------------------------------------------------------------------
 def fetch_gold_history() -> pd.DataFrame:
-    start = (datetime.utcnow() - timedelta(days=365 * LOOKBACK_YEARS)).strftime("%Y-%m-%d")
+    start = (datetime.utcnow() - timedelta(days=int(365.25 * LOOKBACK_YEARS))).strftime("%Y-%m-%d")
     df = yf.download(TICKER, start=start, progress=False, auto_adjust=True)
-
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
-
     if df.empty:
         raise RuntimeError(f"No data returned for {TICKER}")
-
     df = df[["Close"]].dropna().copy()
-    df["fwd_return"] = df["Close"].shift(-FORWARD_DAYS) / df["Close"] - 1.0
-    return df.dropna()
-
-
-def annotate_moon_phases(df: pd.DataFrame) -> pd.DataFrame:
-    buckets, illums, ages, regimes = [], [], [], []
-    for dt in df.index:
-        bucket, illum, age = moon_bucket_for_date(dt.to_pydatetime())
-        buckets.append(bucket)
-        illums.append(illum)
-        ages.append(age)
-        regimes.append(waxing_or_waning(age))
-    df = df.copy()
-    df["phase_bucket"] = buckets
-    df["illum"] = illums
-    df["moon_age"] = ages
-    df["regime"] = regimes
+    df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
     return df
 
 
-def run_statistics(df: pd.DataFrame) -> dict:
-    results = {}
+def annotate(df: pd.DataFrame) -> pd.DataFrame:
+    """Add moon phase columns and forward returns for all horizons."""
+    df = df.copy()
+    ages, illums, cycles, buckets = [], [], [], []
+    for ts in df.index:
+        dt = ts.to_pydatetime() + timedelta(hours=CLOSE_HOUR_UTC)
+        age, illum, cyc = moon_state(dt)
+        ages.append(age)
+        illums.append(illum)
+        cycles.append(cyc)
+        buckets.append(bucket_index(age))
+    df["age"] = ages
+    df["illum"] = illums
+    df["cycle"] = cycles
+    df["bucket"] = buckets
+    df["waxing"] = df["age"] < SYNODIC / 2
+    df["theta"] = 2 * np.pi * df["age"] / SYNODIC
+    df["year"] = df.index.year
+    for h in sorted(set(ROBUST_HORIZONS) | {FORWARD_DAYS}):
+        df[f"fwd_{h}"] = df["Close"].shift(-h) / df["Close"] - 1.0
+    return df
 
-    # Per-bucket stats
-    bucket_stats = {}
-    groups_for_anova = []
-    for b in PHASE_BUCKETS:
-        sub = df.loc[df["phase_bucket"] == b, "fwd_return"].dropna()
-        if len(sub) >= MIN_SAMPLES_PER_BUCKET:
-            bucket_stats[b] = {
-                "n": len(sub),
-                "mean": float(sub.mean()),
-                "std": float(sub.std()),
-            }
-            groups_for_anova.append(sub.values)
-    results["bucket_stats"] = bucket_stats
 
-    # ANOVA across all buckets with enough samples
-    if len(groups_for_anova) >= 2:
-        f_stat, p_anova = stats.f_oneway(*groups_for_anova)
-        results["anova_p"] = float(p_anova)
+# ---------------------------------------------------------------------------
+# Statistics
+# ---------------------------------------------------------------------------
+def _stats_for_series(r, b, counts, mu, sd, sst, A, X, wax, nm, fl):
+    """All test statistics for one (possibly rotated) return vector."""
+    sums = np.bincount(b, weights=r, minlength=8)
+    means = sums / counts
+    z = (means - mu) / (sd / np.sqrt(counts))
+    eta2 = float((counts * (means - mu) ** 2).sum() / sst)
+
+    beta = A @ r
+    ssr = float(((r - X @ beta) ** 2).sum())
+    r2 = 1.0 - ssr / sst
+
+    ww = float(r[wax].mean() - r[~wax].mean())
+    nf = float(means[nm] - means[fl])
+    return means, z, eta2, r2, beta, ww, nf
+
+
+def permutation_suite(d: pd.DataFrame, rng) -> dict:
+    """Observed statistics + circular-shift permutation nulls."""
+    r = d[f"fwd_{FORWARD_DAYS}"].values.astype(float)
+    b = d["bucket"].values.astype(int)
+    th = d["theta"].values
+    wax = d["waxing"].values.astype(bool)
+    n = len(r)
+
+    counts = np.bincount(b, minlength=8).astype(float)
+    counts[counts == 0] = np.nan
+
+    mu = float(r.mean())
+    sd = float(r.std(ddof=1))
+    sst = float(((r - mu) ** 2).sum())
+
+    X = np.column_stack([np.ones(n), np.cos(th), np.sin(th)])
+    A = np.linalg.pinv(X)
+
+    obs_means, obs_z, obs_eta2, obs_r2, obs_beta, obs_ww, obs_nf = _stats_for_series(
+        r, b, counts, mu, sd, sst, A, X, wax, 0, 4
+    )
+
+    min_shift = max(60, n // 20)
+    eta2_p = np.empty(N_PERM)
+    r2_p = np.empty(N_PERM)
+    maxz_p = np.empty(N_PERM)
+    ww_p = np.empty(N_PERM)
+    nf_p = np.empty(N_PERM)
+    for i in range(N_PERM):
+        k = int(rng.integers(min_shift, n - min_shift))
+        rr = np.roll(r, k)
+        _, z, e, r2, _, ww, nf = _stats_for_series(rr, b, counts, mu, sd, sst, A, X, wax, 0, 4)
+        eta2_p[i] = e
+        r2_p[i] = r2
+        maxz_p[i] = np.nanmax(np.abs(z))
+        ww_p[i] = abs(ww)
+        nf_p[i] = abs(nf)
+
+    def pv(obs, perm):
+        return float((1 + np.sum(perm >= obs)) / (1 + len(perm)))
+
+    # phase angle (in lunar-age days) where the fitted harmonic peaks
+    peak_age = (np.arctan2(obs_beta[2], obs_beta[1]) / (2 * np.pi) * SYNODIC) % SYNODIC
+
+    return {
+        "mu": mu, "sd": sd, "n": n,
+        "bucket_means": obs_means, "bucket_z": obs_z,
+        "bucket_counts": counts,
+        "eta2": obs_eta2, "p_eta2": pv(obs_eta2, eta2_p),
+        "harm_r2": obs_r2, "p_harm": pv(obs_r2, r2_p),
+        "harm_peak_age": float(peak_age),
+        "p_adj_bucket": [pv(abs(obs_z[j]), maxz_p) if not np.isnan(obs_z[j]) else np.nan for j in range(8)],
+        "wax_wan_diff": obs_ww, "p_wax_wan": pv(abs(obs_ww), ww_p),
+        "new_full_diff": obs_nf, "p_new_full": pv(abs(obs_nf), nf_p),
+    }
+
+
+def cycle_bootstrap_ci(d: pd.DataFrame, bucket: int, mu: float, rng):
+    """90% CI of the bucket's mean excess return, resampling lunar cycles."""
+    sub = d[d["bucket"] == bucket]
+    cyc_means = (sub.groupby("cycle")[f"fwd_{FORWARD_DAYS}"].mean() - mu).values
+    c = len(cyc_means)
+    if c < 5:
+        return None, c
+    idx = rng.integers(0, c, size=(N_BOOT, c))
+    boots = cyc_means[idx].mean(axis=1)
+    return (float(np.percentile(boots, 5)), float(np.percentile(boots, 95))), c
+
+
+def yearly_stability(d: pd.DataFrame, bucket: int, mu: float):
+    sub = d[d["bucket"] == bucket]
+    by_year = sub.groupby("year")[f"fwd_{FORWARD_DAYS}"].agg(["mean", "count"])
+    by_year = by_year[by_year["count"] >= 3]
+    if len(by_year) == 0:
+        return 0, 0
+    excess = by_year["mean"] - mu
+    overall_sign = np.sign(sub[f"fwd_{FORWARD_DAYS}"].mean() - mu)
+    same = int((np.sign(excess) == overall_sign).sum())
+    return same, int(len(by_year))
+
+
+def horizon_consistency(df: pd.DataFrame, bucket: int) -> dict:
+    out = {}
+    for h in sorted(set(ROBUST_HORIZONS) | {FORWARD_DAYS}):
+        col = df[f"fwd_{h}"].dropna()
+        in_b = df.loc[col.index, "bucket"] == bucket
+        if in_b.sum() >= 20:
+            out[h] = float(col[in_b].mean() - col.mean())
+    return out
+
+
+def analyse(df: pd.DataFrame, current_bucket: int) -> dict:
+    rng = np.random.default_rng(SEED)
+    d = df.dropna(subset=[f"fwd_{FORWARD_DAYS}"]).copy()
+
+    res = permutation_suite(d, rng)
+    mu = res["mu"]
+
+    sub = d[d["bucket"] == current_bucket][f"fwd_{FORWARD_DAYS}"]
+    res["cur_n"] = int(len(sub))
+    res["cur_cycles"] = int(d[d["bucket"] == current_bucket]["cycle"].nunique())
+    res["cur_mean"] = float(sub.mean())
+    res["cur_median"] = float(sub.median())
+    res["cur_excess"] = float(sub.mean() - mu)
+    res["cur_hit"] = float((sub > 0).mean())
+    res["base_hit"] = float((d[f"fwd_{FORWARD_DAYS}"] > 0).mean())
+    res["ci"], _ = cycle_bootstrap_ci(d, current_bucket, mu, rng)
+    res["years_same"], res["years_total"] = yearly_stability(d, current_bucket, mu)
+    res["horizons"] = horizon_consistency(df, current_bucket)
+    res["p_adj_cur"] = float(res["p_adj_bucket"][current_bucket])
+    return res
+
+
+def build_verdict(res: dict):
+    """4-point evidence checklist -> (score, checks, verdict_text, direction)."""
+    c1 = res["p_eta2"] < ALPHA
+    c2 = (not np.isnan(res["p_adj_cur"])) and res["p_adj_cur"] < ALPHA
+    ci = res["ci"]
+    c3 = ci is not None and (ci[0] > 0 or ci[1] < 0)
+    yt, ys = res["years_total"], res["years_same"]
+    c4 = yt >= MIN_YEARS_FOR_STABILITY and (ys / yt) >= STABILITY_THRESHOLD
+
+    checks = [
+        (c1, f"آزمون کلی هشت فاز (چرخه واقعاً اثری دارد؟) p={res['p_eta2']:.3f}"),
+        (c2, f"فاز فعلی پس از تصحیح چندمقایسه‌ای p={res['p_adj_cur']:.3f}"),
+        (c3, "بازه بوت‌استرپ ۹۰٪ بازده مازاد صفر را شامل نمی‌شود"),
+        (c4, f"ثبات سالانه: {ys} از {yt} سال هم‌جهت (حداقل {int(STABILITY_THRESHOLD*100)}٪)"),
+    ]
+    score = sum(1 for ok, _ in checks if ok)
+
+    up = res["cur_excess"] > 0
+    if score == 4:
+        txt = ("شواهد آماری قابل‌اعتنا: بازده ۵ روزه پس از این فاز "
+               + ("بالاتر" if up else "پایین‌تر")
+               + " از میانگین کل بوده است (همچنان فقط یک فیلتر کمکی).")
+    elif score == 3:
+        txt = ("سیگنال ضعیف: یک معیار رد شده؛ تمایل "
+               + ("صعودی" if up else "نزولی")
+               + " جزئی دیده می‌شود ولی برای تصمیم‌گیری کافی نیست.")
     else:
-        results["anova_p"] = None
-
-    # New Moon vs Full Moon t-test (the classic retail claim)
-    new_ret = df.loc[df["phase_bucket"] == "New Moon", "fwd_return"].dropna()
-    full_ret = df.loc[df["phase_bucket"] == "Full Moon", "fwd_return"].dropna()
-    if len(new_ret) >= MIN_SAMPLES_PER_BUCKET and len(full_ret) >= MIN_SAMPLES_PER_BUCKET:
-        t_stat, p_t = stats.ttest_ind(new_ret, full_ret, equal_var=False)
-        results["new_vs_full_p"] = float(p_t)
-        results["new_mean"] = float(new_ret.mean())
-        results["full_mean"] = float(full_ret.mean())
-    else:
-        results["new_vs_full_p"] = None
-
-    # Waxing vs Waning
-    wax = df.loc[df["regime"] == "Waxing", "fwd_return"].dropna()
-    wan = df.loc[df["regime"] == "Waning", "fwd_return"].dropna()
-    t_stat2, p_t2 = stats.ttest_ind(wax, wan, equal_var=False)
-    results["waxing_mean"] = float(wax.mean())
-    results["waning_mean"] = float(wan.mean())
-    results["waxing_waning_p"] = float(p_t2)
-
-    return results
-
-
-def build_verdict(current_bucket: str, stats_res: dict) -> tuple[str, str]:
-    """Return (verdict_fa, confidence_note_fa)."""
-    bstats = stats_res["bucket_stats"].get(current_bucket)
-    anova_p = stats_res.get("anova_p")
-
-    if not bstats:
-        return "داده کافی برای این فاز وجود ندارد", "بدون سیگنال"
-
-    mean_ret = bstats["mean"]
-    significant = anova_p is not None and anova_p < ALPHA
-
-    if mean_ret > 0.002:
-        direction = "احتمال بیشتر ادامه یا آغاز روند صعودی"
-    elif mean_ret < -0.002:
-        direction = "احتمال بیشتر اصلاح یا فشار فروش"
-    else:
-        direction = "بدون تمایل جهت‌دار مشخص (نوسان بدون روند)"
-
-    if significant:
-        confidence = f"سطح معناداری آماری قابل قبول (ANOVA p={anova_p:.3f})"
-    else:
-        confidence = (
-            f"سیگنال ضعیف / از نظر آماری معنادار نیست (ANOVA p="
-            f"{anova_p:.3f})" if anova_p is not None else "داده ناکافی برای آزمون معناداری"
-        )
-
-    return direction, confidence
+        txt = ("بدون سیگنال معنادار: رفتار طلا در این فاز از نوسان تصادفی قابل تفکیک نیست "
+               "و از فاز ماه نباید جهت‌گیری استخراج شود.")
+    return score, checks, txt
 
 
 # ---------------------------------------------------------------------------
 # Telegram
 # ---------------------------------------------------------------------------
 def send_telegram(message: str) -> None:
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+    if not BOT_TOKEN or not CHAT_ID:
         log.error("Missing BOT_TOKEN / CHAT_ID env vars.")
         sys.exit(1)
-
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
+        "chat_id": CHAT_ID,
         "text": message,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
     resp = requests.post(url, json=payload, timeout=30)
+    if resp.status_code != 200:
+        log.error("Telegram error: %s", resp.text)
     resp.raise_for_status()
     log.info("Telegram message sent successfully.")
 
 
 # ---------------------------------------------------------------------------
-# Message formatting
+# Message
 # ---------------------------------------------------------------------------
-def format_message(current_bucket, illum, age, stats_res, direction, confidence, current_price) -> str:
-    bucket_fa = PHASE_FA[current_bucket]
-    emoji = PHASE_EMOJI[current_bucket]
+def fp(x, nd=2):
+    return f"{x * 100:+.{nd}f}٪"
 
-    bstats = stats_res["bucket_stats"].get(current_bucket, {})
-    n = bstats.get("n", 0)
-    mean_pct = bstats.get("mean", 0) * 100
 
-    nvf_p = stats_res.get("new_vs_full_p")
-    nvf_line = f"مقایسه ماه‌نو/ماه‌کامل: p={nvf_p:.3f}" if nvf_p is not None else "مقایسه ماه‌نو/ماه‌کامل: داده ناکافی"
+def format_message(now, cur_bucket_idx, age, illum, price, last_date, res, score, checks, verdict):
+    name = PHASE_BUCKETS[cur_bucket_idx]
+    fa, emoji = PHASE_FA[name], PHASE_EMOJI[name]
 
-    ww_p = stats_res.get("waxing_waning_p")
-    ww_line = (
-        f"رو به رشد: {stats_res['waxing_mean']*100:+.2f}٪ | رو به کاهش: "
-        f"{stats_res['waning_mean']*100:+.2f}٪ (p={ww_p:.3f})"
+    nn, nf = next_events(now)
+    d_nn = (nn - now).total_seconds() / 86400
+    d_nf = (nf - now).total_seconds() / 86400
+
+    ci = res["ci"]
+    ci_txt = f"[{fp(ci[0])} ، {fp(ci[1])}]" if ci else "نامشخص"
+
+    hz = res["horizons"]
+    hz_txt = " | ".join(f"{h} روزه {fp(v)}" for h, v in sorted(hz.items())) or "نامشخص"
+
+    checks_txt = "\n".join(f"{'✅' if ok else '❌'} {t}" for ok, t in checks)
+
+    harm_line = (
+        f"• مدل هارمونیک (یک موج ماهانه): R²={res['harm_r2']*100:.2f}٪ ، p={res['p_harm']:.3f}"
     )
+    if res["p_harm"] < ALPHA:
+        harm_line += f" (اوج بازده نزدیک سن ماه ≈ {res['harm_peak_age']:.0f} روز)"
 
-    today_fa = datetime.utcnow().strftime("%Y-%m-%d")
+    low_n_note = ""
+    if res["cur_cycles"] < 60:
+        low_n_note = "\n⚠️ تعداد چرخه‌های این فاز کم است؛ نتایج را با احتیاط بخوانید."
 
     msg = (
         f"<b>🌙 گزارش هفتگی فاز ماه × طلا | SAINVEST_</b>\n"
-        f"<i>{today_fa} (UTC)</i>\n\n"
-        f"{emoji} <b>فاز فعلی:</b> {bucket_fa} ({illum*100:.0f}٪ روشنایی، سن {age:.1f} روز)\n"
-        f"💰 <b>قیمت انس:</b> ${current_price:,.2f}\n\n"
-        f"<b>📊 بازدهی تاریخی {FORWARD_DAYS} روزه در این فاز:</b>\n"
-        f"میانگین: {mean_pct:+.2f}٪  |  نمونه: {n} مورد\n\n"
-        f"<b>🔬 آزمون‌های آماری:</b>\n"
-        f"{nvf_line}\n"
-        f"{ww_line}\n\n"
-        f"<b>🎯 نتیجه‌گیری:</b>\n"
-        f"{direction}\n"
-        f"<i>({confidence})</i>\n\n"
-        f"⚠️ <i>این تحلیل صرفاً یک الگوی آماری تاریخی است و رابطه علّی اثبات‌شده‌ای "
-        f"بین فاز ماه و قیمت طلا وجود ندارد. صرفاً به‌عنوان یک فیلتر کمکی در کنار "
-        f"سایر تحلیل‌ها استفاده شود، نه سیگنال مستقل معاملاتی.</i>\n\n"
+        f"<i>{now.strftime('%Y-%m-%d')} (UTC) | آخرین داده قیمت: {last_date}</i>\n\n"
+        f"{emoji} <b>فاز فعلی:</b> {fa} (روشنایی {illum*100:.0f}٪، سن ماه {age:.1f} روز)\n"
+        f"💰 <b>قیمت انس (GC=F):</b> ${price:,.2f}\n"
+        f"🔭 ماه نو بعدی: {nn.strftime('%Y-%m-%d')} ({d_nn:.0f} روز دیگر) | "
+        f"ماه کامل بعدی: {nf.strftime('%Y-%m-%d')} ({d_nf:.0f} روز دیگر)\n\n"
+        f"<b>📊 بازده {FORWARD_DAYS} روزه پس از این فاز ({LOOKBACK_YEARS} سال، {res['cur_cycles']} چرخه ماه)</b>\n"
+        f"• میانگین این فاز: {fp(res['cur_mean'])} | میانگین همه روزها: {fp(res['mu'])}\n"
+        f"• <b>بازده مازاد نسبت به میانگین کل: {fp(res['cur_excess'])}</b>\n"
+        f"• بازه اطمینان ۹۰٪ (بوت‌استرپ روی چرخه‌ها): {ci_txt}\n"
+        f"• درصد موارد مثبت: {res['cur_hit']*100:.0f}٪ (در کل روزها: {res['base_hit']*100:.0f}٪)\n"
+        f"• بازده مازاد در افق‌های مختلف: {hz_txt}\n\n"
+        f"<b>🔬 آزمون‌های آماری (جایگشت دایره‌ای؛ مناسب بازده‌های هم‌پوشان)</b>\n"
+        f"{harm_line}\n"
+        f"• ماه نو در برابر ماه کامل: اختلاف {fp(res['new_full_diff'])} ، p={res['p_new_full']:.3f}\n"
+        f"• رو به رشد در برابر رو به کاهش: اختلاف {fp(res['wax_wan_diff'])} ، p={res['p_wax_wan']:.3f}\n\n"
+        f"<b>🧾 چک‌لیست اعتبار سیگنال ({score}/4)</b>\n"
+        f"{checks_txt}\n\n"
+        f"<b>🎯 نتیجه‌گیری:</b>\n{verdict}{low_n_note}\n\n"
+        f"⚠️ <i>این گزارش یک آزمون آماری تاریخی است و رابطه علّی اثبات‌شده‌ای بین فاز ماه و قیمت طلا "
+        f"وجود ندارد. فقط به‌عنوان فیلتر کمکی در کنار سایر تحلیل‌ها استفاده شود.</i>\n\n"
         f"#SAINVEST #Gold #MoonPhase"
     )
     return msg
@@ -287,23 +415,24 @@ def format_message(current_bucket, illum, age, stats_res, direction, confidence,
 # ---------------------------------------------------------------------------
 def main():
     log.info("Fetching gold price history...")
-    df = fetch_gold_history()
+    raw = fetch_gold_history()
 
-    log.info("Annotating moon phases for %d trading days...", len(df))
-    df = annotate_moon_phases(df)
-
-    log.info("Running statistical tests...")
-    stats_res = run_statistics(df)
+    log.info("Annotating moon phases for %d trading days...", len(raw))
+    df = annotate(raw)
 
     now = datetime.utcnow()
-    current_bucket, illum, age = moon_bucket_for_date(now)
-    current_price = float(df["Close"].iloc[-1])
+    age, illum, _ = moon_state(now)
+    cur_bucket = bucket_index(age)
 
-    direction, confidence = build_verdict(current_bucket, stats_res)
+    log.info("Running permutation / bootstrap analysis (%d perms)...", N_PERM)
+    res = analyse(df, cur_bucket)
+    score, checks, verdict = build_verdict(res)
 
-    message = format_message(
-        current_bucket, illum, age, stats_res, direction, confidence, current_price
-    )
+    price = float(df["Close"].iloc[-1])
+    last_date = df.index[-1].strftime("%Y-%m-%d")
+
+    message = format_message(now, cur_bucket, age, illum, price, last_date, res, score, checks, verdict)
+    print(message)
 
     log.info("Sending report to Telegram...")
     send_telegram(message)
