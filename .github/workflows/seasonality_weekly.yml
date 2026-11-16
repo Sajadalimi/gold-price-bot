@@ -1,0 +1,28 @@
+name: Weekly Seasonality Report (Gold 18k / USD / Silver 999)
+
+on:
+  schedule:
+    - cron: "47 5 * * 6"  # شنبه ۰۹:۱۷ تهران (UTC+3:30) = 05:47 UTC
+  workflow_dispatch: {}
+
+jobs:
+  seasonality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install algotik-tse jdatetime pandas numpy scipy matplotlib requests
+
+      - name: Run seasonality agent
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          NAVASAN_API_KEY: ${{ secrets.NAVASAN_API_KEY }}
+        run: python seasonality_weekly.py
