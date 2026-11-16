@@ -45,7 +45,7 @@ NAVASAN_API_KEY = os.environ.get("NAVASAN_API_KEY")
 
 LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "5000"))
 MIN_DAILY_ROWS = 700          # حداقل داده روزانه برای قابل‌اعتماد بودن
-MIN_YEARS_PER_MONTH = 5       # حداقل تعداد سال برای گزارش آمار یک ماه
+MIN_YEARS_PER_MONTH = 4       # حداقل تعداد سال برای گزارش آمار یک ماه
 MIN_MONTHS_IN_YEAR = 10       # سال شمسی با کمتر از این تعداد ماه معتبر، در محاسبه اضافه‌بازده حذف می‌شود
 P_STRONG, P_WEAK = 0.05, 0.10
 
@@ -365,7 +365,8 @@ def month_line(label, st):
     if not st:
         return f"• {label}: داده کافی نیست"
     return (f"• {label}: میانگین {fmt_signed(st['mean'])} | میانه {fmt_signed(st['median'])} | "
-            f"مثبت در {st['win']:.0f}٪ سال‌ها (n={st['n']}) {sig_mark(st['p'])}")
+            f"مثبت در {st['win']:.0f}٪ سال‌ها (n={st['n']}) {sig_mark(st['p'])}"
+            + (" ⚠️نمونه کم" if st['n'] < 8 else ""))
 
 
 def build_caption(results, cur_m, nxt_m, today_str):
@@ -379,7 +380,7 @@ def build_caption(results, cur_m, nxt_m, today_str):
                          f"(مثبت {st['win']:.0f}٪) {sig_mark(st['p'])}")
         else:
             lines.append(f"{a['emoji']} {a['fa']}: داده کافی نیست")
-    lines += ["", "✅ معنادار (p<0.05) | 🔸 ضعیف (p<0.10) | ⚪ بی‌معنا", "جزئیات در پیام بعدی 👇"]
+    lines += ["", "✅ معنادار (p&lt;0.05) | 🔸 ضعیف (p&lt;0.10) | ⚪ بی‌معنا", "جزئیات در پیام بعدی 👇"]
     return "\n".join(lines)[:1000]
 
 
@@ -433,6 +434,10 @@ def send_photo(path, caption):
     with open(path, "rb") as f:
         r = requests.post(url, data={"chat_id": CHAT_ID, "caption": caption, "parse_mode": "HTML"},
                           files={"photo": f}, timeout=60)
+    if r.status_code == 400 and "parse entities" in r.text:
+        print("HTML parse failed, retrying caption as plain text")
+        with open(path, "rb") as f:
+            r = requests.post(url, data={"chat_id": CHAT_ID, "caption": caption}, files={"photo": f}, timeout=60)
     if r.status_code != 200:
         print("Telegram photo error:", r.text)
     r.raise_for_status()
@@ -449,6 +454,9 @@ def send_text(text):
             chunk, text = text[:cut], text[cut:]
         r = requests.post(url, data={"chat_id": CHAT_ID, "text": chunk, "parse_mode": "HTML",
                                      "disable_web_page_preview": True}, timeout=30)
+        if r.status_code == 400 and "parse entities" in r.text:
+            r = requests.post(url, data={"chat_id": CHAT_ID, "text": chunk,
+                                         "disable_web_page_preview": True}, timeout=30)
         if r.status_code != 200:
             print("Telegram text error:", r.text)
         r.raise_for_status()
