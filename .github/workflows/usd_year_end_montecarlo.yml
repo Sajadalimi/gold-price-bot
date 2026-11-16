@@ -1,0 +1,28 @@
+name: USD Year-End Monte Carlo to Telegram
+
+on:
+  schedule:
+    - cron: "17 6 * * 6"  # شنبه، 09:47 صبح تهران (UTC+3:30) = 06:17 UTC
+  workflow_dispatch: {}
+
+jobs:
+  send-forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run script
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          NAVASAN_API_KEY: ${{ secrets.NAVASAN_API_KEY }}
+        run: python usd_year_end_montecarlo.py
