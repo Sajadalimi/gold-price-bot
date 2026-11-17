@@ -1,0 +1,40 @@
+name: Gold View Dashboard Daily
+
+on:
+  schedule:
+    # 07:23 UTC = 10:53 Tehran (UTC+3:30) - unique, non-round minute to avoid cron collisions
+    - cron: "23 7 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write   # to commit the growing risk-reversal history CSV
+
+jobs:
+  gold-view:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Gold View Dashboard
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python gold_view_dashboard.py
+
+      # options risk-reversal has no free history -> we build our own, one row/day
+      - name: Commit updated RR history
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add data/gold_rr_history.csv || true
+          git diff --cached --quiet || git commit -m "chore: update gold RR history [skip ci]"
+          git push || true
