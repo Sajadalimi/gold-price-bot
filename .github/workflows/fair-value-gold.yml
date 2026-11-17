@@ -2,18 +2,13 @@ name: Gold Fair Value Daily Report
 
 on:
   schedule:
-    # قبلاً 45 6 که دقیقاً با usd_statistical_analysis.yml تداخل داشت
-    - cron: "52 6 * * *"
+    # 06:45 UTC = 10:15 Tehran (UTC+3:30, no DST since 1401)
+    - cron: "45 6 * * *"
   workflow_dispatch: {}
-
-concurrency:
-  group: ${{ github.workflow }}
-  cancel-in-progress: false
 
 jobs:
   fair-value-report:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -26,7 +21,7 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install numpy pandas requests statsmodels yfinance scikit-learn
+          pip install numpy pandas requests scipy statsmodels yfinance scikit-learn matplotlib
 
       - name: Run fair value analysis
         env:
