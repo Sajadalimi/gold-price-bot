@@ -1,0 +1,33 @@
+name: Gold Long-Term Trend Bands to Telegram
+
+on:
+  schedule:
+    - cron: "17 7 * * 0"  # یکشنبه، 10:47 صبح تهران (UTC+3:30) = 07:17 UTC
+  workflow_dispatch: {}
+
+jobs:
+  send-chart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Persian font
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-noto-core
+          fc-cache -f
+
+      - name: Install dependencies
+        run: pip install yfinance pandas numpy requests matplotlib arabic-reshaper python-bidi
+
+      - name: Run script
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python gold_long_term_trend.py
