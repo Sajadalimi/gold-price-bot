@@ -2,10 +2,10 @@
 SAINVEST_ | Gold Long-Term Trend & Standard-Deviation Bands (Monthly)
 =====================================================================
 - Monthly gold candles since 2000 (log-price scale)
-- Linear regression on log(price) vs time  -> long-term trend line
+- Linear regression on log(price) vs time -> long-term trend line
 - +-1 / 2 / 3 sigma bands (sigma = std of log residuals), symmetric in log space
 - Second panel: % distance of price from trend line, with the same bands in %
-- One chart image + short Persian caption -> Telegram
+- One chart image + short English caption -> Telegram
 
 ENV: BOT_TOKEN, CHAT_ID
 """
@@ -22,11 +22,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
-from matplotlib import font_manager
 from matplotlib.ticker import FuncFormatter, FixedLocator, NullLocator
-
-import arabic_reshaper
-from bidi.algorithm import get_display
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
@@ -37,35 +33,8 @@ SIGMAS = (1, 2, 3)
 BAND_STYLE = {1: ("#2f3bd6", "--"), 2: ("#d93a3a", "--"), 3: ("#8c8c8c", ":")}
 IMAGE_PATH = "gold_long_term_trend.png"
 
-
-# --------------------------------------------------------------------------
-# Persian text helpers
-# --------------------------------------------------------------------------
-_FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
-
-
-def fa(x):
-    return str(x).translate(_FA_DIGITS)
-
-
-def has_persian_letters(s):
-    return any("\u0600" <= ch <= "\u06FF" and not ("\u06F0" <= ch <= "\u06F9") for ch in s)
-
-
-def rtl(s):
-    if not has_persian_letters(s):
-        return s
-    return get_display(arabic_reshaper.reshape(s))
-
-
-def setup_font():
-    available = {f.name for f in font_manager.fontManager.ttflist}
-    for name in ["Vazirmatn", "Noto Naskh Arabic", "Noto Sans Arabic", "DejaVu Sans"]:
-        if name in available:
-            plt.rcParams["font.family"] = name
-            print(f"Using font: {name}")
-            break
-    plt.rcParams["axes.unicode_minus"] = False
+plt.rcParams["font.family"] = "DejaVu Sans"
+plt.rcParams["axes.unicode_minus"] = False
 
 
 # --------------------------------------------------------------------------
@@ -131,13 +100,13 @@ def make_chart(df, m, path):
     ax.bar(x, body_h, bottom=body_lo, width=20, color=cols, zorder=4)
 
     ax.plot(x, trend, color="black", linewidth=1.6, zorder=5,
-            label=rtl(f"روند ({fa(f'{trend[-1]:,.1f}')})"))
+            label=f"Trend ({trend[-1]:,.1f})")
     for k in SIGMAS:
         color, ls = BAND_STYLE[k]
         upper = np.exp(fit + k * sigma)
         lower = np.exp(fit - k * sigma)
         ax.plot(x, upper, color=color, linestyle=ls, linewidth=1.1, zorder=2,
-                label=f"±{fa(k)}σ ({fa(f'{lower[-1]:,.1f}')} - {fa(f'{upper[-1]:,.1f}')})")
+                label=f"±{k}σ ({lower[-1]:,.1f} - {upper[-1]:,.1f})")
         ax.plot(x, lower, color=color, linestyle=ls, linewidth=1.1, zorder=2)
 
     ax.set_yscale("log")
@@ -147,8 +116,8 @@ def make_chart(df, m, path):
     ticks = [t for t in (100, 200, 300, 500, 1000, 2000, 3000, 5000, 8000) if ymin <= t <= ymax]
     ax.yaxis.set_major_locator(FixedLocator(ticks))
     ax.yaxis.set_minor_locator(NullLocator())
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: fa(f"{v:,.0f}")))
-    ax.set_ylabel(rtl("قیمت (دلار)"), fontsize=12)
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    ax.set_ylabel("Price (USD, log scale)", fontsize=12)
     ax.grid(True, alpha=0.25, linewidth=0.6)
     ax.legend(loc="upper left", frameon=False, fontsize=11)
     ax.text(0.5, 0.5, "SAINVEST_", transform=ax.transAxes, ha="center", va="center",
@@ -165,26 +134,27 @@ def make_chart(df, m, path):
         for sign in (1, -1):
             val = (math.exp(sign * k * sigma) - 1) * 100
             ax2.axhline(val, color=color, linestyle=ls, linewidth=1.0, zorder=2)
-            ax2.text(x[-1] + pad * 0.08, val, f"{'+' if sign > 0 else '−'}{fa(k)}σ  ({fa(f'{val:+.0f}')}٪)",
+            ax2.text(x[-1] + pad * 0.08, val,
+                     f"{'+' if sign > 0 else '-'}{k}σ ({val:+.0f}%)",
                      color=color, fontsize=9, va="center", ha="left")
     ax2.scatter([x[-1]], [pct[-1]], color="#111111", s=40, zorder=6)
-    ax2.annotate(fa(f"{pct[-1]:+.1f}") + "٪", (x[-1], pct[-1]),
+    ax2.annotate(f"{pct[-1]:+.1f}%", (x[-1], pct[-1]),
                  textcoords="offset points", xytext=(-10, 10), ha="right",
                  fontsize=11, fontweight="bold")
-    ax2.set_title(rtl("فاصله قیمت از خط روند و باندها (درصد)"), loc="right", fontsize=13)
-    ax2.yaxis.set_major_formatter(FuncFormatter(lambda v, _: fa(f"{v:.0f}") + "٪"))
-    ax2.set_ylabel(rtl("فاصله از روند"), fontsize=12)
+    ax2.set_title("Distance from Trend Line & Bands (%)", loc="left", fontsize=13)
+    ax2.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0f}%"))
+    ax2.set_ylabel("Distance from trend", fontsize=12)
     ax2.grid(True, alpha=0.25, linewidth=0.6)
 
     ax2.set_xlim(x[0] - 120, x[-1] + pad)
     ax2.xaxis.set_major_locator(mdates.YearLocator(2))
-    ax2.xaxis.set_major_formatter(FuncFormatter(lambda v, _: fa(mdates.num2date(v).year)))
+    ax2.xaxis.set_major_formatter(FuncFormatter(lambda v, _: str(mdates.num2date(v).year)))
 
     # ---------------- Titles / footer ----------------
-    fig.text(0.97, 0.972, rtl("روند بلندمدت اونس جهانی طلا و باندهای انحراف معیار"),
-             ha="right", va="top", fontsize=19, fontweight="bold")
-    fig.text(0.97, 0.948, rtl("تایم‌فریم ماهانه از ابتدای سال ۲۰۰۰"),
-             ha="right", va="top", fontsize=11, color="#555555")
+    fig.text(0.04, 0.972, "Gold Long-Term Trend & Standard-Deviation Bands",
+             ha="left", va="top", fontsize=19, fontweight="bold")
+    fig.text(0.04, 0.948, "Monthly timeframe since 2000 | Log-price regression",
+             ha="left", va="top", fontsize=11, color="#555555")
     fig.text(0.5, 0.012, "SAINVEST_", ha="center", fontsize=10, color="#888888")
 
     fig.subplots_adjust(top=0.92, bottom=0.06, left=0.08, right=0.96)
@@ -193,16 +163,15 @@ def make_chart(df, m, path):
 
 
 # --------------------------------------------------------------------------
-# Caption (short, Persian, HTML)
+# Caption (short, English, HTML)
 # --------------------------------------------------------------------------
 def position_text(z):
     n = int(math.floor(abs(z)))
-    sign = "+" if z >= 0 else "−"
+    sign = "+" if z >= 0 else "-"
     if n >= 3:
-        return f"فراتر از باند {sign}۳σ"
-    inner = "خط روند" if n == 0 else f"{sign}{fa(n)}σ"
-    outer = f"{sign}{fa(n + 1)}σ"
-    return f"بین {inner} و {outer}"
+        return f"beyond the {sign}3σ band"
+    inner = "trend line" if n == 0 else f"{sign}{n}σ"
+    return f"between {inner} and {sign}{n + 1}σ"
 
 
 def build_caption(df, m, ticker):
@@ -214,22 +183,16 @@ def build_caption(df, m, ticker):
     up1 = trend * math.exp(sigma)
     dn1 = trend * math.exp(-sigma)
 
-    growth_txt = "{:.1f}".format(m["annual_growth"] * 100)
-    r2_txt = "{:.2f}".format(m["r2"])
-
-    def usd(v):
-        return "$" + fa(f"{v:,.0f}")
-
     lines = [
-        "📈 <b>روند بلندمدت اونس طلا | ماهانه از ۲۰۰۰</b>",
+        "📈 <b>Gold Long-Term Trend | Monthly since 2000</b>",
         "",
-        f"💰 قیمت: <b>{usd(price)}</b>",
-        f"📏 خط روند: {usd(trend)} (فاصله <b>{fa(f'{dist:+.1f}')}٪</b>)",
-        f"📍 موقعیت: <b>{fa(f'{z:+.2f}')}σ</b> — {position_text(z)}",
-        f"🔼 باند +۱σ: {usd(up1)}  |  🔽 باند −۱σ: {usd(dn1)}",
-        f"📊 رشد سالانه روند: {fa(growth_txt)}٪  |  R² = {fa(r2_txt)}",
+        f"💰 Price: <b>${price:,.0f}</b>",
+        f"📏 Trend line: ${trend:,.0f} (distance <b>{dist:+.1f}%</b>)",
+        f"📍 Position: <b>{z:+.2f}σ</b> - {position_text(z)}",
+        f"🔼 +1σ band: ${up1:,.0f}  |  🔽 -1σ band: ${dn1:,.0f}",
+        f"📊 Trend growth: {m['annual_growth'] * 100:.1f}%/yr  |  R² = {m['r2']:.2f}",
         "",
-        "ℹ️ رگرسیون روی لگاریتم قیمت است؛ خط روند ارزش ذاتی یا پیش‌بینی نیست.",
+        "ℹ️ Log-price regression. The trend line is not intrinsic value or a forecast.",
     ]
     return "\n".join(lines)
 
@@ -252,7 +215,6 @@ def send_photo(path, caption):
 
 
 def main():
-    setup_font()
     df, ticker = fetch_monthly()
     m = fit_trend(df)
     make_chart(df, m, IMAGE_PATH)
