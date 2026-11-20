@@ -43,9 +43,9 @@ def fetch_commodities() -> pd.Series:
     r = requests.get(url, timeout=30)
     r.raise_for_status()
     df = pd.read_csv(io.StringIO(r.text))
-    df.iloc[:, 0] = pd.to_datetime(df.iloc[:, 0])
-    s = pd.to_numeric(df.iloc[:, 1], errors="coerce")
-    s.index = df.iloc[:, 0].dt.to_period("M")
+    dates = pd.to_datetime(df.iloc[:, 0])
+    s = pd.Series(pd.to_numeric(df.iloc[:, 1], errors="coerce").values,
+                  index=dates.dt.to_period("M"))
     return s.dropna().rename("commodity")
 
 
