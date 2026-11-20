@@ -1,0 +1,38 @@
+name: TEPIX Year-End Monte Carlo
+
+on:
+  schedule:
+    # Sat-Wed (Iranian trading days), 10:47 UTC = 14:17 Tehran, after market close
+    - cron: "47 10 * * 6,0,1,2,3"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run TEPIX Monte Carlo agent
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python tepix_year_end_montecarlo.py
+
+      - name: Commit updated data cache
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add data/tepix_history.csv || true
+          git diff --cached --quiet || (git commit -m "Update TEPIX history cache" && git push)
