@@ -1,0 +1,28 @@
+name: Volatility Forecast to Telegram
+
+on:
+  schedule:
+    - cron: "41 5 * * *"  # 09:11 صبح تهران (UTC+3:30) = 05:41 UTC
+  workflow_dispatch: {}
+
+jobs:
+  send-forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run script
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          NAVASAN_API_KEY: ${{ secrets.NAVASAN_API_KEY }}
+        run: python volatility_forecast_agent.py
