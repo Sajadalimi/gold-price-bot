@@ -46,13 +46,15 @@ START_DATE = pd.Timestamp("2021-03-21")      # = 1400-01-01 (Jalali), as in the 
 START_J = "1400-01-01"
 STALE_DAYS = 7
 ROLL = 20
-MIN_ROWS = 100
+MIN_ROWS = 100            # absolute minimum to run the model
+MIN_ACCEPT = 400          # a source with fewer rows is kept only as a last resort (tgju history is short)
 
-AYAR_NAME, AYAR_INS = "عیار", "34144395039913458"
+AYAR_NAME = "عیار"
+AYAR_INS = os.environ.get("AYAR_INS_CODE", "").strip() or "34144395039913458"
 KARA_NAME = "کارا"
+KARA_INS = os.environ.get("KARA_INS_CODE", "").strip() or "71843282162462661"   # TSETMC InsCode of کارا (tsetmc.com/instInfo/<code>)
 AYAR_SLUGS = [s for s in [os.environ.get("TGJU_AYAR_SLUG", "").strip()] if s] or ["ime_fund_ayar"]
-KARA_SLUGS = [s for s in [os.environ.get("TGJU_KARA_SLUG", "").strip()] if s] or [
-    "ime_fund_kara", "fund_kara", "kara", "fixed_income_kara"]
+KARA_SLUGS = [s for s in [os.environ.get("TGJU_KARA_SLUG", "").strip()] if s]
 
 TZ_TEHRAN = timezone(timedelta(hours=3, minutes=30))
 OUT_PNG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gold_fixed_income.png")
@@ -136,8 +138,31 @@ def _df_to_close(df):
     return s
 
 
+def _norm(t):
+    return str(t).replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ").strip()
+
+
+def lookup_ins_code(name):
+    """Find the TSETMC InsCode of a fund symbol through algotik_tse.list_listed_funds()."""
+    import algotik_tse as att
+    df = att.list_listed_funds()
+    target = _norm(name)
+    code_cols = [c for c in df.columns if "ins" in str(c).lower() and "code" in str(c).lower()] or \
+                [c for c in df.columns if "code" in str(c).lower() or "id" in str(c).lower()]
+    for _, row in df.iterrows():
+        if any(_norm(v) == target for v in row.values if isinstance(v, str)):
+            for c in code_cols:
+                v = str(row[c]).strip()
+                if v.isdigit() and len(v) >= 10:
+                    print(f"lookup: {name} -> InsCode {v}", flush=True)
+                    return v
+    raise RuntimeError(f"InsCode of {name} not found in list_listed_funds()")
+
+
 def fetch_algotik(name, ins_code=None):
     import algotik_tse as att
+    if not ins_code:
+        ins_code = lookup_ins_code(name)
     kw = dict(symbol=name, asset_type="fund")
     if ins_code:
         kw["ins_code"] = ins_code
@@ -172,8 +197,8 @@ def _with_timeout(fn, seconds=SOURCE_TIMEOUT):
 
 
 def fetch_close(label, name, slugs, ins_code=None):
-    errors, tries = [], []
-    tries += [(f"tgju:{s}", (lambda s=s: fetch_tgju(s))) for s in slugs]
+    errors, best = [], None
+    tries = [(f"tgju:{s}", (lambda s=s: fetch_tgju(s))) for s in slugs]
     tries += [("algotik_tse", lambda: fetch_algotik(name, ins_code)),
               ("finpy_tse", lambda: fetch_finpy(name))]
     for src, fn in tries:
@@ -181,13 +206,19 @@ def fetch_close(label, name, slugs, ins_code=None):
             print(f"{label}: trying {src} ...", flush=True)
             s = _with_timeout(fn)
             s = s[s.index >= START_DATE]
-            if len(s) >= MIN_ROWS:
-                print(f"{label}: OK via {src} ({len(s)} rows, {s.index[0]:%Y-%m-%d} -> {s.index[-1]:%Y-%m-%d})")
+            print(f"{label}: {src} -> {len(s)} rows"
+                  + (f" ({s.index[0]:%Y-%m-%d} -> {s.index[-1]:%Y-%m-%d})" if len(s) else ""), flush=True)
+            if len(s) >= MIN_ACCEPT:
                 return s, src
+            if len(s) >= MIN_ROWS and (best is None or len(s) > len(best[0])):
+                best = (s, src)
             errors.append(f"{label}/{src}: only {len(s)} rows")
         except Exception as e:  # noqa: BLE001
             errors.append(f"{label}/{src}: {type(e).__name__}: {str(e)[:100]}")
             print(errors[-1], flush=True)
+    if best is not None:
+        print(f"{label}: using short history from {best[1]} ({len(best[0])} rows)", flush=True)
+        return best
     raise RuntimeError("\n".join(errors))
 
 
@@ -383,6 +414,8 @@ def build_caption(R, src_note=""):
     )
     if age > STALE_DAYS:
         txt += f"\n⚠️ آخرین داده {age} روز قدیمی است."
+    if R["n"] < MIN_ACCEPT:
+        txt += f"\n⚠️ تاریخچه کوتاه است ({R['n']} روز معاملاتی)؛ نتیجه کم‌اعتبار است."
     return txt
 
 
@@ -411,7 +444,7 @@ def main():
         raise RuntimeError("BOT_TOKEN / CHAT_ID are not set")
     try:
         gold, s1 = fetch_close("AYAR", AYAR_NAME, AYAR_SLUGS, AYAR_INS)
-        kara, s2 = fetch_close("KARA", KARA_NAME, KARA_SLUGS)
+        kara, s2 = fetch_close("KARA", KARA_NAME, KARA_SLUGS, KARA_INS)
     except Exception as e:  # noqa: BLE001
         msg = f"⚠️ ایجنت نسبت عیار/کارا نتوانست داده بگیرد.\n{e}"
         print(msg, file=sys.stderr)
