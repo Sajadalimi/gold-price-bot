@@ -2,7 +2,7 @@ name: TEPIX Regression Agent to Telegram
 
 on:
   schedule:
-    - cron: "23 8 * * 6"  # شنبه، 11:53 صبح تهران (UTC+3:30) = 08:23 UTC
+    - cron: "17 4 * * *"  # هر روز 07:47 صبح تهران (UTC+3:30) = 04:17 UTC
   workflow_dispatch: {}
 
 jobs:
