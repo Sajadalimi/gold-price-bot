@@ -5,8 +5,8 @@ SAINVEST_ | Volatility Forecast Engine
 Forecasts FUTURE VOLATILITY of three assets and sends one professional
 dashboard image (+ a short Persian caption) to Telegram:
 
-    1) Gold 18k (Tehran, Toman/gram)   -> Navasan API  item "18ayar"
-    2) USD free market (Tehran, Toman) -> Navasan API  item "usd_sell"
+    1) Gold 18k (Tehran, per gram)     -> TGJU via algotik_tse  (get_tgju_history "gold-18k")
+    2) USD free market (Tehran)        -> TGJU via algotik_tse  (get_tgju_history "dollar")
     3) Gold ounce XAU/USD              -> yfinance     GC=F (fallback XAUUSD=X)
 
 Methodology (all pure numpy/scipy - no `arch` dependency, nothing to break
@@ -44,10 +44,11 @@ CLI
     python volatility_forecast_agent.py --dry-run       # real data, only save PNG
     python volatility_forecast_agent.py --mock --dry-run  # synthetic data test
 
-ENV: BOT_TOKEN, CHAT_ID, NAVASAN_API_KEY
+ENV: BOT_TOKEN, CHAT_ID   (no Navasan key needed any more)
 """
 
 import os
+import re
 import sys
 import argparse
 import warnings
@@ -73,7 +74,6 @@ warnings.filterwarnings("ignore")
 # ============================================================================
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 CHAT_ID = os.environ.get("CHAT_ID")
-NAVASAN_API_KEY = os.environ.get("NAVASAN_API_KEY")
 
 HORIZONS = [1, 5, 10, 21, 63]                 # trading days
 H_LABEL = {1: "1D", 5: "1W", 10: "2W", 21: "1M", 63: "3M"}
@@ -82,7 +82,8 @@ MAX_H = 63
 
 MODELS = ["EWMA", "RV-EWMA", "GARCH-t", "GJR-GARCH-t", "HAR-RV"]
 
-YEARS_NAVASAN = 7
+YEARS_TGJU = 7
+MAX_ROWS = 2200             # keep the most recent rows only
 MAX_FIT_OBS = 1500          # fit window cap (regime-adaptive)
 MIN_TRAIN = 400
 OOS_OBS = 600               # out-of-sample evaluation span
@@ -94,10 +95,12 @@ HIST_SHOW = 150             # days of history shown in the cone panel
 PCTL_LOOKBACK = 1250        # ~5y for percentile / long-run level
 
 ASSETS = [
-    dict(key="gold18", fa="طلای ۱۸ عیار", label="Gold 18K  (Toman / gram)", short="Gold 18K",
-         source="navasan", item="18ayar", color="#B8860B", price_fmt="{:,.0f}", emoji="🟡"),
+    dict(key="gold18", fa="طلای ۱۸ عیار", label="Gold 18K  (Tehran, per gram)", short="Gold 18K",
+         source="tgju", names=["gold-18k", "geram18", "طلای ۱۸ عیار"],
+         color="#B8860B", price_fmt="{:,.0f}", emoji="🟡", unit_txt=""),
     dict(key="usd", fa="دلار آزاد تهران", label="USD / IRT  (Tehran free market)", short="USD",
-         source="navasan", item="usd_sell", color="#1F6FB5", price_fmt="{:,.0f}", emoji="💵"),
+         source="tgju", names=["dollar", "usd", "دلار"],
+         color="#1F6FB5", price_fmt="{:,.0f}", emoji="💵", unit_txt=""),
     dict(key="xau", fa="انس طلا", label="Gold  XAU / USD", short="XAU/USD",
          source="yfinance", tickers=["GC=F", "XAUUSD=X"], color="#D4A017", price_fmt="{:,.2f}", emoji="🥇"),
 ]
@@ -119,28 +122,104 @@ MODEL_MARKERS = {"EWMA": "o", "RV-EWMA": "s", "GARCH-t": "^", "GJR-GARCH-t": "D"
 # ============================================================================
 # DATA
 # ============================================================================
-def fetch_navasan(item, years=YEARS_NAVASAN):
-    if not NAVASAN_API_KEY:
-        raise RuntimeError("NAVASAN_API_KEY is not set")
-    end_ts = int(datetime.now(timezone.utc).timestamp())
-    start_ts = int((datetime.now(timezone.utc) - timedelta(days=365 * years)).timestamp())
-    r = requests.get(
-        "http://api.navasan.tech/ohlcSearch/",
-        params={"api_key": NAVASAN_API_KEY, "item": item, "start": start_ts, "end": end_ts},
-        timeout=40,
-    )
-    r.raise_for_status()
-    data = r.json()
-    records = list(data.values()) if isinstance(data, dict) else data
-    records = [x for x in records if isinstance(x, dict)]
-    if not records:
-        raise RuntimeError(f"Navasan returned no records for {item}")
-    df = pd.DataFrame(records)
-    df["timestamp"] = pd.to_numeric(df["timestamp"], errors="coerce")
-    df = df.dropna(subset=["timestamp"])
-    df["date"] = pd.to_datetime(df["timestamp"], unit="s").dt.normalize()
-    df = df.sort_values("timestamp").drop_duplicates("date", keep="last").set_index("date")
-    return df[["open", "high", "low", "close"]]
+def _tgju_columns(df):
+    """Flatten MultiIndex columns and lower-case the OHLC names."""
+    if isinstance(df.columns, pd.MultiIndex):
+        for lv in range(df.columns.nlevels):
+            vals = [str(v).strip().lower() for v in df.columns.get_level_values(lv)]
+            if "close" in vals:
+                df.columns = df.columns.get_level_values(lv)
+                break
+        else:
+            df.columns = df.columns.get_level_values(-1)
+    return df.rename(columns=lambda c: str(c).strip().lower())
+
+
+def _tgju_dates(df):
+    """Return a Gregorian DatetimeIndex whatever the library gave us
+    (Timestamp, 'YYYY-MM-DD' string, Jalali string or jdatetime object)."""
+    raw = df["date"].tolist() if "date" in df.columns else list(df.index)
+    out = []
+    for v in raw:
+        try:
+            if hasattr(v, "togregorian"):                       # jdatetime object
+                g = v.togregorian()
+                out.append(pd.Timestamp(g.date() if hasattr(g, "date") else g))
+                continue
+            if isinstance(v, str):
+                m = re.match(r"^\s*(\d{4})[/-](\d{1,2})[/-](\d{1,2})", v)
+                if m and int(m.group(1)) < 1700:                # Jalali string
+                    import jdatetime
+                    g = jdatetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3))).togregorian()
+                    out.append(pd.Timestamp(g))
+                    continue
+            out.append(pd.Timestamp(v))
+        except Exception:  # noqa: BLE001
+            out.append(pd.NaT)
+    idx = pd.DatetimeIndex(out)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    return idx.normalize()
+
+
+def fetch_tgju(names, years=YEARS_TGJU):
+    """Daily OHLC from TGJU through algotik_tse. `names` = candidate symbol
+    names tried in order. Returns (DataFrame[open,high,low,close], unit_text)."""
+    import algotik_tse as att
+    fn = getattr(att, "get_tgju_history", None) or att.get_currency
+    end = datetime.now()
+    s, e = (end - timedelta(days=int(365.25 * years))).strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+    attempts = [dict(start=s, end=e), dict(limit=3000), dict()]
+
+    best, errs = None, []
+    for nm in names:
+        for kw in attempts:
+            try:
+                d = fn(nm, date_format="gregorian", progress=False, **kw)
+            except Exception as ex:  # noqa: BLE001
+                errs.append(f"{nm!r} {list(kw)}: {type(ex).__name__}: {ex}")
+                continue
+            if d is None or len(d) == 0:
+                errs.append(f"{nm!r} {list(kw)}: empty")
+                continue
+            if best is None or len(d) > len(best[0]):
+                best = (d, nm)
+            if len(d) >= 500:
+                break
+        if best is not None and len(best[0]) >= 500:
+            break
+
+    if best is None:
+        try:                                                    # help the user find the right slug
+            cat = att.list_tgju_assets()
+            mask = cat.astype(str).apply(lambda r: r.str.contains("18|dollar|دلار|Dollar", regex=True)).any(axis=1)
+            print("TGJU catalog candidates:\n" + cat[mask].head(25).to_string(), file=sys.stderr)
+        except Exception:  # noqa: BLE001
+            pass
+        raise RuntimeError("TGJU returned no data. " + " | ".join(errs[-6:]))
+
+    df, used = best
+    unit = str(getattr(df, "attrs", {}).get("unit", "") or "")
+    print(f"  TGJU name={used!r} rows={len(df)} unit={unit!r}")
+    df = _tgju_columns(df)
+    df.index = _tgju_dates(df)
+    if "close" not in df.columns:
+        raise RuntimeError(f"no 'close' column in TGJU frame: {list(df.columns)}")
+    for c in ["open", "high", "low"]:
+        if c not in df.columns:
+            df[c] = df["close"]
+    df = df[["open", "high", "low", "close"]].apply(pd.to_numeric, errors="coerce")
+    df = df[df.index.notna()]
+    df = df[(df.index.year > 1990) & (df.index <= pd.Timestamp.today() + pd.Timedelta(days=2))]
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+
+    unit_txt = unit
+    if re.search(r"rial|ریال", unit, re.I):
+        df = df / 10.0
+        unit_txt = "Toman"
+    elif re.search(r"toman|تومان", unit, re.I):
+        unit_txt = "Toman"
+    return df.tail(MAX_ROWS), unit_txt
 
 
 def fetch_yfinance(tickers, years=10):
@@ -197,8 +276,10 @@ def load_asset_frame(asset, mock):
         seeds = {"gold18": (11, 3.0e6, 0.009, 0.0), "usd": (22, 1.2e6, 0.011, -0.03), "xau": (33, 2500.0, 0.0085, 0.04)}
         s, base, vol, asym = seeds[asset["key"]]
         return mock_ohlc(1900, s, base, vol, asym)
-    if asset["source"] == "navasan":
-        return fetch_navasan(asset["item"])
+    if asset["source"] == "tgju":
+        df, unit_txt = fetch_tgju(asset["names"])
+        asset["unit_txt"] = unit_txt
+        return df
     return fetch_yfinance(asset["tickers"])
 
 
@@ -619,7 +700,8 @@ def header_panel(ax, R):
     ax.add_patch(FancyBboxPatch((0.0, 0.0), 0.012, 1.0, boxstyle="square,pad=0", fc=a["color"], ec="none",
                                 transform=ax.transAxes))
     ax.text(0.04, 0.86, a["label"], fontsize=14.5, fontweight="bold", color=INK, va="center")
-    ax.text(0.04, 0.70, f"Last {a['price_fmt'].format(R['price'])}   |   data to {R['last_date'].date()}",
+    unit = f" {a['unit_txt']}" if a.get("unit_txt") else ""
+    ax.text(0.04, 0.70, f"Last {a['price_fmt'].format(R['price'])}{unit}   |   data to {R['last_date'].date()}",
             fontsize=9.5, color=MUTED, va="center")
 
     ax.text(0.04, 0.38, f"{R['ens21']:.1f}%", fontsize=34, fontweight="bold", color=a["color"], va="center")
