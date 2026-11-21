@@ -1,0 +1,29 @@
+name: Gold Fixed Income Ratio Agent to Telegram
+
+on:
+  schedule:
+    - cron: "23 4 * * *"  # هر روز 07:53 صبح تهران (UTC+3:30) = 04:23 UTC
+  workflow_dispatch: {}
+
+jobs:
+  send-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run script
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          TGJU_AYAR_SLUG: ${{ vars.TGJU_AYAR_SLUG }}
+          TGJU_KARA_SLUG: ${{ vars.TGJU_KARA_SLUG }}
+        run: python gold_fixed_income_agent.py
