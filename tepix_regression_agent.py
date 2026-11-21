@@ -10,7 +10,7 @@ Data     : TGJU (api.tgju.org summary-table-data = the same table shown on
            tgju.org/profile/<slug>/history). Fallback: algotik_tse.get_currency.
 Model    : ln(Close_monthly) = a + b * t   (t = months, closure/war gaps removed)
 Bands    : Trend * exp(k * sigma),  k = -3..+3
-Output   : ONE chart image (PNG) + short Persian caption + a details message
+Output   : ONE chart image (PNG: chart + Z-score + SD targets) + short Persian caption with signal
            -> Telegram. (No channel handle at the end of messages.)
 
 ENV:
@@ -199,6 +199,19 @@ def zone_text(z):
     return f"+{k} to +{k + 1} SD" if z > 0 else f"-{k} to -{k + 1} SD"
 
 
+def signal_from_z(z):
+    """Buy/sell signal from the Z-score (distance from log-linear trend in SD)."""
+    if z <= -2:
+        return "سیگنال خرید قوی", "STRONG BUY", C1
+    if z <= -1:
+        return "سیگنال خرید", "BUY", C1
+    if z < 1:
+        return "خنثی (نگه‌داری)", "NEUTRAL", "#8a8470"
+    if z < 2:
+        return "سیگنال فروش", "SELL", C2
+    return "سیگنال فروش قوی", "STRONG SELL", C3
+
+
 def analyse(daily):
     gaps = detect_gaps(daily.index)
     monthly = to_monthly(daily)
@@ -217,7 +230,7 @@ def analyse(daily):
         current=current, trend=trend_now, r2=float(r2), monthly_g=monthly_g,
         annual_g=float((1 + monthly_g) ** 12 - 1), sigma=float(sigma), n=len(monthly),
         distance=current / trend_now - 1, z=z, zone=zone_text(z),
-        last_date=last_date, gaps=gaps,
+        last_date=last_date, gaps=gaps, signal=signal_from_z(z),
         targets={k: trend_now * float(np.exp(k * sigma)) for k in (1, 2, 3, -1, -2, -3)},
     )
     proj = []
@@ -236,8 +249,8 @@ def build_chart(R, path=OUT_PNG):
     grid = pd.date_range(m.index[0], m.index[-1] + pd.DateOffset(months=FORECAST_MONTHS), freq="MS")
     trend = np.exp(a + b * ax_t.months(grid))
 
-    fig, (a1, a2) = plt.subplots(2, 1, figsize=(13, 9.5), facecolor=BG,
-                                 gridspec_kw={"height_ratios": [3.2, 1.2], "hspace": 0.28})
+    fig, (a1, a2, a3) = plt.subplots(3, 1, figsize=(13, 12.5), facecolor=BG,
+                                     gridspec_kw={"height_ratios": [3.2, 1.2, 1.5], "hspace": 0.3})
     for a_ in (a1, a2):
         a_.set_facecolor(PANEL)
         a_.grid(True, color=GRID, linewidth=0.8)
@@ -266,6 +279,10 @@ def build_chart(R, path=OUT_PNG):
     a1.set_title(f"SAINVEST_  |  TEPIX LONG-TERM LOG-LINEAR REGRESSION   "
                  f"(Z = {S['z']:+.2f},  {S['zone']})", color=INK, fontsize=14,
                  fontweight="bold", pad=12)
+    sig_en, sig_col = S["signal"][1], S["signal"][2]
+    a1.text(0.99, 0.04, f"SIGNAL: {sig_en}", transform=a1.transAxes, ha="right", va="bottom",
+            fontsize=13, fontweight="bold", color="white",
+            bbox=dict(boxstyle="round,pad=0.4", fc=sig_col, ec="none"))
     a1.legend(loc="upper left", ncol=3, fontsize=8.5, framealpha=0.9)
 
     z = R["z_series"]
@@ -277,6 +294,25 @@ def build_chart(R, path=OUT_PNG):
     a2.axhline(0, color=INK, lw=1.3, ls="--")
     a2.set_ylabel("Z-Score (SD)", color=INK)
     a2.set_title("Detrended Z-Score (monthly)", color=INK, fontsize=11)
+
+    # SD targets table
+    a3.axis("off")
+    a3.set_title("SD Targets", color=INK, fontsize=11)
+    rows = []
+    for k in (3, 2, 1, 0, -1, -2, -3):
+        lvl = S["trend"] if k == 0 else S["targets"][k]
+        name = "Trend" if k == 0 else f"{k:+d} SD"
+        rows.append([name, f"{lvl:,.0f}", f"{(lvl / S['current'] - 1) * 100:+.1f}%"])
+    tb = a3.table(cellText=rows, colLabels=["Level", "Price", "vs Current"],
+                  cellLoc="center", loc="center", colWidths=[0.2, 0.3, 0.25])
+    tb.auto_set_font_size(False)
+    tb.set_fontsize(10.5)
+    tb.scale(1, 1.35)
+    for (r, c), cell in tb.get_celld().items():
+        cell.set_edgecolor("#00000022")
+        cell.set_facecolor("#efe9d8" if r == 0 else PANEL)
+        if r > 0 and rows[r - 1][0] == "Trend":
+            cell.set_text_props(fontweight="bold")
 
     fig.savefig(path, dpi=140, bbox_inches="tight", facecolor=BG)
     plt.close(fig)
@@ -300,43 +336,15 @@ def build_caption(R, slug):
         f"شاخص: <b>{fmt(S['current'])}</b> | خط روند: {fmt(S['trend'])}\n"
         f"{pct(abs(S['distance']), 1)} {pos} از روند | Z-Score: <b>{S['z']:+.2f}</b>\n"
         f"محدوده: {S['zone']}\n"
-        f"رشد سالانه روند: {pct(S['annual_g'], 1)}"
+        f"رشد سالانه روند: {pct(S['annual_g'], 1)}\n"
+        f"🎯 <b>{S['signal'][0]}</b>"
+        + stale_note(S)
     )
 
 
-def build_details(R, slug):
-    S, proj, t = R["stats"], R["proj"], R["stats"]["targets"]
-    now = datetime.now(TZ_TEHRAN)
-    age = (pd.Timestamp(now.date()) - S["last_date"]).days
-    L = [
-        "<b>جزئیات تحلیل رگرسیون شاخص کل</b>",
-        f"آخرین داده: {S['last_date']:%Y-%m-%d} | منبع: TGJU ({slug})",
-    ]
-    if age > STALE_DAYS:
-        L.append(f"⚠️ آخرین داده {age} روز قدیمی است؛ ممکن است منبع به‌روز نشده باشد.")
-    L += [
-        "",
-        "<b>کیفیت مدل</b>",
-        f"R² = {S['r2']:.4f} | σ باقیمانده (لگاریتمی) = {S['sigma']:.4f} | تعداد ماه‌ها = {S['n']}",
-        f"رشد ماهانه روند: {pct(S['monthly_g'])} | رشد سالانه: {pct(S['annual_g'])}",
-        "",
-        "<b>سطوح انحراف معیار (امروز)</b>",
-    ]
-    for k in (3, 2, 1, -1, -2, -3):
-        L.append(f"{k:+d} SD: {fmt(t[k])} ({pct(t[k] / S['current'] - 1, 1, True)})")
-    L += ["", "<b>پروجکشن کانال</b>"]
-    for p in proj:
-        lab = "اکنون" if p["h"] == 0 else f"{p['h']} ماه بعد"
-        L.append(f"{lab}: روند {fmt(p['trend'])} | -1SD {fmt(p['sd-1'])} | +1SD {fmt(p['sd1'])} | +2SD {fmt(p['sd2'])}")
-    gaps = "، ".join(f"{a:%Y-%m-%d}→{b:%Y-%m-%d}" for a, b in S["gaps"]) or "—"
-    L += [
-        "",
-        f"بازه‌های توقف حذف‌شده از محور زمان (War Gap: Adjusted): {gaps}",
-        "",
-        "روش: رگرسیون خطی روی لگاریتم قیمت پایانی ماهانه؛ سطوح SD = Trend × exp(k·σ).",
-        "⚠️ تحلیل آماری است و توصیه سرمایه‌گذاری نیست.",
-    ]
-    return "\n".join(L)
+def stale_note(S):
+    age = (pd.Timestamp(datetime.now(TZ_TEHRAN).date()) - S["last_date"]).days
+    return f"\n⚠️ آخرین داده {age} روز قدیمی است." if age > STALE_DAYS else ""
 
 
 def tg_photo(path, caption):
@@ -379,7 +387,6 @@ def main():
 
     png = build_chart(R)
     tg_photo(png, build_caption(R, slug))
-    tg_text(build_details(R, slug))
     print("Sent to Telegram successfully.")
 
 
