@@ -199,17 +199,223 @@ def zone_text(z):
     return f"+{k} to +{k + 1} SD" if z > 0 else f"-{k} to -{k + 1} SD"
 
 
-def signal_from_z(z):
-    """Buy/sell signal from the Z-score (distance from log-linear trend in SD)."""
-    if z <= -2:
-        return "سیگنال خرید قوی", "STRONG BUY", C1
-    if z <= -1:
-        return "سیگنال خرید", "BUY", C1
-    if z < 1:
-        return "خنثی (نگه‌داری)", "NEUTRAL", "#8a8470"
-    if z < 2:
-        return "سیگنال فروش", "SELL", C2
-    return "سیگنال فروش قوی", "STRONG SELL", C3
+# ============================== ROBUST (Robust.mq5) =========================
+def robust(df, period_seconds=86400):
+    """
+    Line-by-line port of Robust.mq5 (full recalculation path).
+    MQL arrays are 'series' (index 0 = NEWEST bar) -> we keep the same indexing
+    internally and flip back to chronological order at the end.
+    Buffers: a0/a1 = plot1 (value / color idx), a2 = plot2 (mid line),
+             a4/a5 = plot3 (value / color idx); color idx 0 = DeepSkyBlue, 1 = Tomato.
+    """
+    N = len(df)
+    if N <= 14:
+        raise ValueError("Robust needs more than 14 bars")
+    h = df["High"].values[::-1].astype(float)
+    l = df["Low"].values[::-1].astype(float)
+    c = df["Close"].values[::-1].astype(float)
+    t = ((df.index - pd.Timestamp("1970-01-01")) // pd.Timedelta(seconds=1)).values[::-1]
+    nan = np.nan
+
+    # ---- adaptive (Kaufman-style) averages a7 / a8 -------------------------
+    a7 = np.full(N, nan)
+    a8 = np.full(N, nan)
+    a7[N - 8] = c[N - 8]
+    a8[N - 8] = c[N - 8]
+    for i in range(N - 9, -1, -1):
+        v = 0.0
+        for j in range(8):
+            v += abs(c[i + j] - c[i + j + 1])
+        r = abs(c[i] - c[i + 8]) / v if v != 0.0 else 0.0
+        k = r * 0.5333333333333333 + 0.1333333333333333
+        a7[i] = c[i] * k * k + a7[i + 1] * (1.0 - k * k)
+        k = r * 0.2 + 0.1333333333333333
+        a8[i] = c[i] * k * k + a8[i + 1] * (1.0 - k * k)
+
+    # ---- true-range moving averages a10 (14) / a11 (200) -------------------
+    def tr(i):
+        return max(h[i], c[i + 1]) - min(l[i], c[i + 1])
+
+    def tr_ma(period):
+        out = np.full(N, nan)
+        s = N - period - 1
+        u = 0.0
+        for i in range(N - 2, s - 1, -1):
+            u += tr(i)
+        out[s] = u / period
+        for i in range(s - 1, -1, -1):
+            out[i] = out[i + 1] + (tr(i) - tr(i + period)) / period
+        return out
+
+    a10 = tr_ma(14)
+    a11 = tr_ma(200) if N > 200 else np.full(N, nan)
+
+    def x0(i):
+        if not np.isnan(a11[i]):
+            return a11[i]
+        if not np.isnan(a10[i]):
+            return a10[i]
+        return 0.0
+
+    # ---- bands a6 / a9 ------------------------------------------------------
+    L = N - 15
+    a6 = np.zeros(N)
+    a9 = np.zeros(N)
+    for i in range(L, -1, -1):
+        a6[i] = max(a7[i], a8[i]) + x0(i)
+        a9[i] = min(a7[i], a8[i]) - x0(i)
+
+    # ---- state machine ------------------------------------------------------
+    a0 = np.full(N, nan)
+    a2 = np.full(N, nan)
+    a4 = np.full(N, nan)
+    a1 = np.zeros(N)
+    a5 = np.zeros(N)
+    state = np.zeros(N, dtype=int)        # 0 none, 61 bullish, 173 bearish
+    q0, t0 = 0, 0
+    events = []                           # (trigger series-index j, 'BUY'/'SELL')
+
+    for i in range(L, -1, -1):
+        j = i + 1
+        if q0 == 61:
+            if c[j] < a4[j] - x0(j) * 0.1:                       # -> bearish
+                a0[i] = a6[i]
+                a2[i] = max(a7[i], a8[i])
+                a4[i] = min(a7[i], a8[i])
+                a2[i] = (a2[i] + a4[i]) / 2.0
+                a1[j] = 1.0
+                a5[j] = 0.0
+                a1[i] = 1.0
+                a5[i] = 0.0
+                q0 = 173
+                t0 = t[j]
+                events.append((j, "SELL"))
+            else:                                                 # stay bullish
+                a0[i] = max(a7[i], a8[i])
+                a2[i] = min(a7[i], a8[i])
+                a4[i] = max(a4[j], a9[i]) if (t[i] - t0 > period_seconds) else a9[i]
+                a2[i] = (a2[i] + a0[i]) / 2.0
+                a1[i] = 0.0
+                a5[i] = 1.0
+        elif q0 == 173:
+            if c[j] > a0[j] + x0(j) * 0.1:                       # -> bullish
+                a0[i] = max(a7[i], a8[i])
+                a2[i] = min(a7[i], a8[i])
+                a4[i] = a9[i]
+                a2[i] = (a2[i] + a0[i]) / 2.0
+                a1[j] = 0.0
+                a5[j] = 1.0
+                a1[i] = 0.0
+                a5[i] = 1.0
+                q0 = 61
+                t0 = t[j]
+                events.append((j, "BUY"))
+            else:                                                 # stay bearish
+                a0[i] = min(a0[j], a6[i]) if (t[i] - t0 > period_seconds) else a6[i]
+                a2[i] = max(a7[i], a8[i])
+                a4[i] = min(a7[i], a8[i])
+                a2[i] = (a2[i] + a4[i]) / 2.0
+                a1[i] = 1.0
+                a5[i] = 0.0
+        else:                                                     # q0 == 0 (start)
+            if c[j] > a6[j] + x0(j) * 0.1:
+                a0[i] = max(a7[i], a8[i])
+                a2[i] = min(a7[i], a8[i])
+                a4[i] = a9[i]
+                a2[i] = (a2[i] + a0[i]) / 2.0
+                a1[i] = 0.0
+                a5[i] = 1.0
+                q0 = 61
+                t0 = t[j]
+                events.append((j, "BUY"))
+            elif c[j] < a9[j] - x0(j) * 0.1:
+                a0[i] = a6[i]
+                a2[i] = max(a7[i], a8[i])
+                a4[i] = min(a7[i], a8[i])
+                a2[i] = (a2[i] + a4[i]) / 2.0
+                a1[i] = 1.0
+                a5[i] = 0.0
+                q0 = 173
+                t0 = t[j]
+                events.append((j, "SELL"))
+        state[i] = q0
+
+    rev = lambda a: a[::-1]
+    out = pd.DataFrame({
+        "line1": rev(a0), "col1": rev(a1),        # plot 1
+        "mid": rev(a2),                           # plot 2 (yellow)
+        "line3": rev(a4), "col3": rev(a5),        # plot 3
+        "band_hi": rev(a6), "band_lo": rev(a9),
+        "ma_fast": rev(a7), "ma_slow": rev(a8),
+        "atr14": rev(a10), "atr200": rev(a11), "state": rev(state),
+    }, index=df.index)
+    ev = [(df.index[N - 1 - j], d, float(df["Close"].iloc[N - 1 - j])) for j, d in events]
+    return out, ev
+
+
+# ============================== SWING (Swing.mq5) ===========================
+def swing(df, last_bar_closed=True):
+    """Port of Swing.mq5: Wilder RSI(14) smoothed by an adaptive (efficiency-ratio) filter."""
+    c = df["Close"].values.astype(float)
+    N = len(c)
+    if N < 21:
+        raise ValueError("Swing needs at least 21 bars")
+    b0 = np.full(N, np.nan)
+    b1 = np.ones(N)
+    b2 = np.zeros(N)
+    b3 = np.zeros(N)
+    b4 = np.zeros(N)
+
+    def rsi(i):
+        if b4[i] != 0.0:
+            return 100.0 - 100.0 / (1.0 + b3[i] / b4[i])
+        return 100.0 if b3[i] != 0.0 else 50.0
+
+    x = y = 0.0
+    for i in range(1, 15):
+        d = c[i] - c[i - 1]
+        if d > 0.0:
+            x += d
+        else:
+            y -= d
+    b3[14], b4[14] = x / 14.0, y / 14.0
+    b2[14] = rsi(14)
+    for i in range(15, N):
+        d = c[i] - c[i - 1]
+        b3[i] = (b3[i - 1] * 13.0 + (d if d > 0.0 else 0.0)) / 14.0
+        b4[i] = (b4[i - 1] * 13.0 + (-d if d < 0.0 else 0.0)) / 14.0
+        b2[i] = rsi(i)
+
+    b0[16] = b2[16]
+    for i in range(17, N):
+        n = abs(b2[i] - b2[i - 1]) + abs(b2[i - 1] - b2[i - 2]) + abs(b2[i - 2] - b2[i - 3])
+        e = abs(b2[i] - b2[i - 3]) / n if n != 0.0 else 0.0
+        k = e * 0.7777777777777778 + 0.2222222222222222
+        b0[i] = b0[i - 1] + k * k * (b2[i] - b0[i - 1])
+        b1[i] = 1.0
+    b1[N - 1] = 1.0 if last_bar_closed else 0.0     # color idx: 0 = yellow, 1 = coral
+    return pd.DataFrame({"swing": b0, "color": b1, "rsi": b2}, index=df.index)
+
+
+def build_signal(df):
+    """Signal logic taken from the original report: Robust (state machine) + Swing (RSI filter)."""
+    rb, ev = robust(df, 86400)
+    sw = swing(df, True)
+    st = int(rb["state"].iloc[-1])
+    bull = st == 61
+    stop = float(rb["line3"].iloc[-1] if bull else rb["line1"].iloc[-1]) if st else float("nan")
+    sw_last = float(sw["swing"].iloc[-1])
+    sw_txt = "بالای ۶۰ (قدرت صعودی)" if sw_last > 60 else ("زیر ۴۰ (ضعف/نزولی)" if sw_last < 40
+                                                          else "بین ۴۰ تا ۶۰ (خنثی)")
+    last_ev = ev[-1] if ev else None
+    if bull:
+        fa, en, col = "وضعیت Robust: صعودی (خرید)", "BUY (Robust bullish)", C1
+    elif st:
+        fa, en, col = "وضعیت Robust: نزولی (فروش)", "SELL (Robust bearish)", C3
+    else:
+        fa, en, col = "وضعیت Robust: بدون سیگنال", "NO SIGNAL", "#8a8470"
+    return dict(fa=fa, en=en, color=col, stop=stop, swing=sw_last, swing_txt=sw_txt,
+                last_event=last_ev, events=ev, bull=bull)
 
 
 def analyse(daily):
@@ -230,7 +436,7 @@ def analyse(daily):
         current=current, trend=trend_now, r2=float(r2), monthly_g=monthly_g,
         annual_g=float((1 + monthly_g) ** 12 - 1), sigma=float(sigma), n=len(monthly),
         distance=current / trend_now - 1, z=z, zone=zone_text(z),
-        last_date=last_date, gaps=gaps, signal=signal_from_z(z),
+        last_date=last_date, gaps=gaps,
         targets={k: trend_now * float(np.exp(k * sigma)) for k in (1, 2, 3, -1, -2, -3)},
     )
     proj = []
@@ -279,8 +485,18 @@ def build_chart(R, path=OUT_PNG):
     a1.set_title(f"SAINVEST_  |  TEPIX LONG-TERM LOG-LINEAR REGRESSION   "
                  f"(Z = {S['z']:+.2f},  {S['zone']})", color=INK, fontsize=14,
                  fontweight="bold", pad=12)
-    sig_en, sig_col = S["signal"][1], S["signal"][2]
-    a1.text(0.99, 0.04, f"SIGNAL: {sig_en}", transform=a1.transAxes, ha="right", va="bottom",
+    sg = R["signal"]
+    sig_en, sig_col = sg["en"], sg["color"]
+    since = f" since {sg['last_event'][0]:%Y-%m-%d}" if sg["last_event"] else ""
+    cut = d.index[max(0, len(d) - 750)]
+    for dt, kind, px in sg["events"]:
+        if dt < cut:
+            continue
+        if kind == "BUY":
+            a1.scatter([dt], [px * 0.97], marker="^", s=55, color=UP, edgecolor=INK, linewidth=0.6, zorder=6)
+        else:
+            a1.scatter([dt], [px * 1.03], marker="v", s=55, color=DOWN, edgecolor=INK, linewidth=0.6, zorder=6)
+    a1.text(0.99, 0.04, f"SIGNAL: {sig_en}{since}  |  Swing {sg['swing']:.1f}", transform=a1.transAxes, ha="right", va="bottom",
             fontsize=13, fontweight="bold", color="white",
             bbox=dict(boxstyle="round,pad=0.4", fc=sig_col, ec="none"))
     a1.legend(loc="upper left", ncol=3, fontsize=8.5, framealpha=0.9)
@@ -329,7 +545,7 @@ def pct(v, d=2, sign=False):
 
 
 def build_caption(R, slug):
-    S = R["stats"]
+    S, sg = R["stats"], R["signal"]
     pos = "بالاتر" if S["distance"] >= 0 else "پایین‌تر"
     return (
         "📊 <b>رگرسیون بلندمدت شاخص کل (TEPIX)</b>\n"
@@ -337,7 +553,10 @@ def build_caption(R, slug):
         f"{pct(abs(S['distance']), 1)} {pos} از روند | Z-Score: <b>{S['z']:+.2f}</b>\n"
         f"محدوده: {S['zone']}\n"
         f"رشد سالانه روند: {pct(S['annual_g'], 1)}\n"
-        f"🎯 <b>{S['signal'][0]}</b>"
+        f"🎯 <b>{sg['fa']}</b>"
+        + (f" (از {sg['last_event'][0]:%Y-%m-%d})" if sg["last_event"] else "") + "\n"
+        + (f"{'حد پایین' if sg['bull'] else 'حد بالای'} متحرک: {fmt(sg['stop'])} | " if sg["stop"] == sg["stop"] else "")
+        + f"Swing: {sg['swing']:.1f} — {sg['swing_txt']}"
         + stale_note(S)
     )
 
@@ -382,6 +601,7 @@ def main():
         sys.exit(1)
 
     R = analyse(daily)
+    R["signal"] = build_signal(daily)
     S = R["stats"]
     print(f"months={S['n']} R2={S['r2']:.4f} sigma={S['sigma']:.4f} z={S['z']:+.3f} zone={S['zone']}")
 
