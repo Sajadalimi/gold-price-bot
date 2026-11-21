@@ -153,6 +153,24 @@ def fetch_finpy(name):
     return _df_to_close(df)
 
 
+SOURCE_TIMEOUT = 60      # seconds per source: tsetmc-based libs can hang on GitHub IPs
+
+
+def _with_timeout(fn, seconds=SOURCE_TIMEOUT):
+    import signal
+
+    def _raise(*_):
+        raise TimeoutError(f"no response within {seconds}s")
+
+    old = signal.signal(signal.SIGALRM, _raise)
+    signal.alarm(seconds)
+    try:
+        return fn()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+
+
 def fetch_close(label, name, slugs, ins_code=None):
     errors, tries = [], []
     tries += [(f"tgju:{s}", (lambda s=s: fetch_tgju(s))) for s in slugs]
@@ -160,7 +178,8 @@ def fetch_close(label, name, slugs, ins_code=None):
               ("finpy_tse", lambda: fetch_finpy(name))]
     for src, fn in tries:
         try:
-            s = fn()
+            print(f"{label}: trying {src} ...", flush=True)
+            s = _with_timeout(fn)
             s = s[s.index >= START_DATE]
             if len(s) >= MIN_ROWS:
                 print(f"{label}: OK via {src} ({len(s)} rows, {s.index[0]:%Y-%m-%d} -> {s.index[-1]:%Y-%m-%d})")
@@ -168,6 +187,7 @@ def fetch_close(label, name, slugs, ins_code=None):
             errors.append(f"{label}/{src}: only {len(s)} rows")
         except Exception as e:  # noqa: BLE001
             errors.append(f"{label}/{src}: {type(e).__name__}: {str(e)[:100]}")
+            print(errors[-1], flush=True)
     raise RuntimeError("\n".join(errors))
 
 
