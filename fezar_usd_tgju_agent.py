@@ -60,34 +60,101 @@ log = logging.getLogger("fezar_usd")
 # ----------------------------------------------------------------------------
 # DATA (TGJU)
 # ----------------------------------------------------------------------------
-def fetch_tgju(slugs):
+def _flatten_assets(obj):
+    """Turn whatever list_tgju_assets() returns into [(row_text, [candidate_slugs])]."""
+    rows = []
+    try:
+        if isinstance(obj, pd.DataFrame):
+            for idx, r in obj.iterrows():
+                cells = [str(idx)] + [str(v) for v in r.values]
+                rows.append(cells)
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                cells = [str(k)]
+                if isinstance(v, dict):
+                    cells += [str(x) for x in v.values()]
+                elif isinstance(v, (list, tuple)):
+                    cells += [str(x) for x in v]
+                else:
+                    cells.append(str(v))
+                rows.append(cells)
+        elif isinstance(obj, (list, tuple, set)):
+            for it in obj:
+                if isinstance(it, dict):
+                    rows.append([str(x) for x in it.values()])
+                elif isinstance(it, (list, tuple)):
+                    rows.append([str(x) for x in it])
+                else:
+                    rows.append([str(it)])
+    except Exception:  # noqa: BLE001
+        pass
+    out = []
+    for cells in rows:
+        text = " ".join(cells).lower()
+        slugs = [c.strip() for c in cells if c.strip() and " " not in c.strip() and c.strip().isascii()]
+        out.append((text, slugs))
+    return out
+
+
+def _try_slug(att, slug):
+    df = att.get_currency(name=slug, limit=LOOKBACK_DAYS, date_format="gregorian",
+                          ascending=True, progress=False).copy()
+    if df is None or df.empty or "Close" not in df.columns:
+        raise ValueError("empty")
+    s = pd.to_numeric(df["Close"], errors="coerce")
+    s.index = pd.to_datetime(df.index).normalize()
+    s = s[~s.index.duplicated(keep="last")].dropna()
+    s = s[s > 0].sort_index()
+    if len(s) < 20:
+        raise ValueError(f"only {len(s)} rows")
+    return s
+
+
+def fetch_tgju(slugs, keywords=()):
+    """Try the configured slugs; if TGJU rejects them, auto-discover via list_tgju_assets()."""
     import algotik_tse as att
 
     tried = []
     for slug in [s.strip() for s in slugs if s.strip()]:
         try:
-            df = att.get_currency(name=slug, limit=LOOKBACK_DAYS, date_format="gregorian",
-                                  ascending=True, progress=False).copy()
-            if df is None or df.empty or "Close" not in df.columns:
-                tried.append(f"{slug}: empty")
-                continue
-            s = pd.to_numeric(df["Close"], errors="coerce")
-            s.index = pd.to_datetime(df.index).normalize()
-            s = s[~s.index.duplicated(keep="last")].dropna()
-            s = s[s > 0].sort_index()
-            if len(s) < 20:
-                tried.append(f"{slug}: only {len(s)} rows")
-                continue
+            s = _try_slug(att, slug)
             log.info("TGJU %s -> %d rows (%s .. %s)", slug, len(s), s.index[0].date(), s.index[-1].date())
             return s, slug
         except Exception as e:  # noqa: BLE001
-            tried.append(f"{slug}: {type(e).__name__} {e}")
-    raise RuntimeError("TGJU fetch failed -> " + " | ".join(tried))
+            tried.append(f"{slug}: {type(e).__name__} {str(e)[:80]}")
+
+    # auto-discovery
+    matches = []
+    try:
+        rows = _flatten_assets(att.list_tgju_assets())
+        kws = [k.lower() for k in keywords]
+        for text, cand in rows:
+            if any(k in text for k in kws):
+                matches.append((text, cand))
+    except Exception as e:  # noqa: BLE001
+        tried.append(f"list_tgju_assets: {type(e).__name__} {str(e)[:80]}")
+
+    seen = set(s.strip() for s in slugs)
+    for text, cand in matches:
+        for slug in cand:
+            if slug in seen:
+                continue
+            seen.add(slug)
+            try:
+                s = _try_slug(att, slug)
+                log.info("TGJU auto-discovered %s -> %d rows", slug, len(s))
+                return s, slug
+            except Exception as e:  # noqa: BLE001
+                tried.append(f"{slug}: {type(e).__name__} {str(e)[:60]}")
+
+    hint = " || assets matching keywords: " + "; ".join(t[:70] for t, _ in matches[:8]) if matches else \
+        " || no asset in list_tgju_assets() matched " + str(list(keywords))
+    raise RuntimeError("TGJU fetch failed -> " + " | ".join(tried[:6]) + hint)
 
 
 def load_data():
-    fez, fslug = fetch_tgju(GOLD_SLUGS)
-    usd, uslug = fetch_tgju(USD_SLUGS)
+    fez, fslug = fetch_tgju(GOLD_SLUGS, ("ayar", "عیار"))
+    usd, uslug = fetch_tgju(USD_SLUGS, ("dollar", "usd", "دلار"))
     df = pd.concat([fez.rename("fezar"), usd.rename("usd")], axis=1, join="inner").dropna()
     if len(df) < MIN_OBS:
         raise RuntimeError(f"Joint history too short: {len(df)} rows (need {MIN_OBS})")
