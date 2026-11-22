@@ -211,7 +211,7 @@ def make_chart(df, a, path=CHART_FILE):
                  lw=lw, ls="-" if d == deg else "--",
                  label=f"Poly{d}" + (" (selected, BIC)" if d == deg else ""))
     ax1.scatter([cur["usd"]], [cur["fezar"]], s=130, color="#27ae60", edgecolor="black", zorder=6,
-                label="Current عیار")
+                label="Current Ayar")
     ax1.scatter([cur["usd"]], [cur["fair"]], s=110, marker="s", color="orange", edgecolor="black",
                 zorder=6, label="Fair value")
     ax1.set_title(f"Ayar vs USD — Polynomial Regression (degree {deg})", fontsize=14, fontweight="bold")
