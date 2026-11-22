@@ -198,36 +198,74 @@ def fetch_tgju(slugs, keywords=(), prefer=(), exclude=(), fallback=None):
     raise RuntimeError("TGJU fetch failed -> " + " | ".join(tried[:6]) + hint)
 
 
+def _parse_dates(values):
+    """Gregorian or Jalali (str 'YYYY/MM/DD', 'YYYY-MM-DD', int YYYYMMDD, date) -> DatetimeIndex."""
+    import jdatetime
+
+    out = []
+    for v in values:
+        try:
+            if hasattr(v, "year") and hasattr(v, "month"):
+                y, m, d = v.year, v.month, v.day
+            else:
+                txt = str(v).strip().replace("/", "-")[:10]
+                if txt.isdigit() and len(txt) == 8:
+                    y, m, d = int(txt[:4]), int(txt[4:6]), int(txt[6:8])
+                else:
+                    y, m, d = (int(p) for p in txt.split("-")[:3])
+            if y < 1700:
+                g = jdatetime.date(y, m, d).togregorian()
+                out.append(pd.Timestamp(g.year, g.month, g.day))
+            else:
+                out.append(pd.Timestamp(y, m, d))
+        except Exception:  # noqa: BLE001
+            out.append(pd.NaT)
+    return pd.DatetimeIndex(out)
+
+
 def fetch_oxtapus(symbol):
-    """Daily closing prices of a TSETMC symbol (fund/stock) via the oxtapus library."""
+    """Daily closing prices of a TSETMC symbol (fund/stock) via the oxtapus library (>=1.2: ox.tsetmc.*)."""
     import oxtapus as ox
+    import jdatetime
     from datetime import timedelta
+
+    fn = None
+    ns = getattr(ox, "tsetmc", None)
+    if ns is not None and hasattr(ns, "daily_prices"):
+        fn = ns.daily_prices
+    elif hasattr(ox, "daily_prices"):          # oxtapus 1.0 / 1.1
+        fn = ox.daily_prices
+    if fn is None:
+        raise AttributeError(f"oxtapus {getattr(ox, '__version__', '?')} has no tsetmc.daily_prices")
 
     end = datetime.now(TEHRAN).date()
     start = end - timedelta(days=LOOKBACK_DAYS)
-    res = ox.daily_prices(symbols=[symbol], start=start.isoformat(), end=end.isoformat(), progress=False)
+    j = lambda d: jdatetime.date.fromgregorian(date=d).strftime("%Y/%m/%d")  # noqa: E731
+    res, err = None, None
+    for s_, e_ in ((j(start), j(end)), (start.isoformat(), end.isoformat())):
+        try:
+            res = fn([symbol], start=s_, end=e_, progress=False)
+            break
+        except Exception as e:  # noqa: BLE001
+            err = e
+    if res is None:
+        raise err
     if hasattr(res, "data") and not hasattr(res, "to_dict"):   # FetchResult-like
         res = res.data
-    d = res.to_dict(as_series=False)
-    df = pd.DataFrame(d)
+    df = pd.DataFrame(res.to_dict(as_series=False))
     if df.empty:
         raise ValueError("oxtapus returned no rows")
     cols = {str(c).lower(): c for c in df.columns}
     ccol = next((cols[k] for k in ("close_price", "final_price", "last_price", "close") if k in cols), None)
-    dcol = next((cols[k] for k in ("trading_date", "date", "j_date") if k in cols), None)
+    dcol = next((cols[k] for k in ("trading_date", "date", "j_date", "jalali_date") if k in cols), None)
     if ccol is None or dcol is None:
         raise ValueError(f"unexpected oxtapus columns: {list(df.columns)}")
     if "symbol" in cols:
-        df = df[df[cols["symbol"]].astype(str).str.replace("ي", "ی").str.replace("ك", "ک") == symbol]
-    dates = df[dcol]
-    if pd.api.types.is_integer_dtype(dates):
-        dates = pd.to_datetime(dates.astype(str), format="%Y%m%d", errors="coerce")
-    else:
-        dates = pd.to_datetime(dates, errors="coerce")
-    s = pd.Series(pd.to_numeric(df[ccol], errors="coerce").values, index=dates).dropna()
+        norm = df[cols["symbol"]].astype(str).str.replace("ي", "ی").str.replace("ك", "ک")
+        if (norm == symbol).any():
+            df = df[norm == symbol]
+    s = pd.Series(pd.to_numeric(df[ccol], errors="coerce").values, index=_parse_dates(df[dcol])).dropna()
     s = s[~s.index.isna()]
-    if len(s) and s.index.min().year < 1700:
-        raise ValueError("oxtapus dates look Jalali; need Gregorian")
     s.index = pd.DatetimeIndex(s.index).normalize()
     s = s[~s.index.duplicated(keep="last")]
     s = s[s > 0].sort_index()
