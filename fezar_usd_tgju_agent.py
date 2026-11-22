@@ -50,6 +50,8 @@ HORIZONS = [5, 10, 20]
 ANALOG_Z_TOL = 0.5
 MIN_ANALOGS = 10
 
+GOLD_PREFER = ("fund", "etf", "صندوق", "ime", "mofid", "مفید")
+GOLD_EXCLUDE = ("18", "24k", "gram", "گرم", "سکه", "coin", "sekeh", "seke", "geram", "ons", "انس", "mesghal", "مثقال")
 GOLD_SLUGS = os.getenv("GOLD_SLUGS", "ime_fund_ayar").split(",")
 USD_SLUGS = os.getenv("USD_SLUGS", "dollar").split(",")
 
@@ -110,7 +112,7 @@ def _try_slug(att, slug):
     return s
 
 
-def fetch_tgju(slugs, keywords=()):
+def fetch_tgju(slugs, keywords=(), prefer=(), exclude=()):
     """Try the configured slugs; if TGJU rejects them, auto-discover via list_tgju_assets()."""
     import algotik_tse as att
 
@@ -128,9 +130,14 @@ def fetch_tgju(slugs, keywords=()):
     try:
         rows = _flatten_assets(att.list_tgju_assets())
         kws = [k.lower() for k in keywords]
+        pref = [k.lower() for k in prefer]
+        excl = [k.lower() for k in exclude]
+        scored = []
         for text, cand in rows:
-            if any(k in text for k in kws):
-                matches.append((text, cand))
+            if any(k in text for k in kws) and not any(x in text for x in excl):
+                scored.append((sum(p in text for p in pref), text, cand))
+        scored.sort(key=lambda x: -x[0])
+        matches = [(t_, c_) for _, t_, c_ in scored]
     except Exception as e:  # noqa: BLE001
         tried.append(f"list_tgju_assets: {type(e).__name__} {str(e)[:80]}")
 
@@ -153,7 +160,7 @@ def fetch_tgju(slugs, keywords=()):
 
 
 def load_data():
-    fez, fslug = fetch_tgju(GOLD_SLUGS, ("ayar", "عیار"))
+    fez, fslug = fetch_tgju(GOLD_SLUGS, ("ayar", "عیار"), prefer=GOLD_PREFER, exclude=GOLD_EXCLUDE)
     usd, uslug = fetch_tgju(USD_SLUGS, ("dollar", "usd", "دلار"))
     df = pd.concat([fez.rename("fezar"), usd.rename("usd")], axis=1, join="inner").dropna()
     if len(df) < MIN_OBS:
