@@ -11,6 +11,7 @@ ayar_common.py — shared helpers for the SAINVEST_ Ayar agents
 import os
 import math
 import logging
+import datetime as dt
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -496,3 +497,91 @@ def tg_text(text):
     if r.status_code != 200:
         log.error("Telegram text error: %s", r.text)
     r.raise_for_status()
+
+
+# ----------------------------------------------------------------------------
+# OHLCV (shared by the Robust/Swing and Weekly-VWAP agents)
+# ----------------------------------------------------------------------------
+def _pick(cols, *names):
+    for nm in names:
+        for low, orig in cols.items():
+            if low == nm:
+                return orig
+    return None
+
+
+def fetch_ohlc(symbol):
+    """Daily candles of one TSETMC symbol via oxtapus. Returns (df, meta)."""
+    import oxtapus as ox
+    import jdatetime
+
+    ns = getattr(ox, "tsetmc", None)
+    fn = ns.daily_prices if ns is not None and hasattr(ns, "daily_prices") else getattr(ox, "daily_prices", None)
+    if fn is None:
+        raise AttributeError(f"oxtapus {getattr(ox, '__version__', '?')} has no tsetmc.daily_prices")
+
+    end = dt.datetime.now(TEHRAN).date()
+    start = end - dt.timedelta(days=LOOKBACK_DAYS)
+    jl = lambda d: jdatetime.date.fromgregorian(date=d).strftime("%Y/%m/%d")  # noqa: E731
+    res, err, adj_used = None, None, False
+    for adjusted in (True, False):
+        for s_, e_ in ((jl(start), jl(end)), (start.isoformat(), end.isoformat())):
+            kw = dict(start=s_, end=e_, progress=False)
+            if adjusted:
+                kw["adjusted"] = True
+            try:
+                res = fn([symbol], **kw)
+                adj_used = adjusted
+                break
+            except Exception as e:  # noqa: BLE001
+                err = e
+        if res is not None:
+            break
+    if res is None:
+        raise err
+    if hasattr(res, "data") and not hasattr(res, "to_dict"):
+        res = res.data
+    raw = pd.DataFrame(res.to_dict(as_series=False))
+    if raw.empty:
+        raise ValueError("oxtapus returned no rows")
+    cols = {str(c).lower(): c for c in raw.columns}
+
+    dcol = _pick(cols, "trading_date", "date", "j_date", "jalali_date")
+    ccol = _pick(cols, "adj_close_price", "adjusted_close_price", "final_price", "closing_price", "close_price", "close")
+    hcol = _pick(cols, "adj_high_price", "high_price", "max_price", "high")
+    lcol = _pick(cols, "adj_low_price", "low_price", "min_price", "low")
+    ocol = _pick(cols, "adj_open_price", "open_price", "first_price", "open")
+    vcol = _pick(cols, "trade_volume", "volume")
+    vlcol = _pick(cols, "trade_value", "value", "total_value", "transaction_value")
+    scol = _pick(cols, "symbol")
+    if dcol is None or ccol is None:
+        raise ValueError(f"unexpected oxtapus columns: {list(raw.columns)}")
+
+    if scol is not None:
+        norm = raw[scol].astype(str).str.replace("ي", "ی").str.replace("ك", "ک")
+        if (norm == symbol).any():
+            raw = raw[norm == symbol]
+    num = lambda c: pd.to_numeric(raw[c], errors="coerce").to_numpy(float)  # noqa: E731
+    close = num(ccol)
+    df = pd.DataFrame({
+        "date": _parse_dates(raw[dcol]),
+        "close": close,
+        "high": num(hcol) if hcol else close,
+        "low": num(lcol) if lcol else close,
+        "open": num(ocol) if ocol else np.nan,
+        "volume": num(vcol) if vcol else np.nan,
+        "value": num(vlcol) if vlcol else np.nan,
+    })
+    df = df.dropna(subset=["date", "close"])
+    if vcol:
+        df = df[~(df["volume"] <= 0)]
+    df = df[df["close"] > 0].sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
+    df["open"] = df["open"].fillna(df["close"].shift(1)).fillna(df["close"])
+    df["high"] = np.maximum.reduce([df["high"], df["open"], df["close"]])
+    df["low"] = np.minimum.reduce([df["low"], df["open"], df["close"]])
+    if len(df) < 60:
+        raise ValueError(f"only {len(df)} bars for '{symbol}' (check the symbol spelling)")
+    df["jdate"] = [jalali(d.date()) for d in df["date"]]
+    meta = {"adjusted": adj_used, "has_hl": bool(hcol and lcol), "close_col": ccol,
+            "has_volume": bool(vcol), "has_value": bool(vlcol)}
+    return df, meta
