@@ -112,7 +112,31 @@ def _try_slug(att, slug):
     return s
 
 
-def fetch_tgju(slugs, keywords=(), prefer=(), exclude=()):
+def _try_tsetmc(att, symbol, ins_code, asset_type):
+    """Fallback (NOT TGJU): TSETMC history through algotik_tse using a known InsCode."""
+    df = att.get_history(symbol=symbol, ins_code=ins_code, asset_type=asset_type)
+    if df is None or len(df) == 0:
+        raise ValueError("empty")
+    df = df.copy()
+    cols = {str(c).lower(): c for c in df.columns}
+    ccol = next((cols[k] for k in ("close", "final", "adj close", "adj_close", "last") if k in cols), None)
+    if ccol is None:
+        raise ValueError(f"no close column in {list(df.columns)}")
+    if "date" in cols:
+        idx = pd.to_datetime(df[cols["date"]], errors="coerce")
+    else:
+        idx = pd.to_datetime(df.index, errors="coerce")
+    s = pd.Series(pd.to_numeric(df[ccol], errors="coerce").values, index=idx).dropna()
+    s = s[~s.index.isna()]
+    s.index = pd.DatetimeIndex(s.index).normalize()
+    s = s[~s.index.duplicated(keep="last")]
+    s = s[s > 0].sort_index()
+    if len(s) < 20:
+        raise ValueError(f"only {len(s)} rows")
+    return s
+
+
+def fetch_tgju(slugs, keywords=(), prefer=(), exclude=(), fallback=None):
     """Try the configured slugs; if TGJU rejects them, auto-discover via list_tgju_assets()."""
     import algotik_tse as att
 
@@ -127,8 +151,10 @@ def fetch_tgju(slugs, keywords=(), prefer=(), exclude=()):
 
     # auto-discovery
     matches = []
+    all_rows = []
     try:
         rows = _flatten_assets(att.list_tgju_assets())
+        all_rows = rows
         kws = [k.lower() for k in keywords]
         pref = [k.lower() for k in prefer]
         excl = [k.lower() for k in exclude]
@@ -154,13 +180,78 @@ def fetch_tgju(slugs, keywords=(), prefer=(), exclude=()):
             except Exception as e:  # noqa: BLE001
                 tried.append(f"{slug}: {type(e).__name__} {str(e)[:60]}")
 
+    if fallback:
+        try:
+            s = _try_tsetmc(att, *fallback)
+            log.warning("TGJU has no matching asset; using TSETMC fallback %s", fallback[0])
+            return s, f"{fallback[0]} (TSETMC)"
+        except Exception as e:  # noqa: BLE001
+            tried.append(f"TSETMC fallback: {type(e).__name__} {str(e)[:80]}")
+
+    if not matches and all_rows:
+        listing = "; ".join(" ".join(c[:2]) if c else t_[:30] for t_, c in all_rows[:60])
+        raise RuntimeError("TGJU fetch failed -> " + " | ".join(tried[:6])
+                           + f" || TGJU assets ({len(all_rows)}): " + listing[:2200])
+
     hint = " || assets matching keywords: " + "; ".join(t[:70] for t, _ in matches[:8]) if matches else \
         " || no asset in list_tgju_assets() matched " + str(list(keywords))
     raise RuntimeError("TGJU fetch failed -> " + " | ".join(tried[:6]) + hint)
 
 
+def fetch_oxtapus(symbol):
+    """Daily closing prices of a TSETMC symbol (fund/stock) via the oxtapus library."""
+    import oxtapus as ox
+    from datetime import timedelta
+
+    end = datetime.now(TEHRAN).date()
+    start = end - timedelta(days=LOOKBACK_DAYS)
+    res = ox.daily_prices(symbols=[symbol], start=start.isoformat(), end=end.isoformat(), progress=False)
+    if hasattr(res, "data") and not hasattr(res, "to_dict"):   # FetchResult-like
+        res = res.data
+    d = res.to_dict(as_series=False)
+    df = pd.DataFrame(d)
+    if df.empty:
+        raise ValueError("oxtapus returned no rows")
+    cols = {str(c).lower(): c for c in df.columns}
+    ccol = next((cols[k] for k in ("close_price", "final_price", "last_price", "close") if k in cols), None)
+    dcol = next((cols[k] for k in ("trading_date", "date", "j_date") if k in cols), None)
+    if ccol is None or dcol is None:
+        raise ValueError(f"unexpected oxtapus columns: {list(df.columns)}")
+    if "symbol" in cols:
+        df = df[df[cols["symbol"]].astype(str).str.replace("ي", "ی").str.replace("ك", "ک") == symbol]
+    dates = df[dcol]
+    if pd.api.types.is_integer_dtype(dates):
+        dates = pd.to_datetime(dates.astype(str), format="%Y%m%d", errors="coerce")
+    else:
+        dates = pd.to_datetime(dates, errors="coerce")
+    s = pd.Series(pd.to_numeric(df[ccol], errors="coerce").values, index=dates).dropna()
+    s = s[~s.index.isna()]
+    if len(s) and s.index.min().year < 1700:
+        raise ValueError("oxtapus dates look Jalali; need Gregorian")
+    s.index = pd.DatetimeIndex(s.index).normalize()
+    s = s[~s.index.duplicated(keep="last")]
+    s = s[s > 0].sort_index()
+    if len(s) < 20:
+        raise ValueError(f"only {len(s)} rows")
+    log.info("oxtapus %s -> %d rows (%s .. %s)", symbol, len(s), s.index[0].date(), s.index[-1].date())
+    return s
+
+
+def fetch_fund(symbol, *args, **kwargs):
+    """TSETMC symbol via oxtapus first; if that fails, TGJU slugs / TSETMC fallback."""
+    try:
+        return fetch_oxtapus(symbol), f"{symbol} (oxtapus)"
+    except Exception as e:  # noqa: BLE001
+        log.warning("oxtapus failed for %s: %s: %s", symbol, type(e).__name__, str(e)[:150])
+        try:
+            return fetch_tgju(*args, **kwargs)
+        except Exception as e2:  # noqa: BLE001
+            raise RuntimeError(f"oxtapus: {type(e).__name__} {str(e)[:150]} || {e2}") from e2
+
+
 def load_data():
-    fez, fslug = fetch_tgju(GOLD_SLUGS, ("ayar", "عیار"), prefer=GOLD_PREFER, exclude=GOLD_EXCLUDE)
+    fez, fslug = fetch_fund("عیار", GOLD_SLUGS, ("ayar", "عیار"), prefer=GOLD_PREFER, exclude=GOLD_EXCLUDE,
+                                 fallback=("عیار", "34144395039913458", "fund"))
     usd, uslug = fetch_tgju(USD_SLUGS, ("dollar", "usd", "دلار"))
     df = pd.concat([fez.rename("fezar"), usd.rename("usd")], axis=1, join="inner").dropna()
     if len(df) < MIN_OBS:
