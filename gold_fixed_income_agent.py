@@ -1,462 +1,501 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
-SAINVEST_ | Gold ETF (عیار) / Fixed Income (کارا) Ratio Agent
-=============================================================
-File     : gold_fixed_income_agent.py  (repo root)
-Workflow : .github/workflows/gold_fixed_income_agent.yml
+SAINVEST_ | Gold ETF (عیار) / Fixed-Income Fund (کارا) Ratio Agent  — daily, image output
+=========================================================================================
+Logic ported 1:1 from the original research script
+(gold_fixed_income_analysis.py):
+    ratio = عیار / کارا
+    polynomial regression (degree 2 = primary, linear + degree 3 for comparison) on time index
+    deviation % = (ratio - fit) / fit * 100
+    +-1 / +-2 standard-deviation bands around the fit
+    zone classification, 20-day rolling Z-score, Bollinger bands on the ratio
 
-Logic (same as the original script):
-    Ratio = Close(عیار) / Close(کارا)            (inner-merge on date, from 1400-01-01)
-    Regression of Ratio on trading-day index: Linear, Poly2 (primary), Poly3, Ridge(deg 2)
-    Deviation% = (Ratio - Poly2) / Poly2 * 100 ; bands = Poly2 * (1 +- k*std/100), k = 1,2
-    Zones, 20-day rolling Z-Score, Bollinger Bands (20, 2)
+Added on top of the original:
+    - Data source = TGJU (via algotik_tse.get_currency), no TSETMC (blocked from GitHub IPs)
+    - Walk-forward (no-lookahead) Z-score: at every day the regression is fit ONLY on past data
+    - Analog backtest on the walk-forward Z: what the ratio did 5/10/20 trading days later
+      in historically similar situations (probability + mean/median)
+    - Percentile rank of the current deviation, rebased price panel, model-comparison table
+    - Single high-quality PNG + short Persian caption + short details message
+    - Failure -> Telegram error message instead of silent crash
 
-Data     : TGJU (api.tgju.org summary-table-data) -> fallback algotik_tse -> fallback finpy_tse
-Output   : ONE detailed chart image (PNG) + short Persian caption -> Telegram
-           (no channel handle at the end of messages)
-
-ENV:
-    BOT_TOKEN, CHAT_ID         (required)
-    TGJU_AYAR_SLUG             (optional) TGJU slug of عیار   (default tries: ime_fund_ayar)
-    TGJU_KARA_SLUG             (optional) TGJU slug of کارا   (default tries a few candidates)
+Env vars: BOT_TOKEN, CHAT_ID   (optional: GOLD_SLUGS, FIXED_SLUGS, LOOKBACK_DAYS, DRY_RUN)
 """
+
 import os
-import re
 import sys
-import warnings
-from datetime import datetime, timedelta, timezone
+import logging
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 import requests
-
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import FancyBboxPatch
+from matplotlib.gridspec import GridSpec
 
-warnings.filterwarnings("ignore")
-
-# ============================== SETTINGS ====================================
+# ----------------------------------------------------------------------------
+# CONFIG
+# ----------------------------------------------------------------------------
+TEHRAN = ZoneInfo("Asia/Tehran")
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 CHAT_ID = os.environ.get("CHAT_ID")
+DRY_RUN = os.environ.get("DRY_RUN") == "1"
 
-START_DATE = pd.Timestamp("2021-03-21")      # = 1400-01-01 (Jalali), as in the original
-START_J = "1400-01-01"
-STALE_DAYS = 7
+LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "2500"))
+MIN_OBS = 60                      # minimum joint observations
+WF_MIN_TRAIN = 40                 # minimum training window for walk-forward fit
+PRIMARY_DEGREE = 2
 ROLL = 20
-MIN_ROWS = 100            # absolute minimum to run the model
-MIN_ACCEPT = 400          # a source with fewer rows is kept only as a last resort (tgju history is short)
+HORIZONS = [5, 10, 20]            # trading days
+ANALOG_Z_TOL = 0.5
+MIN_ANALOGS = 10
 
-AYAR_NAME = "عیار"
-AYAR_INS = os.environ.get("AYAR_INS_CODE", "").strip() or "34144395039913458"
-KARA_NAME = "کارا"
-KARA_INS = os.environ.get("KARA_INS_CODE", "").strip() or "71843282162462661"   # TSETMC InsCode of کارا (tsetmc.com/instInfo/<code>)
-AYAR_SLUGS = [s for s in [os.environ.get("TGJU_AYAR_SLUG", "").strip()] if s] or ["ime_fund_ayar"]
-KARA_SLUGS = [s for s in [os.environ.get("TGJU_KARA_SLUG", "").strip()] if s]
+# TGJU slugs. عیار is confirmed (ime_fund_ayar). The کارا slug is tried in order;
+# override with the FIXED_SLUGS env var (comma separated) once you know the exact one.
+GOLD_PREFER = ("fund", "etf", "صندوق", "ime", "mofid", "مفید")
+GOLD_EXCLUDE = ("18", "24k", "gram", "گرم", "سکه", "coin", "sekeh", "seke", "geram", "ons", "انس", "mesghal", "مثقال")
+GOLD_SLUGS = os.getenv("GOLD_SLUGS", "ime_fund_ayar").split(",")
+FIXED_SLUGS = os.getenv("FIXED_SLUGS", "kara,fund_kara,ime_fund_kara,bourse_kara").split(",")
 
-TZ_TEHRAN = timezone(timedelta(hours=3, minutes=30))
-OUT_PNG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gold_fixed_income.png")
+CHART_FILE = "gold_fixed_income_ratio.png"
 
-HEADERS = {
-    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.8",
-    "Referer": "https://www.tgju.org/",
-}
-
-# brand: cream theme, English labels in the image (Persian only in the caption)
-BG, PANEL, INK, GRID = "#faf6ec", "#fffdf7", "#1d1d1b", "#00000014"
-TEAL, RED, GOLD, GREEN, PURPLE, BLUE = "#1f9d8a", "#d9534f", "#c9a227", "#2e8b57", "#7b5ea7", "#2f6fb5"
+log = logging.getLogger("gold_fixed")
 
 
-# ============================== DATA ========================================
-_TAG = re.compile(r"<[^>]+>")
-_AD_DATE = re.compile(r"^(19|20)\d\d/\d\d/\d\d$")
-
-
-def _clean(x):
-    return _TAG.sub("", str(x)).replace(",", "").replace("٬", "").strip()
-
-
-def _num(x):
+# ----------------------------------------------------------------------------
+# DATA (TGJU)
+# ----------------------------------------------------------------------------
+def _flatten_assets(obj):
+    """Turn whatever list_tgju_assets() returns into [(row_text, [candidate_slugs])]."""
+    rows = []
     try:
-        return float(_clean(x))
-    except ValueError:
-        return np.nan
+        if isinstance(obj, pd.DataFrame):
+            for idx, r in obj.iterrows():
+                cells = [str(idx)] + [str(v) for v in r.values]
+                rows.append(cells)
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                cells = [str(k)]
+                if isinstance(v, dict):
+                    cells += [str(x) for x in v.values()]
+                elif isinstance(v, (list, tuple)):
+                    cells += [str(x) for x in v]
+                else:
+                    cells.append(str(v))
+                rows.append(cells)
+        elif isinstance(obj, (list, tuple, set)):
+            for it in obj:
+                if isinstance(it, dict):
+                    rows.append([str(x) for x in it.values()])
+                elif isinstance(it, (list, tuple)):
+                    rows.append([str(x) for x in it])
+                else:
+                    rows.append([str(it)])
+    except Exception:  # noqa: BLE001
+        pass
+    out = []
+    for cells in rows:
+        text = " ".join(cells).lower()
+        slugs = [c.strip() for c in cells if c.strip() and " " not in c.strip() and c.strip().isascii()]
+        out.append((text, slugs))
+    return out
 
 
-def _rows_to_close(rows):
-    """TGJU row = [open, low, high, close, change, pct, date_AD, date_Jalali]."""
-    recs = []
-    for r in rows:
-        cells = [_clean(c) for c in r]
-        date = next((c for c in cells if _AD_DATE.match(c)), None)
-        if date is None or len(cells) < 4:
-            continue
-        recs.append((pd.Timestamp(date.replace("/", "-")), _num(cells[3])))
-    s = pd.Series(dict(recs), dtype=float).sort_index()
-    s = s[~s.index.duplicated(keep="last")].replace(0, np.nan).dropna()
+def _try_slug(att, slug):
+    df = att.get_currency(name=slug, limit=LOOKBACK_DAYS, date_format="gregorian",
+                          ascending=True, progress=False).copy()
+    if df is None or df.empty or "Close" not in df.columns:
+        raise ValueError("empty")
+    s = pd.to_numeric(df["Close"], errors="coerce")
+    s.index = pd.to_datetime(df.index).normalize()
+    s = s[~s.index.duplicated(keep="last")].dropna()
+    s = s[s > 0].sort_index()
+    if len(s) < 20:
+        raise ValueError(f"only {len(s)} rows")
     return s
 
 
-def fetch_tgju(slug, page=2000):
-    url = f"https://api.tgju.org/v1/market/indicator/summary-table-data/{slug}"
-    rows, start = [], 0
-    while True:
-        params = {"lang": "fa", "order_dir": "asc", "start": start, "length": page,
-                  "from": "", "to": "", "convert_to_ad": 1}
-        r = requests.get(url, params=params, headers=HEADERS, timeout=30)
-        r.raise_for_status()
-        js = r.json()
-        data = js.get("data") or []
-        rows.extend(data)
-        start += len(data)
-        total = js.get("recordsFiltered") or js.get("recordsTotal") or 0
-        if not data or start >= int(total or 0):
-            break
-    return _rows_to_close(rows)
-
-
-def _df_to_close(df):
-    """Generic: DataFrame (Date column or DatetimeIndex, Close column) -> Close Series."""
-    df = df.copy()
-    if "Date" in df.columns:
-        idx = df["Date"]
-    else:
-        idx = df.index
-    idx = pd.Series(idx).astype(str).str[:10].str.replace("/", "-")
-    if int(idx.iloc[0][:4]) < 1700:                      # Jalali strings
-        import jdatetime
-        idx = idx.map(lambda s: pd.Timestamp(jdatetime.date(*[int(p) for p in s.split("-")]).togregorian()))
-    df.index = pd.DatetimeIndex(pd.to_datetime(idx)).normalize()
-    col = "Adj Close" if "Adj Close" in df.columns else "Close"
-    s = pd.to_numeric(df[col], errors="coerce")
-    s = s[~s.index.duplicated(keep="last")].sort_index().replace(0, np.nan).dropna()
-    return s
-
-
-def _norm(t):
-    return str(t).replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ").strip()
-
-
-def lookup_ins_code(name):
-    """Find the TSETMC InsCode of a fund symbol through algotik_tse.list_listed_funds()."""
+def fetch_tgju(slugs, keywords=(), prefer=(), exclude=()):
+    """Try the configured slugs; if TGJU rejects them, auto-discover via list_tgju_assets()."""
     import algotik_tse as att
-    df = att.list_listed_funds()
-    target = _norm(name)
-    code_cols = [c for c in df.columns if "ins" in str(c).lower() and "code" in str(c).lower()] or \
-                [c for c in df.columns if "code" in str(c).lower() or "id" in str(c).lower()]
-    for _, row in df.iterrows():
-        if any(_norm(v) == target for v in row.values if isinstance(v, str)):
-            for c in code_cols:
-                v = str(row[c]).strip()
-                if v.isdigit() and len(v) >= 10:
-                    print(f"lookup: {name} -> InsCode {v}", flush=True)
-                    return v
-    raise RuntimeError(f"InsCode of {name} not found in list_listed_funds()")
 
-
-def fetch_algotik(name, ins_code=None):
-    import algotik_tse as att
-    if not ins_code:
-        ins_code = lookup_ins_code(name)
-    kw = dict(symbol=name, asset_type="fund")
-    if ins_code:
-        kw["ins_code"] = ins_code
-    return _df_to_close(att.get_history(**kw))
-
-
-def fetch_finpy(name):
-    import finpy_tse as fpy
-    import jdatetime
-    end_j = jdatetime.date.today().strftime("%Y-%m-%d")
-    df = fpy.Get_Price_History(stock=name, start_date=START_J, end_date=end_j, ignore_date=False,
-                               adjust_price=True, show_weekday=False, double_date=True)
-    return _df_to_close(df)
-
-
-SOURCE_TIMEOUT = 60      # seconds per source: tsetmc-based libs can hang on GitHub IPs
-
-
-def _with_timeout(fn, seconds=SOURCE_TIMEOUT):
-    import signal
-
-    def _raise(*_):
-        raise TimeoutError(f"no response within {seconds}s")
-
-    old = signal.signal(signal.SIGALRM, _raise)
-    signal.alarm(seconds)
-    try:
-        return fn()
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, old)
-
-
-def fetch_close(label, name, slugs, ins_code=None):
-    errors, best = [], None
-    tries = [(f"tgju:{s}", (lambda s=s: fetch_tgju(s))) for s in slugs]
-    tries += [("algotik_tse", lambda: fetch_algotik(name, ins_code)),
-              ("finpy_tse", lambda: fetch_finpy(name))]
-    for src, fn in tries:
+    tried = []
+    for slug in [s.strip() for s in slugs if s.strip()]:
         try:
-            print(f"{label}: trying {src} ...", flush=True)
-            s = _with_timeout(fn)
-            s = s[s.index >= START_DATE]
-            print(f"{label}: {src} -> {len(s)} rows"
-                  + (f" ({s.index[0]:%Y-%m-%d} -> {s.index[-1]:%Y-%m-%d})" if len(s) else ""), flush=True)
-            if len(s) >= MIN_ACCEPT:
-                return s, src
-            if len(s) >= MIN_ROWS and (best is None or len(s) > len(best[0])):
-                best = (s, src)
-            errors.append(f"{label}/{src}: only {len(s)} rows")
+            s = _try_slug(att, slug)
+            log.info("TGJU %s -> %d rows (%s .. %s)", slug, len(s), s.index[0].date(), s.index[-1].date())
+            return s, slug
         except Exception as e:  # noqa: BLE001
-            errors.append(f"{label}/{src}: {type(e).__name__}: {str(e)[:100]}")
-            print(errors[-1], flush=True)
-    if best is not None:
-        print(f"{label}: using short history from {best[1]} ({len(best[0])} rows)", flush=True)
-        return best
-    raise RuntimeError("\n".join(errors))
+            tried.append(f"{slug}: {type(e).__name__} {str(e)[:80]}")
+
+    # auto-discovery
+    matches = []
+    try:
+        rows = _flatten_assets(att.list_tgju_assets())
+        kws = [k.lower() for k in keywords]
+        pref = [k.lower() for k in prefer]
+        excl = [k.lower() for k in exclude]
+        scored = []
+        for text, cand in rows:
+            if any(k in text for k in kws) and not any(x in text for x in excl):
+                scored.append((sum(p in text for p in pref), text, cand))
+        scored.sort(key=lambda x: -x[0])
+        matches = [(t_, c_) for _, t_, c_ in scored]
+    except Exception as e:  # noqa: BLE001
+        tried.append(f"list_tgju_assets: {type(e).__name__} {str(e)[:80]}")
+
+    seen = set(s.strip() for s in slugs)
+    for text, cand in matches:
+        for slug in cand:
+            if slug in seen:
+                continue
+            seen.add(slug)
+            try:
+                s = _try_slug(att, slug)
+                log.info("TGJU auto-discovered %s -> %d rows", slug, len(s))
+                return s, slug
+            except Exception as e:  # noqa: BLE001
+                tried.append(f"{slug}: {type(e).__name__} {str(e)[:60]}")
+
+    hint = " || assets matching keywords: " + "; ".join(t[:70] for t, _ in matches[:8]) if matches else \
+        " || no asset in list_tgju_assets() matched " + str(list(keywords))
+    raise RuntimeError("TGJU fetch failed -> " + " | ".join(tried[:6]) + hint)
 
 
-# ============================== MODEL =======================================
-def _poly_fit(x, y, deg):
-    p = np.polynomial.Polynomial.fit(x, y, deg)
-    return p(x)
+def load_data():
+    gold, gslug = fetch_tgju(GOLD_SLUGS, ("ayar", "عیار"), prefer=GOLD_PREFER, exclude=GOLD_EXCLUDE)
+    fixed, fslug = fetch_tgju(FIXED_SLUGS, ("kara", "کارا"))
+    df = pd.concat([gold.rename("gold"), fixed.rename("fixed")], axis=1, join="inner").dropna()
+    if len(df) < MIN_OBS:
+        raise RuntimeError(f"Joint history too short: {len(df)} rows (need {MIN_OBS})")
+    df["ratio"] = df["gold"] / df["fixed"]
+    return df, gslug, fslug
 
 
-def _ridge_poly2(x, y, alpha=1.0):
-    X = np.column_stack([x, x ** 2])
-    xm, ym = X.mean(axis=0), y.mean()
-    Xc = X - xm
-    beta = np.linalg.solve(Xc.T @ Xc + alpha * np.eye(2), Xc.T @ (y - ym))
-    return ym + Xc @ beta
+# ----------------------------------------------------------------------------
+# ANALYSIS
+# ----------------------------------------------------------------------------
+def fit_poly(y, deg, t=None):
+    t = np.arange(len(y)) if t is None else t
+    coef = np.polyfit(t, y, deg)
+    return coef, np.polyval(coef, t)
 
 
-def r2_rmse(y, p):
-    ss_res = float(np.sum((y - p) ** 2))
-    ss_tot = float(np.sum((y - y.mean()) ** 2))
-    return 1 - ss_res / ss_tot, float(np.sqrt(ss_res / len(y)))
+def model_comparison(ratio):
+    y = ratio.values
+    out = {}
+    for name, deg in [("Linear", 1), ("Poly2", 2), ("Poly3", 3)]:
+        _, pred = fit_poly(y, deg)
+        ss_res = float(np.sum((y - pred) ** 2))
+        ss_tot = float(np.sum((y - y.mean()) ** 2))
+        out[name] = {
+            "deg": deg,
+            "pred": pred,
+            "r2": 1 - ss_res / ss_tot if ss_tot > 0 else np.nan,
+            "rmse": float(np.sqrt(ss_res / len(y))),
+        }
+    return out
 
 
-ZONES = {
-    "Extremely Overvalued": ("بسیار گران (طلا نسبت به درآمد ثابت)", RED),
-    "Overvalued": ("گران (طلا نسبت به درآمد ثابت)", GOLD),
-    "Normal": ("نرمال", "#8a8470"),
-    "Undervalued": ("ارزان (طلا نسبت به درآمد ثابت)", GREEN),
-    "Extremely Undervalued": ("بسیار ارزان (طلا نسبت به درآمد ثابت)", TEAL),
-}
+def walk_forward_z(ratio, deg=PRIMARY_DEGREE):
+    """Z-score of each day's deviation using a regression fit ONLY on earlier days."""
+    y = ratio.values
+    n = len(y)
+    z = np.full(n, np.nan)
+    for i in range(WF_MIN_TRAIN, n):
+        t_tr = np.arange(i)
+        coef = np.polyfit(t_tr, y[:i], deg)
+        res_tr = (y[:i] - np.polyval(coef, t_tr)) / np.polyval(coef, t_tr) * 100
+        sd = res_tr.std(ddof=1)
+        pred = np.polyval(coef, i)
+        dev = (y[i] - pred) / pred * 100
+        z[i] = (dev - res_tr.mean()) / sd if sd > 0 else np.nan
+    return pd.Series(z, index=ratio.index)
 
 
-def analyse(gold, kara):
-    df = pd.concat([gold.rename("Gold"), kara.rename("Kara")], axis=1, join="inner").dropna()
-    if len(df) < MIN_ROWS:
-        raise RuntimeError(f"Merged data too short: {len(df)} rows")
-    df["Ratio"] = df["Gold"] / df["Kara"]
-    x = np.arange(len(df), dtype=float)
-    y = df["Ratio"].values
-
-    lin = _poly_fit(x, y, 1)
-    p2 = _poly_fit(x, y, 2)
-    p3 = _poly_fit(x, y, 3)
-    rdg = _ridge_poly2(x, y)
-    metrics = {k: r2_rmse(y, v) for k, v in (("Linear", lin), ("Poly2", p2), ("Poly3", p3), ("Ridge2", rdg))}
-
-    df["Linear"], df["Poly2"], df["Poly3"] = lin, p2, p3
-    df["Dev"] = df["Ratio"] - df["Poly2"]
-    df["DevPct"] = df["Dev"] / df["Poly2"] * 100
-    mean_dev, std_dev = float(df["DevPct"].mean()), float(df["DevPct"].std())
-    for k in (1, 2):
-        df[f"U{k}"] = df["Poly2"] * (1 + k * std_dev / 100)
-        df[f"L{k}"] = df["Poly2"] * (1 - k * std_dev / 100)
-
-    d = df["DevPct"]
-    df["Zone"] = "Normal"
-    df.loc[d > 2 * std_dev, "Zone"] = "Extremely Overvalued"
-    df.loc[(d > std_dev) & (d <= 2 * std_dev), "Zone"] = "Overvalued"
-    df.loc[d < -2 * std_dev, "Zone"] = "Extremely Undervalued"
-    df.loc[(d < -std_dev) & (d >= -2 * std_dev), "Zone"] = "Undervalued"
-
-    df["MA"] = df["Ratio"].rolling(ROLL).mean()
-    df["SD"] = df["Ratio"].rolling(ROLL).std()
-    df["Z"] = (df["Ratio"] - df["MA"]) / df["SD"]
-    df["BBU"], df["BBL"] = df["MA"] + 2 * df["SD"], df["MA"] - 2 * df["SD"]
-
-    last = df.iloc[-1]
-    return dict(df=df, metrics=metrics, mean_dev=mean_dev, std_dev=std_dev,
-                last=last, last_date=df.index[-1], n=len(df))
+def classify(z):
+    if z >= 2:
+        return "بسیار گران", "🔴🔴"
+    if z >= 1:
+        return "گران", "🔴"
+    if z <= -2:
+        return "بسیار ارزان", "🟢🟢"
+    if z <= -1:
+        return "ارزان", "🟢"
+    return "نرمال", "⚪"
 
 
-# ============================== CHART =======================================
-def _style(ax):
-    ax.set_facecolor(PANEL)
-    ax.grid(True, color=GRID, linewidth=0.8)
-    for sp in ax.spines.values():
-        sp.set_color(INK)
-    ax.tick_params(colors=INK, labelsize=9)
+def analyze(df):
+    ratio = df["ratio"]
+    models = model_comparison(ratio)
+    fit = pd.Series(models["Poly2"]["pred"], index=ratio.index)
+
+    dev_pct = (ratio - fit) / fit * 100
+    dev_mean, dev_std = float(dev_pct.mean()), float(dev_pct.std(ddof=1))
+    z = (dev_pct - dev_mean) / dev_std
+
+    roll_mean = ratio.rolling(ROLL).mean()
+    roll_std = ratio.rolling(ROLL).std()
+    roll_z = (ratio - roll_mean) / roll_std
+    bb_up, bb_lo = roll_mean + 2 * roll_std, roll_mean - 2 * roll_std
+
+    wf = walk_forward_z(ratio)
+
+    cur = {
+        "date": ratio.index[-1],
+        "gold": float(df["gold"].iloc[-1]),
+        "fixed": float(df["fixed"].iloc[-1]),
+        "ratio": float(ratio.iloc[-1]),
+        "fit": float(fit.iloc[-1]),
+        "dev_pct": float(dev_pct.iloc[-1]),
+        "z": float(z.iloc[-1]),
+        "wf_z": float(wf.iloc[-1]) if not np.isnan(wf.iloc[-1]) else np.nan,
+        "roll_z": float(roll_z.iloc[-1]) if not np.isnan(roll_z.iloc[-1]) else np.nan,
+        "pct_rank": float((dev_pct <= dev_pct.iloc[-1]).mean() * 100),
+        "r2": models["Poly2"]["r2"],
+        "rmse": models["Poly2"]["rmse"],
+    }
+
+    # Analog backtest on walk-forward Z (no lookahead)
+    analogs = {}
+    ref_z = cur["wf_z"]
+    for h in HORIZONS:
+        if np.isnan(ref_z):
+            analogs[h] = None
+            continue
+        fwd = ratio.shift(-h) / ratio - 1
+        mask = (wf - ref_z).abs() <= ANALOG_Z_TOL
+        s = (fwd[mask]).dropna() * 100
+        if len(s) < MIN_ANALOGS:
+            analogs[h] = {"n": len(s)}
+            continue
+        analogs[h] = {
+            "n": len(s),
+            "mean": float(s.mean()),
+            "median": float(s.median()),
+            "p_up": float((s > 0).mean() * 100),
+            "p25": float(s.quantile(0.25)),
+            "p75": float(s.quantile(0.75)),
+        }
+
+    zone_counts = pd.cut(
+        z, [-np.inf, -2, -1, 1, 2, np.inf],
+        labels=["بسیار ارزان", "ارزان", "نرمال", "گران", "بسیار گران"],
+    ).value_counts(normalize=True) * 100
+
+    return {
+        "models": models, "fit": fit, "dev_pct": dev_pct, "dev_mean": dev_mean, "dev_std": dev_std,
+        "z": z, "roll_z": roll_z, "bb_up": bb_up, "bb_lo": bb_lo, "roll_mean": roll_mean,
+        "wf": wf, "cur": cur, "analogs": analogs, "zone_counts": zone_counts,
+    }
 
 
-def build_chart(R, path=OUT_PNG):
-    df, M, sd = R["df"], R["metrics"], R["std_dev"]
-    last = R["last"]
-    zone_fa, zone_col = ZONES[last["Zone"]]
-    fig = plt.figure(figsize=(14, 21), facecolor=BG)
-    gs = fig.add_gridspec(6, 1, height_ratios=[0.55, 3.0, 1.6, 1.4, 1.9, 1.7], hspace=0.34)
+# ----------------------------------------------------------------------------
+# CHART
+# ----------------------------------------------------------------------------
+def make_chart(df, a, path=CHART_FILE):
+    cur = a["cur"]
+    ratio, fit, std = df["ratio"], a["fit"], a["dev_std"]
+    label, _ = classify(cur["z"])
+    status_color = {"بسیار گران": "#c0392b", "گران": "#e67e22", "نرمال": "#7f8c8d",
+                    "ارزان": "#27ae60", "بسیار ارزان": "#1e8449"}[label]
+    en = {"بسیار گران": "VERY EXPENSIVE", "گران": "EXPENSIVE", "نرمال": "NORMAL",
+          "ارزان": "CHEAP", "بسیار ارزان": "VERY CHEAP"}[label]
 
-    # ---- stat strip
-    a0 = fig.add_subplot(gs[0])
-    a0.axis("off")
-    cells = [("RATIO", f"{last['Ratio']:.3f}"),
-             ("POLY2 FIT", f"{last['Poly2']:.3f}"),
-             ("DEVIATION", f"{last['DevPct']:+.2f}%"),
-             ("ZONE", last["Zone"]),
-             ("Z (20D)", f"{last['Z']:+.2f}" if pd.notna(last["Z"]) else "n/a"),
-             ("R² / RMSE", f"{M['Poly2'][0]:.3f} / {M['Poly2'][1]:.3f}")]
-    w = 1 / len(cells)
-    for i, (k, v) in enumerate(cells):
-        a0.add_patch(FancyBboxPatch((i * w + 0.006, 0.08), w - 0.012, 0.84, boxstyle="round,pad=0.005,rounding_size=0.02",
-                                    transform=a0.transAxes, fc=PANEL, ec="#00000022"))
-        a0.text(i * w + w / 2, 0.70, k, transform=a0.transAxes, ha="center", fontsize=9, color="#6b6657")
-        col = zone_col if k == "ZONE" else INK
-        a0.text(i * w + w / 2, 0.30, v, transform=a0.transAxes, ha="center", fontsize=13 if k != "ZONE" else 11,
-                fontweight="bold", color=col)
-    a0.set_title(f"SAINVEST_  |  GOLD ETF (AYAR) / FIXED INCOME (KARA) RATIO   —   {R['last_date']:%Y-%m-%d}",
-                 color=INK, fontsize=15, fontweight="bold", pad=10)
+    plt.style.use("default")
+    fig = plt.figure(figsize=(16, 19), facecolor="white")
+    gs = GridSpec(4, 2, figure=fig, height_ratios=[3.2, 2, 1.7, 2.4], hspace=0.38, wspace=0.18)
 
-    # ---- 1) ratio + regressions + bands
-    a1 = fig.add_subplot(gs[1])
-    _style(a1)
-    a1.fill_between(df.index, df["L2"], df["U2"], color="#c8c8c8", alpha=0.25, lw=0)
-    a1.plot(df.index, df["U2"], color=RED, lw=1.0, ls=":", label="+2 Std")
-    a1.plot(df.index, df["L2"], color=GREEN, lw=1.0, ls=":", label="-2 Std")
-    a1.plot(df.index, df["U1"], color=GOLD, lw=1.0, ls=":", label="+1 Std")
-    a1.plot(df.index, df["L1"], color=BLUE, lw=1.0, ls=":", label="-1 Std")
-    a1.plot(df.index, df["Linear"], color=GOLD, lw=1.6, ls=":", label="Linear")
-    a1.plot(df.index, df["Poly3"], color=PURPLE, lw=1.6, ls="-.", label="Poly (deg 3)")
-    a1.plot(df.index, df["Poly2"], color=RED, lw=2.6, label="Poly (deg 2)")
-    a1.plot(df.index, df["Ratio"], color=BLUE, lw=1.8, label="Actual Ratio")
-    a1.scatter([R["last_date"]], [last["Ratio"]], color=INK, s=35, zorder=5)
-    a1.annotate(f"{last['Ratio']:.3f}", (R["last_date"], last["Ratio"]), textcoords="offset points",
-                xytext=(-6, 9), fontsize=10, color=INK, ha="right")
-    a1.set_ylabel("Ayar / Kara", color=INK)
-    a1.set_title("Ratio with Regression Models and Std Bands", color=INK, fontsize=11)
-    a1.legend(loc="upper left", ncol=4, fontsize=8.5, framealpha=0.92)
+    # 1) Ratio + regressions + bands
+    ax1 = fig.add_subplot(gs[0, :])
+    ax1.plot(ratio.index, ratio, color="#1f4e9c", lw=2, label="Ayar / Kara ratio")
+    ax1.plot(fit.index, fit, color="#d62728", lw=3, label=f"Poly2 fit (R²={a['models']['Poly2']['r2']:.4f})")
+    ax1.plot(fit.index, a["models"]["Linear"]["pred"], color="#ff9f1c", lw=1.6, ls=":",
+             label=f"Linear (R²={a['models']['Linear']['r2']:.4f})")
+    ax1.plot(fit.index, a["models"]["Poly3"]["pred"], color="#7b2cbf", lw=1.6, ls="-.",
+             label=f"Poly3 (R²={a['models']['Poly3']['r2']:.4f})")
+    for k, c, al in [(1, "#f39c12", 0.14), (2, "#e74c3c", 0.09)]:
+        up, lo = fit * (1 + k * std / 100), fit * (1 - k * std / 100)
+        ax1.fill_between(fit.index, lo, up, color=c, alpha=al, label=f"±{k}σ band")
+    ax1.scatter([ratio.index[-1]], [cur["ratio"]], s=140, color=status_color, zorder=6, edgecolor="black")
+    ax1.annotate(f"{cur['ratio']:.4f}", (ratio.index[-1], cur["ratio"]), textcoords="offset points",
+                 xytext=(-10, 14), ha="right", fontsize=11, fontweight="bold")
+    ax1.set_title(f"Gold ETF (Ayar) / Fixed-Income Fund (Kara) — Regression & Valuation   |   {en}",
+                  fontsize=16, fontweight="bold", color=status_color)
+    ax1.legend(loc="upper left", ncol=3, fontsize=10, framealpha=0.95)
+    ax1.grid(alpha=0.3)
 
-    # ---- 2) deviation %
-    a2 = fig.add_subplot(gs[2], sharex=a1)
-    _style(a2)
-    a2.fill_between(df.index, df["DevPct"], 0, color=BLUE, alpha=0.18, lw=0)
-    a2.plot(df.index, df["DevPct"], color=BLUE, lw=1.6)
-    for lvl, col, lab in ((2 * sd, RED, "Extremely Overvalued"), (sd, GOLD, "Overvalued"),
-                          (-sd, "#7fbf7f", "Undervalued"), (-2 * sd, GREEN, "Extremely Undervalued")):
-        a2.axhline(lvl, color=col, lw=1.1, ls="--")
-        a2.text(df.index[0], lvl, f" {lab} ({lvl:+.1f}%)", color=col, fontsize=8, va="bottom")
-    a2.axhline(0, color=INK, lw=1.2)
-    a2.set_ylabel("Deviation (%)", color=INK)
-    a2.set_title("Deviation from Polynomial (deg 2) Regression", color=INK, fontsize=11)
+    # 2) Deviation %
+    ax2 = fig.add_subplot(gs[1, :], sharex=ax1)
+    dev = a["dev_pct"]
+    ax2.plot(dev.index, dev, color="#1f4e9c", lw=1.8)
+    ax2.fill_between(dev.index, 0, dev, color="#6495ed", alpha=0.2)
+    m = a["dev_mean"]
+    for k, c in [(2, "#c0392b"), (1, "#e67e22"), (-1, "#58d68d"), (-2, "#1e8449")]:
+        ax2.axhline(m + k * std, color=c, ls="--", lw=1.3)
+        ax2.text(dev.index[0], m + k * std, f" {k:+d}σ ({m + k * std:+.1f}%)", va="bottom", fontsize=9, color=c)
+    ax2.axhline(0, color="black", lw=1)
+    ax2.scatter([dev.index[-1]], [cur["dev_pct"]], s=110, color=status_color, zorder=6, edgecolor="black")
+    ax2.set_title(f"Deviation from Poly2 fit (%)   |   now {cur['dev_pct']:+.2f}%  (Z={cur['z']:+.2f})",
+                  fontsize=13, fontweight="bold")
+    ax2.grid(alpha=0.3)
 
-    # ---- 3) Z-score
-    a3 = fig.add_subplot(gs[3], sharex=a1)
-    _style(a3)
-    a3.plot(df.index, df["Z"], color=PURPLE, lw=1.5)
-    a3.axhline(2, color=RED, lw=1.1, ls="--")
-    a3.axhline(-2, color=GREEN, lw=1.1, ls="--")
-    a3.axhline(0, color=INK, lw=1.2)
-    a3.set_ylabel("Z-Score", color=INK)
-    a3.set_title(f"Z-Score ({ROLL}-day rolling)", color=INK, fontsize=11)
+    # 3) Z-scores
+    ax3 = fig.add_subplot(gs[2, :], sharex=ax1)
+    ax3.plot(a["roll_z"].index, a["roll_z"], color="#7b2cbf", lw=1.4, label=f"{ROLL}d rolling Z")
+    ax3.plot(a["wf"].index, a["wf"], color="#2c3e50", lw=1.4, label="Walk-forward Z (no lookahead)")
+    for v, c in [(2, "#c0392b"), (-2, "#1e8449")]:
+        ax3.axhline(v, color=c, ls="--", lw=1.2)
+    ax3.axhline(0, color="black", lw=0.8)
+    ax3.set_title("Z-scores", fontsize=13, fontweight="bold")
+    ax3.legend(loc="upper left", fontsize=9)
+    ax3.grid(alpha=0.3)
 
-    # ---- 4) Bollinger
-    a4 = fig.add_subplot(gs[4], sharex=a1)
-    _style(a4)
-    a4.fill_between(df.index, df["BBL"], df["BBU"], color="#c8c8c8", alpha=0.3, lw=0)
-    a4.plot(df.index, df["BBU"], color=RED, lw=1.0, label="BB Upper")
-    a4.plot(df.index, df["BBL"], color=GREEN, lw=1.0, label="BB Lower")
-    a4.plot(df.index, df["MA"], color=GOLD, lw=1.8, label=f"{ROLL}-day MA")
-    a4.plot(df.index, df["Ratio"], color=BLUE, lw=1.6, label="Ratio")
-    a4.set_ylabel("Ratio", color=INK)
-    a4.set_title("Ratio with Bollinger Bands", color=INK, fontsize=11)
-    a4.legend(loc="upper left", ncol=4, fontsize=8.5, framealpha=0.92)
+    # 4a) Rebased prices
+    ax4 = fig.add_subplot(gs[3, 0])
+    ax4.plot(df.index, df["gold"] / df["gold"].iloc[0] * 100, color="#d4a017", lw=2, label="Ayar (gold ETF)")
+    ax4.plot(df.index, df["fixed"] / df["fixed"].iloc[0] * 100, color="#2e86c1", lw=2, label="Kara (fixed income)")
+    ax4.set_title("Rebased to 100", fontsize=13, fontweight="bold")
+    ax4.legend(fontsize=9)
+    ax4.grid(alpha=0.3)
+    ax4.tick_params(axis="x", rotation=30)
 
-    # ---- 5) model comparison
-    a5 = fig.add_subplot(gs[5], sharex=a1)
-    _style(a5)
-    a5.plot(df.index, df["Ratio"], color=BLUE, lw=1.3, alpha=0.9)
-    a5.plot(df.index, df["Linear"], color=GOLD, lw=1.8, ls=":", label=f"Linear (R²={M['Linear'][0]:.4f})")
-    a5.plot(df.index, df["Poly2"], color=RED, lw=2.0, label=f"Poly2 (R²={M['Poly2'][0]:.4f})")
-    a5.plot(df.index, df["Poly3"], color=PURPLE, lw=1.8, ls="-.", label=f"Poly3 (R²={M['Poly3'][0]:.4f})")
-    a5.set_ylabel("Ratio", color=INK)
-    a5.set_title(f"Model Comparison  |  Ridge(deg 2) R²={M['Ridge2'][0]:.4f}  |  "
-                 f"Mean Dev {R['mean_dev']:.2f}%  Std Dev {sd:.2f}%", color=INK, fontsize=11)
-    a5.legend(loc="upper left", ncol=3, fontsize=8.5, framealpha=0.92)
+    # 4b) Summary table
+    ax5 = fig.add_subplot(gs[3, 1])
+    ax5.axis("off")
+    lines = [
+        f"Date: {cur['date'].date()}    Observations: {len(df)}",
+        f"Ayar: {cur['gold']:,.0f}    Kara: {cur['fixed']:,.0f}",
+        f"Ratio: {cur['ratio']:.4f}    Fit: {cur['fit']:.4f}",
+        f"Deviation: {cur['dev_pct']:+.2f}%   (σ = {std:.2f}%)",
+        f"Z (in-sample): {cur['z']:+.2f}    Z (walk-fwd): "
+        + (f"{cur['wf_z']:+.2f}" if not np.isnan(cur['wf_z']) else "n/a"),
+        f"Percentile of deviation: {cur['pct_rank']:.1f}%",
+        f"Poly2  R²={cur['r2']:.4f}   RMSE={cur['rmse']:.4f}",
+        "",
+        "Analog backtest (ratio change after N trading days):",
+    ]
+    for h in HORIZONS:
+        r = a["analogs"].get(h)
+        if r and "mean" in r:
+            lines.append(f"  {h:>2}d: mean {r['mean']:+.2f}% | median {r['median']:+.2f}% | "
+                         f"P(ratio up) {r['p_up']:.0f}% | n={r['n']}")
+        else:
+            lines.append(f"  {h:>2}d: insufficient sample")
+    ax5.text(0.0, 1.0, "\n".join(lines), va="top", ha="left", family="monospace", fontsize=11,
+             bbox=dict(boxstyle="round,pad=0.6", facecolor=status_color, alpha=0.12, edgecolor=status_color))
 
-    for a in (a1, a2, a3, a4):
-        plt.setp(a.get_xticklabels(), visible=False)
-    fig.savefig(path, dpi=130, bbox_inches="tight", facecolor=BG)
+    fig.suptitle("SAINVEST_  |  Daily Ayar / Kara Ratio Report  |  Source: TGJU",
+                 fontsize=19, fontweight="bold", y=0.995)
+    fig.savefig(path, dpi=130, bbox_inches="tight", facecolor="white")
     plt.close(fig)
     return path
 
 
-# ============================== TELEGRAM ====================================
-def build_caption(R, src_note=""):
-    last = R["last"]
-    zone_fa, _ = ZONES[last["Zone"]]
-    age = (pd.Timestamp(datetime.now(TZ_TEHRAN).date()) - R["last_date"]).days
-    z = f"{last['Z']:+.2f}" if pd.notna(last["Z"]) else "—"
-    txt = (
-        "📊 <b>نسبت صندوق طلای عیار به درآمد ثابت کارا</b>\n"
-        f"نسبت: <b>{last['Ratio']:.3f}</b> | رگرسیون درجه ۲: {last['Poly2']:.3f}\n"
-        f"انحراف: <b>{last['DevPct']:+.2f}%</b> | Z-Score (۲۰ روزه): {z}\n"
-        f"وضعیت: <b>{zone_fa}</b>\n"
-        f"R² = {R['metrics']['Poly2'][0]:.3f}"
+# ----------------------------------------------------------------------------
+# TELEGRAM TEXT
+# ----------------------------------------------------------------------------
+def build_texts(df, a, gslug, fslug):
+    cur = a["cur"]
+    label, emoji = classify(cur["z"])
+    now = datetime.now(TEHRAN).strftime("%Y-%m-%d %H:%M")
+
+    if cur["z"] >= 1:
+        meaning = "صندوق طلا نسبت به صندوق درآمد ثابت گران‌تر از روند تاریخی است."
+    elif cur["z"] <= -1:
+        meaning = "صندوق طلا نسبت به صندوق درآمد ثابت ارزان‌تر از روند تاریخی است."
+    else:
+        meaning = "نسبت عیار/کارا نزدیک به روند تاریخی است."
+
+    caption = (
+        "📊 <b>نسبت عیار / کارا</b>\n"
+        f"{emoji} وضعیت: <b>{label}</b>\n"
+        f"نسبت: {cur['ratio']:.4f} | انحراف از رگرسیون: {cur['dev_pct']:+.2f}% | Z: {cur['z']:+.2f}\n"
+        f"{meaning}"
     )
-    if age > STALE_DAYS:
-        txt += f"\n⚠️ آخرین داده {age} روز قدیمی است."
-    if R["n"] < MIN_ACCEPT:
-        txt += f"\n⚠️ تاریخچه کوتاه است ({R['n']} روز معاملاتی)؛ نتیجه کم‌اعتبار است."
-    return txt
+
+    d = [
+        "<b>جزئیات تحلیل عیار / کارا</b>",
+        f"🕙 {now} تهران | آخرین داده: {cur['date'].date()} | منبع: TGJU",
+        f"نمادها: {gslug} / {fslug} | تعداد مشاهدات: {len(df)}",
+        "",
+        f"• قیمت عیار: {cur['gold']:,.0f} | قیمت کارا: {cur['fixed']:,.0f}",
+        f"• نسبت فعلی: {cur['ratio']:.4f} | مقدار خط رگرسیون: {cur['fit']:.4f}",
+        f"• Z درون‌نمونه: {cur['z']:+.2f}"
+        + (f" | Z والک‌فوروارد (بدون Lookahead): {cur['wf_z']:+.2f}" if not np.isnan(cur['wf_z']) else ""),
+        f"• صدک تاریخی انحراف: {cur['pct_rank']:.1f}٪",
+        f"• مدل: چندجمله‌ای درجه ۲ (R²={cur['r2']:.3f})",
+        "",
+        "<b>بک‌تست موارد مشابه (تغییر نسبت پس از N روز کاری):</b>",
+    ]
+    for h in HORIZONS:
+        r = a["analogs"].get(h)
+        if r and "mean" in r:
+            d.append(f"• {h} روز: میانگین {r['mean']:+.2f}٪ | میانه {r['median']:+.2f}٪ | "
+                     f"احتمال افزایش نسبت {r['p_up']:.0f}٪ (n={r['n']})")
+        else:
+            d.append(f"• {h} روز: نمونه کافی نیست")
+    d += [
+        "",
+        "نسبت بالا = عیار نسبت به کارا گران‌تر؛ نسبت پایین = عیار نسبت به کارا ارزان‌تر.",
+        "⚠️ تحلیل آماری بر پایه داده تاریخی است و توصیه سرمایه‌گذاری نیست.",
+    ]
+    return caption, "\n".join(d)
 
 
 def tg_photo(path, caption):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
     with open(path, "rb") as f:
-        r = requests.post(url, data={"chat_id": CHAT_ID, "caption": caption[:1024], "parse_mode": "HTML"},
-                          files={"photo": f}, timeout=90)
+        r = requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
+            data={"chat_id": CHAT_ID, "caption": caption[:1024], "parse_mode": "HTML"},
+            files={"photo": f}, timeout=60,
+        )
     if r.status_code != 200:
-        print("Telegram photo error:", r.text)
+        log.error("Telegram photo error: %s", r.text)
     r.raise_for_status()
 
 
 def tg_text(text):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    r = requests.post(url, data={"chat_id": CHAT_ID, "text": text[:4000], "disable_web_page_preview": True},
-                      timeout=30)
+    r = requests.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+        data={"chat_id": CHAT_ID, "text": text[:4000], "parse_mode": "HTML",
+              "disable_web_page_preview": True}, timeout=30,
+    )
     if r.status_code != 200:
-        print("Telegram text error:", r.text)
+        log.error("Telegram text error: %s", r.text)
     r.raise_for_status()
 
 
-# ============================== MAIN ========================================
-def main():
-    if not BOT_TOKEN or not CHAT_ID:
-        raise RuntimeError("BOT_TOKEN / CHAT_ID are not set")
-    try:
-        gold, s1 = fetch_close("AYAR", AYAR_NAME, AYAR_SLUGS, AYAR_INS)
-        kara, s2 = fetch_close("KARA", KARA_NAME, KARA_SLUGS, KARA_INS)
-    except Exception as e:  # noqa: BLE001
-        msg = f"⚠️ ایجنت نسبت عیار/کارا نتوانست داده بگیرد.\n{e}"
-        print(msg, file=sys.stderr)
-        tg_text(msg)
-        sys.exit(1)
+# ----------------------------------------------------------------------------
+# MAIN
+# ----------------------------------------------------------------------------
+def run(df, gslug, fslug):
+    a = analyze(df)
+    make_chart(df, a)
+    caption, details = build_texts(df, a, gslug, fslug)
+    print(caption, "\n\n", details)
+    if DRY_RUN:
+        return
+    tg_photo(CHART_FILE, caption)
+    tg_text(details)
 
-    R = analyse(gold, kara)
-    L = R["last"]
-    print(f"n={R['n']} ratio={L['Ratio']:.4f} poly2={L['Poly2']:.4f} dev={L['DevPct']:+.2f}% "
-          f"zone={L['Zone']} z={L['Z']:+.2f} R2={R['metrics']['Poly2'][0]:.4f}")
-    tg_photo(build_chart(R), build_caption(R))
-    print("Sent to Telegram successfully.")
+
+def main():
+    logging.basicConfig(level=logging.INFO)
+    try:
+        df, gslug, fslug = load_data()
+        run(df, gslug, fslug)
+    except Exception as e:  # noqa: BLE001
+        log.exception("agent failed")
+        if BOT_TOKEN and CHAT_ID and not DRY_RUN:
+            try:
+                tg_text(f"⚠️ ایجنت عیار/کارا با خطا مواجه شد:\n{type(e).__name__}: {e}"[:3500])
+            except Exception:  # noqa: BLE001
+                pass
+        sys.exit(1)
 
 
 if __name__ == "__main__":
