@@ -9,7 +9,7 @@ Assets
   2) طلای ۱۸ عیار (هر گرم)     -> TGJU via algotik_tse   (slug fallbacks: geram18, ...)
   3) دلار آزاد                  -> TGJU via algotik_tse   (slug: dollar)
   4) صندوق درآمد ثابت          -> assumption: 3% / month (tiny noise)
-  5) مسکن                       -> assumption: 5% / month (+ vol, + illiquidity cap)
+
 
 Pipeline
 --------
@@ -20,17 +20,16 @@ Pipeline
         * analog-day empirical forward return (days with similar Z), shrunk by n/(n+k)
   C. Scenario engine: Filtered Historical Simulation (EWMA vol-standardised residuals)
      + joint moving-block bootstrap (keeps cross-asset correlation & vol clustering),
-     means shifted to the regression-implied expectations.  Housing / fixed income
-     are simulated from their stated monthly returns with assumed vol & correlation.
+     means shifted to the regression-implied expectations.  Fixed income is
+     simulated from its stated monthly return with a tiny assumed vol.
   D. Allocation models (all long-only, per-asset caps):
         Resampled Efficient Frontier (Michaud) max-Sharpe, Mean-CVaR (Rockafellar-Uryasev LP),
         Equal Risk Contribution, Hierarchical Risk Parity, Minimum Variance
      -> ensemble blend -> final 1-month weights.
   E. Telegram: 3 images + short Persian summary (no channel handle, by standing rule).
 
-NOTE: Housing / fixed-income returns are USER ASSUMPTIONS, not data.  A deterministic
-5%/month housing return would dominate everything, so HOUSING_MONTHLY_VOL and
-HOUSING_MAX_WEIGHT below act as the realism guard-rails — tune them freely.
+NOTE: Fixed-income return (FI_MONTHLY) is a USER ASSUMPTION, not market data.
+Per-asset weight caps live in MAX_W — tune them freely.
 """
 
 import os
@@ -68,17 +67,13 @@ SEED = 2026
 
 FI_MONTHLY = 0.03            # صندوق درآمد ثابت
 FI_VOL = 0.002
-HOUSING_MONTHLY = 0.05       # مسکن
-HOUSING_VOL = 0.02           # assumed monthly vol (price-index noise / illiquidity)
-HOUSING_CORR_USD = 0.35
-HOUSING_CORR_TEPIX = 0.20
 
-ASSETS = ["TEPIX", "Gold18", "USD", "FixedIncome", "Housing"]
+ASSETS = ["TEPIX", "Gold18", "USD", "FixedIncome"]
 ASSETS_FA = {"TEPIX": "شاخص کل", "Gold18": "طلای ۱۸", "USD": "دلار",
-             "FixedIncome": "درآمد ثابت", "Housing": "مسکن"}
+             "FixedIncome": "درآمد ثابت"}
 COLORS = {"TEPIX": "#38B6FF", "Gold18": "#F5C242", "USD": "#34D399",
-          "FixedIncome": "#A78BFA", "Housing": "#FB7185"}
-MAX_W = {"TEPIX": 0.50, "Gold18": 0.60, "USD": 0.60, "FixedIncome": 0.80, "Housing": 0.35}
+          "FixedIncome": "#A78BFA"}
+MAX_W = {"TEPIX": 0.50, "Gold18": 0.60, "USD": 0.60, "FixedIncome": 0.80}
 
 SLUGS = {
     "TEPIX": ["bourse", "tedpix", "شاخص-کل"],
@@ -209,13 +204,8 @@ def simulate(px, mu_log):
     sim_log = log_paths.sum(axis=1)                          # (S,3)
     sim = np.exp(sim_log) - 1
 
-    zs = (sim_log - sim_log.mean(0)) / sim_log.std(0)
-    eps = rng.standard_normal(N_SIMS)
-    resid_w = math.sqrt(max(1 - HOUSING_CORR_USD ** 2 - HOUSING_CORR_TEPIX ** 2, 0.05))
-    housing = HOUSING_MONTHLY + HOUSING_VOL * (HOUSING_CORR_USD * zs[:, 2]
-                                               + HOUSING_CORR_TEPIX * zs[:, 0] + resid_w * eps)
     fi = FI_MONTHLY + FI_VOL * rng.standard_normal(N_SIMS)
-    out = np.column_stack([sim[:, 0], sim[:, 1], sim[:, 2], fi, housing])
+    out = np.column_stack([sim[:, 0], sim[:, 1], sim[:, 2], fi])
     return out, sigma_now
 
 
@@ -543,7 +533,7 @@ def main():
                     f"احتمال رشد در موارد مشابه: {pu}")
     txt = (
         f"📊 <b>جزئیات تحلیل | {now}</b>\n\n" + "\n".join(rows) + "\n\n"
-        f"🔹 درآمد ثابت: {pct(FI_MONTHLY)} ماهانه | مسکن: {pct(HOUSING_MONTHLY)} ماهانه (فرض ورودی)\n\n"
+        f"🔹 درآمد ثابت: {pct(FI_MONTHLY)} ماهانه (فرض ورودی)\n\n"
         f"<b>ریسک و احتمالات پرتفوی نهایی (۱ ماه):</b>\n"
         f"• میانگین: {pct(fs['mean'])} | میانه: {pct(fs['q50'])}\n"
         f"• بازه ۱۰–۹۰٪: {pct(fs['q10'])} تا {pct(fs['q90'])}\n"
@@ -553,8 +543,7 @@ def main():
         f"<b>روش‌ها:</b> مرز کارای بازنمونه‌گیری‌شده، Mean-CVaR، پریتی ریسک، HRP و حداقل واریانس؛ "
         f"وزن نهایی ترکیب وزنی این مدل‌هاست. شبیه‌سازی: Filtered Historical Simulation + Block Bootstrap "
         f"({N_SIMS:,} مسیر).\n\n"
-        f"⚠️ بازده درآمد ثابت و مسکن فرض ورودی است، نه داده بازار؛ سقف وزنی مسکن به‌دلیل نقدشوندگی "
-        f"{MAX_W['Housing'] * 100:.0f}٪ تنظیم شده. این گزارش تحلیل آماری است و توصیه سرمایه‌گذاری نیست."
+        f"⚠️ بازده درآمد ثابت فرض ورودی است، نه داده بازار. این گزارش تحلیل آماری است و توصیه سرمایه‌گذاری نیست."
     )
     print(txt)
     tg_text(txt)
