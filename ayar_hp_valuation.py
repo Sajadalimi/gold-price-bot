@@ -32,6 +32,7 @@ import requests
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.ticker
+import matplotlib.patches
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 import scipy.sparse as sp
@@ -289,14 +290,38 @@ def analog(close, dev, warm):
 # ============================================================
 # CHART
 # ============================================================
-def make_chart(m, o, state_en, path):
+def make_chart(m, o, state_en, in_pos_now, an, path):
     close, tr, dev = m.values, o["trend"], o["dev"] * 100
     w = o["warm"] - 1
     up, lo = tr * (1 + o["sell"]), tr * (1 - o["buy"])
-    fig = plt.figure(figsize=(11.5, 11))
-    gs = GridSpec(3, 1, height_ratios=[3.2, 1.6, 2.0], hspace=0.3)
+    fig = plt.figure(figsize=(11.5, 12.4))
+    gs = GridSpec(4, 1, height_ratios=[0.95, 3.2, 1.6, 2.0], hspace=0.32)
 
-    ax = fig.add_subplot(gs[0])
+    # ---- KPI strip ----
+    kax = fig.add_subplot(gs[0])
+    kax.axis("off")
+    kax.set_xlim(0, 6)
+    kax.set_ylim(0, 1)
+    sc = {"Overvalued": C_DOWN, "Undervalued": C_UP}.get(state_en, "#9CA3AF")
+    cards = [
+        ("STATE", state_en.upper(), f"{dev[-1]:+.1f}% vs trend", sc),
+        ("PRICE / TREND", f"{close[-1]:,.0f}", f"trend {tr[-1]:,.0f}", FG),
+        ("BUY BELOW / SELL ABOVE", f"{tr[-1] * (1 - o['buy']):,.0f}", f"sell > {tr[-1] * (1 + o['sell']):,.0f}", FG),
+        ("POSITION", "IN FUND" if in_pos_now else "OUT (cash)", f"{o['trades']} trades in test", C_UP if in_pos_now else "#9CA3AF"),
+        ("STRATEGY vs BUY&HOLD", f"{o['m']['total'] * 100:+.0f}% / {o['bh']['total'] * 100:+.0f}%",
+         f"max DD {o['m']['dd'] * 100:.0f}% / {o['bh']['dd'] * 100:.0f}%", C_TREND),
+        (f"ANALOG {FWD}M AHEAD", f"{an['mean'] * 100:+.0f}%" if an["n"] >= 8 else "n/a",
+         f"vs all {an['all_mean'] * 100:+.0f}%  (n={an['n']})", FG),
+    ]
+    for i, (t, v, sub, c) in enumerate(cards):
+        kax.add_patch(matplotlib.patches.FancyBboxPatch((i + 0.04, 0.05), 0.92, 0.9, boxstyle="round,pad=0,rounding_size=0.06",
+                                                        facecolor="#111B30", edgecolor=GRID, lw=1.2))
+        kax.text(i + 0.5, 0.80, t, ha="center", va="center", fontsize=7.5, color="#9CA3AF")
+        kax.text(i + 0.5, 0.50, v, ha="center", va="center", fontsize=13 if len(v) < 14 else 10.5,
+                 fontweight="bold", color=c)
+        kax.text(i + 0.5, 0.20, sub, ha="center", va="center", fontsize=7.5, color="#9CA3AF")
+
+    ax = fig.add_subplot(gs[1])
     ax.set_yscale("log")
     ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
     ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
@@ -313,7 +338,7 @@ def make_chart(m, o, state_en, path):
     ax.set_title("Ayar (Gold ETF)  |  Price vs real-time HP trend (log scale)", fontweight="bold", loc="left")
     ax.legend(frameon=False, fontsize=8, ncol=2, loc="upper left")
 
-    ax = fig.add_subplot(gs[1], sharex=ax)
+    ax = fig.add_subplot(gs[2], sharex=ax)
     x = m.index[w:]
     d = dev[w:]
     ax.fill_between(x, d, 0, where=d >= 0, color=C_DOWN, alpha=0.25, lw=0)
@@ -325,7 +350,7 @@ def make_chart(m, o, state_en, path):
     ax.set_ylabel("Deviation %")
     ax.set_title("Deviation from trend (real-time)", fontweight="bold", loc="left", fontsize=10)
 
-    ax = fig.add_subplot(gs[2])
+    ax = fig.add_subplot(gs[3])
     ax.plot(m.index[w:], (o["curve"][w:] / o["curve"][w] - 1) * 100, color=C_TREND, lw=2.2,
             label=f"Strategy {o['m']['total'] * 100:+.0f}%")
     ax.plot(m.index[w:], (o["bh_curve"][w:] / o["bh_curve"][w] - 1) * 100, color=C_PRICE, lw=1.8,
@@ -335,7 +360,10 @@ def make_chart(m, o, state_en, path):
                  fontweight="bold", loc="left", fontsize=10)
     ax.legend(frameon=False, fontsize=9, loc="upper left")
 
-    fig.suptitle("SAINVEST_  |  Ayar – HP Filter Valuation", fontsize=15, fontweight="bold", y=0.95)
+    fig.suptitle("SAINVEST_  |  Ayar – HP Filter Valuation", fontsize=15, fontweight="bold", y=0.96)
+    fig.text(0.5, 0.075, f"Thresholds fitted in-sample on {len(m) - o['warm']} months (λ={o['lam']:,}, real-time trend, "
+             f"fee {FEE * 100:.1f}%, cash {CASH_MONTHLY * 100:.0f}%/mo). Statistical analysis, not investment advice.",
+             ha="center", fontsize=8, color="#9CA3AF")
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
@@ -382,27 +410,18 @@ def main():
     ok_robust = o["robust"] > 0.5 * o["m"]["calmar"] if not math.isnan(o["robust"]) else False
     rel = "قابل‌اتکا" if (ok_edge and ok_robust and o["trades"] >= 3) else ("متوسط" if (ok_edge or ok_robust) else "ضعیف")
 
-    make_chart(m, o, st[2], "ayar_hp.png")
+    make_chart(m, o, st[2], in_pos, an, "ayar_hp.png")
     print(f"best: lambda={o['lam']} buy=-{o['buy']:.0%} sell=+{o['sell']:.0%} trades={o['trades']} "
           f"calmar={o['m']['calmar']:.2f} bh_calmar={o['bh']['calmar']:.2f} robust={o['robust']:.2f}")
 
-    analog_line = ""
-    if an["n"] >= 8:
-        analog_line = (f"• در {an['n']} ماه با انحراف مشابه، بازده {FWD} ماه بعد: میانگین {an['mean'] * 100:+.0f}٪ "
-                       f"| احتمال رشد {an['p_up'] * 100:.0f}٪ (میانگین کل: {an['all_mean'] * 100:+.0f}٪)\n")
-
+    rel_txt = {"ارزان": "قیمت زیر روند ساختاری؛ منطقه خرید",
+               "گران‌شده": "قیمت بالای روند ساختاری؛ منطقه فروش",
+               "منصفانه": "قیمت نزدیک روند؛ بدون سیگنال"}[st[0]]
     caption = (
-        f"{st[1]} <b>عیار | ارزش‌سنجی HP</b> | {datetime.now(TEHRAN).strftime('%Y-%m-%d')}\n\n"
-        f"وضعیت: <b>{st[0]}</b> | انحراف از روند: <b>{dev_now * 100:+.1f}٪</b>\n"
-        f"قیمت: {close[-1]:,.0f} | روند: {tr_now:,.0f}\n"
-        f"خرید زیر {tr_now * (1 - o['buy']):,.0f} (−{o['buy'] * 100:.0f}٪) | فروش بالای {tr_now * (1 + o['sell']):,.0f} (+{o['sell'] * 100:.0f}٪)\n"
-        f"موقعیت استراتژی: <b>{'در صندوق' if in_pos else 'خارج (نقد/درآمد ثابت)'}</b>\n\n"
-        f"📊 <b>بک‌تست بدون نگاه به آینده ({len(m) - o['warm']} ماه)</b>\n"
-        f"• استراتژی: {o['m']['total'] * 100:+.0f}٪ | افت حداکثر {o['m']['dd'] * 100:.0f}٪\n"
-        f"• خرید و نگهداری: {o['bh']['total'] * 100:+.0f}٪ | افت حداکثر {o['bh']['dd'] * 100:.0f}٪\n"
-        f"{analog_line}"
-        f"• اعتبار سیگنال: <b>{rel}</b> ({o['trades']} معامله)\n\n"
-        f"⚠️ پارامترها روی تاریخچه کوتاه بهینه شده‌اند؛ تحلیل آماری است، نه توصیه سرمایه‌گذاری."
+        f"{st[1]} <b>عیار | ارزش‌سنجی HP</b> | {datetime.now(TEHRAN).strftime('%Y-%m-%d')}\n"
+        f"<b>{st[0]}</b>: {abs(dev_now) * 100:.1f}٪ {'زیر' if dev_now < 0 else 'بالای'} روند ({tr_now:,.0f}) — {rel_txt}.\n"
+        f"موقعیت استراتژی: {'در صندوق' if in_pos else 'خارج'} | "
+        f"خرید زیر {tr_now * (1 - o['buy']):,.0f} | فروش بالای {tr_now * (1 + o['sell']):,.0f}"
     )
     tg_photo("ayar_hp.png", caption)
     print("Done.")
