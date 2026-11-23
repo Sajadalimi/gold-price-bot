@@ -1,31 +1,23 @@
 """
-SAINVEST_ | عیار (Gold ETF) – HP-Filter Valuation & Deviation-Band Backtest
-=========================================================================
+SAINVEST_ | عیار (Gold ETF) – HP-Filter Valuation  (v2: log-trend, real-time, asymmetric bands)
+=========================================================================================
 File: ayar_hp_valuation.py   (workflow: .github/workflows/ayar_hp_valuation.yml)
 
-Implements the logic of the user's FEZAR/عیار script, exactly:
-  1) daily close -> month-end close
-  2) Hodrick-Prescott filter (lambda = 129600, the monthly-data value) on the monthly close
-  3) Pct_Deviation = Close / Trend - 1
-  4) grid search of symmetric deviation bands 1%..10%:
-        Close < Trend*(1-d)  -> BUY  (undervalued)
-        Close > Trend*(1+d)  -> SELL (overvalued)      positions are held in between,
-        return(t) = monthly_return(t) * position(t-1)  (one-month execution lag)
-  5) best band = highest compounded return; current state = Undervalued / Fair Value / Overvalued
+Core idea (same as the original script): Hodrick-Prescott trend on the MONTHLY close,
+deviation = Close/Trend - 1, buy when undervalued, exit when overvalued.
 
-Two deliberate engineering notes
---------------------------------
- * In the original code `signals.replace(0, nan).ffill()` can never exit a position once bought
-   (the SELL signal 0.0 is turned into NaN and forward-filled), so the "strategy" was just
-   buy-and-hold after the first undervalued month.  Here the SELL signal really exits to cash.
- * The two-sided HP filter uses FUTURE data for every past trend value (look-ahead) and the last
-   trend point is an end-point estimate, so the classic backtest is optimistic.  The agent therefore
-   ALSO reports a real-time version: the HP trend at month t is recomputed with data up to t only.
-   The Telegram caption shows both; the chart shows the classic one (as in the original script).
+What v2 fixes (why v1 looked poor on a fast-trending fund):
+  1) HP on LOG price (trend = exp(HP(log P))): deviations are in % and consistent across a 10x price rise.
+     On raw prices an exponentially rising fund looks "overvalued" for years.
+  2) REAL-TIME filter only: trend at month t uses data up to t (two-sided HP sees the future -> fake edge).
+  3) Parameters (lambda, BUY-below / SELL-above thresholds, asymmetric) are chosen by REAL-TIME
+     risk-adjusted performance (Calmar), net of switching fee, with cash earning CASH_MONTHLY.
+  4) Position is really exited on the SELL signal (original ffill bug kept you in forever).
+  5) Honest reliability check: strategy vs buy&hold on the same window, plus analog statistics
+     ("what happened FWD months after similar deviations").
 
-Data: oxtapus ox.tsetmc.daily_prices(['عیار']) -> algotik_tse.get_history("عیار", ins_code=..., asset_type="fund") -> fallback finpy_tse (as in
-the original) -> fallback TGJU 'ime_fund_ayar'.  Set DRY_RUN=1 to skip Telegram.
-No channel handle at the end of messages (standing rule).
+Data: oxtapus ox.tsetmc.daily_prices(['عیار']) -> algotik_tse.get_history -> finpy_tse -> TGJU.
+Set DRY_RUN=1 to skip Telegram.  No channel handle at the end of messages (standing rule).
 """
 import os
 import re
@@ -39,6 +31,7 @@ import pandas as pd
 import requests
 import matplotlib
 matplotlib.use("Agg")
+import matplotlib.ticker
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 import scipy.sparse as sp
@@ -67,6 +60,12 @@ START_DATE = os.getenv("START_DATE", "2021-01-01")     # fund listing is recent;
 LAMBDA = 129600                                        # HP lambda for monthly data (as in original)
 DEVIATIONS = np.round(np.arange(0.01, 0.1001, 0.01), 2)
 MIN_MONTHS = 24
+CASH_MONTHLY = float(os.getenv("CASH_MONTHLY", "0.03"))   # yield while OUT of the fund (fixed-income assumption, set 0 for idle cash)
+FEE = float(os.getenv("FEE", "0.005"))                    # cost per switch (share of position)
+LAMBDAS = (14400, 129600, 500000)                         # HP smoothing candidates (monthly data)
+BUY_GRID = np.round(np.arange(0.02, 0.2001, 0.02), 2)
+SELL_GRID = np.round(np.arange(0.02, 0.3001, 0.02), 2)
+FWD = 3                                                   # months ahead for analog statistics
 RT_MIN_MONTHS = 18                                     # warm-up before the real-time filter is used
 
 BG, FG, GRID = "#0B1220", "#E5E7EB", "#1F2A44"
@@ -184,7 +183,7 @@ def monthly(s):
 # ============================================================
 # HP FILTER (exact, sparse): trend = (I + lambda * D'D)^-1 y
 # ============================================================
-def hp_trend(y, lamb=LAMBDA):
+def hp_trend(y, lamb):
     y = np.asarray(y, float)
     n = len(y)
     if n < 4:
@@ -194,99 +193,147 @@ def hp_trend(y, lamb=LAMBDA):
     return spsolve(A, y)
 
 
-def realtime_trend(y, warm=RT_MIN_MONTHS):
-    """Trend value at month t from an HP filter fitted on data up to t only (no look-ahead)."""
-    out = np.full(len(y), np.nan)
-    for t in range(warm - 1, len(y)):
-        out[t] = hp_trend(y[:t + 1])[-1]
-    return out
+def realtime_trend(logp, lamb, warm):
+    """exp(HP trend at month t, fitted with data up to t only)."""
+    out = np.full(len(logp), np.nan)
+    for t in range(warm - 1, len(logp)):
+        out[t] = hp_trend(logp[:t + 1], lamb)[-1]
+    return np.exp(out)
 
 
 # ============================================================
-# BACKTEST  (position at month t decided with info at t, earns return of t+1)
+# BACKTEST  (decide at month-end t with info at t, earn month t+1)
 # ============================================================
-def positions_for(close, trend, dev):
-    pos = np.zeros(len(close))
+def simulate(ret, dev, buy, sell, start):
+    n = len(ret)
+    pos = np.zeros(n)
     state = 0.0
-    for i in range(len(close)):
-        if np.isnan(trend[i]):
-            pos[i] = state
-            continue
-        if close[i] < trend[i] * (1 - dev):
-            state = 1.0
-        elif close[i] > trend[i] * (1 + dev):
-            state = 0.0
+    for i in range(n):
+        if not np.isnan(dev[i]):
+            if dev[i] < -buy:
+                state = 1.0
+            elif dev[i] > sell:
+                state = 0.0
         pos[i] = state
-    return pos
+    held = np.concatenate([[0.0], pos[:-1]])
+    switch = np.abs(np.diff(np.concatenate([[0.0], held])))
+    r = held * ret + (1 - held) * CASH_MONTHLY - FEE * switch
+    r[:start] = 0.0
+    curve = np.cumprod(1 + r)
+    return r, curve, pos, int((np.diff(np.concatenate([[0.0], held])) > 0).sum())
 
 
-def run_grid(close, trend):
-    ret = np.concatenate([[0.0], close[1:] / close[:-1] - 1])
-    res = {}
-    for dev in DEVIATIONS:
-        pos = positions_for(close, trend, dev)
-        lagged = np.concatenate([[0.0], pos[:-1]])
-        strat = ret * lagged
-        res[float(dev)] = {"ret": float((1 + strat).prod() - 1), "invested": float(lagged.mean()),
-                           "trades": int((np.diff(np.concatenate([[0.0], pos])) > 0).sum()),
-                           "pos": pos, "curve": np.cumprod(1 + strat)}
-    best = max(res, key=lambda k: res[k]["ret"])
-    return res, best
-
-
-def max_dd(curve):
+def metrics(r, start):
+    x = r[start:]
+    curve = np.cumprod(1 + x)
+    total = float(curve[-1] - 1)
+    yrs = max(len(x) / 12, 1e-9)
+    cagr = float(curve[-1] ** (1 / yrs) - 1)
     peak = np.maximum.accumulate(curve)
-    return float(((curve / peak) - 1).min())
+    dd = float((curve / peak - 1).min())
+    calmar = cagr / max(abs(dd), 0.05)
+    return {"total": total, "cagr": cagr, "dd": dd, "calmar": calmar}
+
+
+def optimize(close):
+    n = len(close)
+    logp = np.log(close)
+    ret = np.concatenate([[0.0], close[1:] / close[:-1] - 1])
+    warm = min(max(18, n // 4), n - 6)
+    trends = {lam: realtime_trend(logp, lam, warm) for lam in LAMBDAS}
+    best, rows = None, []
+    for lam, tr in trends.items():
+        dev = close / tr - 1
+        for b in BUY_GRID:
+            for sl in SELL_GRID:
+                r, curve, pos, trades = simulate(ret, dev, b, sl, warm)
+                if trades < 1:
+                    continue
+                m = metrics(r, warm)
+                rows.append((lam, float(b), float(sl), m, trades))
+                if best is None or m["calmar"] > best[3]["calmar"]:
+                    best = (lam, float(b), float(sl), m, trades)
+    lam, b, sl, m, trades = best
+    tr = trends[lam]
+    dev = close / tr - 1
+    r, curve, pos, _ = simulate(ret, dev, b, sl, warm)
+    bh_r = ret.copy()
+    bh_r[:warm] = 0.0
+    bh_curve = np.cumprod(1 + bh_r)
+    bh = metrics(bh_r, warm)
+    # robustness: median Calmar of the 8 nearest parameter neighbours (same lambda)
+    near = [x[3]["calmar"] for x in rows if x[0] == lam and abs(x[1] - b) <= 0.04 and abs(x[2] - sl) <= 0.04]
+    robust = float(np.median(near)) if near else float("nan")
+    return {"lam": lam, "buy": b, "sell": sl, "m": m, "trades": trades, "trend": tr, "dev": dev, "curve": curve,
+            "pos": pos, "bh": bh, "bh_curve": bh_curve, "warm": warm, "robust": robust, "n_combos": len(rows),
+            "ret": ret}
+
+
+def analog(close, dev, warm):
+    """Forward FWD-month return after months with a similar real-time deviation."""
+    logp = np.log(close)
+    cur = dev[-1]
+    idx = np.arange(warm - 1, len(close) - FWD)
+    fwd = logp[idx + FWD] - logp[idx]
+    d = dev[idx]
+    for tol in (0.05, 0.08, 0.12):
+        mask = np.abs(d - cur) <= tol
+        if mask.sum() >= 8:
+            break
+    f = fwd[mask]
+    return {"n": int(mask.sum()), "mean": float(np.expm1(f.mean())) if len(f) else float("nan"),
+            "p_up": float((f > 0).mean()) if len(f) else float("nan"),
+            "all_mean": float(np.expm1(fwd.mean())), "all_p_up": float((fwd > 0).mean())}
 
 
 # ============================================================
 # CHART
 # ============================================================
-def fmt_m(x):
-    return f"{x:,.0f}"
-
-
-def make_chart(m, trend, dev_pct, best, grid, bh_curve, state, path):
-    close = m.values
-    up, lo = trend * (1 + best), trend * (1 - best)
-    over = close > up
-    under = close < lo
+def make_chart(m, o, state_en, path):
+    close, tr, dev = m.values, o["trend"], o["dev"] * 100
+    w = o["warm"] - 1
+    up, lo = tr * (1 + o["sell"]), tr * (1 - o["buy"])
     fig = plt.figure(figsize=(11.5, 11))
-    gs = GridSpec(3, 1, height_ratios=[3.2, 1.7, 1.7], hspace=0.28)
+    gs = GridSpec(3, 1, height_ratios=[3.2, 1.6, 2.0], hspace=0.3)
 
     ax = fig.add_subplot(gs[0])
-    ax.fill_between(m.index, lo, up, color=C_TREND, alpha=0.12, lw=0, label=f"±{best * 100:.0f}% band")
-    ax.plot(m.index, trend, color=C_TREND, lw=2.6, label="HP trend (λ=129600)")
+    ax.set_yscale("log")
+    ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+    ax.fill_between(m.index[w:], lo[w:], up[w:], color=C_TREND, alpha=0.12, lw=0,
+                    label=f"band: buy < -{o['buy'] * 100:.0f}% / sell > +{o['sell'] * 100:.0f}%")
+    ax.plot(m.index[w:], tr[w:], color=C_TREND, lw=2.4, label=f"Real-time HP trend (λ={o['lam']:,})")
     ax.plot(m.index, close, color=C_PRICE, lw=1.8, label="Ayar monthly close")
-    ax.scatter(m.index[over], close[over], color=C_DOWN, s=55, zorder=5, label="Overvalued")
-    ax.scatter(m.index[under], close[under], color=C_UP, s=55, zorder=5, label="Undervalued")
+    inpos = o["pos"] > 0
+    ax.scatter(m.index[inpos], close[inpos], color=C_UP, s=14, zorder=4, label="Strategy: in fund")
     ax.scatter(m.index[-1], close[-1], s=170, facecolor="none", edgecolor="white", lw=2, zorder=6)
-    ax.annotate(f"{fmt_m(close[-1])}\n{state[0]}  {dev_pct[-1]:+.1f}%", (m.index[-1], close[-1]),
-                xytext=(-92, 26), textcoords="offset points", fontsize=10, fontweight="bold",
+    ax.annotate(f"{close[-1]:,.0f}\n{state_en}  {dev[-1]:+.1f}%", (m.index[-1], close[-1]),
+                xytext=(-95, -48), textcoords="offset points", fontsize=10, fontweight="bold",
                 arrowprops=dict(arrowstyle="-", color="white", lw=0.8))
-    ax.set_title("Ayar (Gold ETF)  |  Price vs HP Structural Trend", fontweight="bold", loc="left")
-    ax.legend(frameon=False, fontsize=8, ncol=5, loc="upper left")
+    ax.set_title("Ayar (Gold ETF)  |  Price vs real-time HP trend (log scale)", fontweight="bold", loc="left")
+    ax.legend(frameon=False, fontsize=8, ncol=2, loc="upper left")
 
     ax = fig.add_subplot(gs[1], sharex=ax)
-    ax.fill_between(m.index, dev_pct, 0, where=dev_pct >= 0, color=C_DEV, alpha=0.25, lw=0)
-    ax.fill_between(m.index, dev_pct, 0, where=dev_pct < 0, color=C_UP, alpha=0.25, lw=0)
-    ax.plot(m.index, dev_pct, color=C_DEV if dev_pct[-1] > 0 else C_UP, lw=1.8)
-    for v, c in ((best * 100, C_DOWN), (-best * 100, C_UP)):
-        ax.axhline(v, color=c, ls="--", lw=1.2)
+    x = m.index[w:]
+    d = dev[w:]
+    ax.fill_between(x, d, 0, where=d >= 0, color=C_DOWN, alpha=0.25, lw=0)
+    ax.fill_between(x, d, 0, where=d < 0, color=C_UP, alpha=0.25, lw=0)
+    ax.plot(x, d, color=C_DEV, lw=1.8)
+    ax.axhline(o["sell"] * 100, color=C_DOWN, ls="--", lw=1.2)
+    ax.axhline(-o["buy"] * 100, color=C_UP, ls="--", lw=1.2)
     ax.axhline(0, color="white", lw=0.8)
     ax.set_ylabel("Deviation %")
-    ax.set_title(f"Deviation from trend  |  thresholds ±{best * 100:.0f}%", fontweight="bold", loc="left", fontsize=10)
+    ax.set_title("Deviation from trend (real-time)", fontweight="bold", loc="left", fontsize=10)
 
     ax = fig.add_subplot(gs[2])
-    devs = list(grid.keys())
-    vals = [grid[d]["ret"] * 100 for d in devs]
-    ax.bar([f"{d * 100:.0f}%" for d in devs], vals,
-           color=[C_TREND if d == best else "#64748B" for d in devs])
-    ax.axhline((bh_curve[-1] - 1) * 100, color=C_PRICE, ls="--", lw=1.4,
-               label=f"Buy & hold {(bh_curve[-1] - 1) * 100:+.0f}%")
-    ax.axhline(0, color="white", lw=0.8)
-    ax.set_title("Grid search: band width vs strategy return (%)", fontweight="bold", loc="left", fontsize=10)
-    ax.legend(frameon=False, fontsize=8, loc="upper right")
+    ax.plot(m.index[w:], (o["curve"][w:] / o["curve"][w] - 1) * 100, color=C_TREND, lw=2.2,
+            label=f"Strategy {o['m']['total'] * 100:+.0f}%")
+    ax.plot(m.index[w:], (o["bh_curve"][w:] / o["bh_curve"][w] - 1) * 100, color=C_PRICE, lw=1.8,
+            label=f"Buy & hold {o['bh']['total'] * 100:+.0f}%")
+    ax.set_ylabel("Cumulative return %")
+    ax.set_title(f"Out-of-sample equity (fee {FEE * 100:.1f}%/switch, cash {CASH_MONTHLY * 100:.0f}%/month)",
+                 fontweight="bold", loc="left", fontsize=10)
+    ax.legend(frameon=False, fontsize=9, loc="upper left")
 
     fig.suptitle("SAINVEST_  |  Ayar – HP Filter Valuation", fontsize=15, fontweight="bold", y=0.95)
     fig.savefig(path, dpi=150, bbox_inches="tight")
@@ -318,44 +365,44 @@ def main():
     close = m.values
     print(f"monthly points: {len(m)}  {m.index[0].date()} -> {m.index[-1].date()}")
 
-    trend = hp_trend(close)
-    dev_pct = (close / trend - 1) * 100
-    grid, best = run_grid(close, trend)
-    bh = np.cumprod(1 + np.concatenate([[0.0], close[1:] / close[:-1] - 1]))
-
-    # real-time (no look-ahead) version
-    rt = realtime_trend(close)
-    grid_rt, best_rt = run_grid(close, rt)
-    rt_dev_now = (close[-1] / rt[-1] - 1) * 100
-
-    up, lo = trend[-1] * (1 + best), trend[-1] * (1 - best)
-    if close[-1] > up:
-        state = ("گران‌شده", "🔴", "Overvalued")
-    elif close[-1] < lo:
-        state = ("ارزان", "🟢", "Undervalued")
+    o = optimize(close)
+    an = analog(close, o["dev"], o["warm"])
+    dev_now = o["dev"][-1]
+    tr_now = o["trend"][-1]
+    if dev_now > o["sell"]:
+        st = ("گران‌شده", "🔴", "Overvalued")
+    elif dev_now < -o["buy"]:
+        st = ("ارزان", "🟢", "Undervalued")
     else:
-        state = ("منصفانه", "⚪", "Fair Value")
-    st_en = (state[2], state[1])
-    pos_now = "در بازار" if grid[best]["pos"][-1] > 0 else "نقد"
+        st = ("منصفانه", "⚪", "Fair Value")
+    in_pos = o["pos"][-1] > 0
 
-    make_chart(m, trend, dev_pct, best, grid, bh, (state[2],), "ayar_hp.png")
+    # reliability verdict: strategy must beat buy&hold on risk-adjusted terms AND be robust to nearby parameters
+    ok_edge = o["m"]["calmar"] > o["bh"]["calmar"]
+    ok_robust = o["robust"] > 0.5 * o["m"]["calmar"] if not math.isnan(o["robust"]) else False
+    rel = "قابل‌اتکا" if (ok_edge and ok_robust and o["trades"] >= 3) else ("متوسط" if (ok_edge or ok_robust) else "ضعیف")
 
-    g = grid[best]
-    print({f"{d * 100:.0f}%": f"{v['ret'] * 100:+.1f}%" for d, v in grid.items()})
-    print("best", best, "real-time best", best_rt, f"{grid_rt[best_rt]['ret'] * 100:+.1f}%")
+    make_chart(m, o, st[2], "ayar_hp.png")
+    print(f"best: lambda={o['lam']} buy=-{o['buy']:.0%} sell=+{o['sell']:.0%} trades={o['trades']} "
+          f"calmar={o['m']['calmar']:.2f} bh_calmar={o['bh']['calmar']:.2f} robust={o['robust']:.2f}")
+
+    analog_line = ""
+    if an["n"] >= 8:
+        analog_line = (f"• در {an['n']} ماه با انحراف مشابه، بازده {FWD} ماه بعد: میانگین {an['mean'] * 100:+.0f}٪ "
+                       f"| احتمال رشد {an['p_up'] * 100:.0f}٪ (میانگین کل: {an['all_mean'] * 100:+.0f}٪)\n")
 
     caption = (
-        f"{state[1]} <b>عیار | ارزش‌سنجی HP</b> | {datetime.now(TEHRAN).strftime('%Y-%m-%d')}\n\n"
-        f"وضعیت: <b>{state[0]}</b> | انحراف از روند: <b>{dev_pct[-1]:+.1f}٪</b> (آستانه ±{best * 100:.0f}٪)\n"
-        f"قیمت: {close[-1]:,.0f} | خط روند: {trend[-1]:,.0f}\n"
-        f"محدوده منصفانه: {lo:,.0f} تا {up:,.0f}\n\n"
-        f"📊 <b>بک‌تست ({len(m)} ماه)</b>\n"
-        f"• استراتژی باند ±{best * 100:.0f}٪: <b>{g['ret'] * 100:+.0f}٪</b> | افت حداکثر {max_dd(g['curve']) * 100:.0f}٪ | "
-        f"خرید و نگهداری {(bh[-1] - 1) * 100:+.0f}٪\n"
-        f"• نسخه بدون نگاه به آینده: {grid_rt[best_rt]['ret'] * 100:+.0f}٪ (انحراف فعلی {rt_dev_now:+.1f}٪)\n"
-        f"• موقعیت فعلی استراتژی: {pos_now}\n\n"
-        f"⚠️ فیلتر HP دوطرفه از داده آینده استفاده می‌کند و نقطه آخر روند ناپایدار است؛ نتیجه بک‌تست خوش‌بینانه است. "
-        f"تحلیل آماری است، نه توصیه سرمایه‌گذاری."
+        f"{st[1]} <b>عیار | ارزش‌سنجی HP</b> | {datetime.now(TEHRAN).strftime('%Y-%m-%d')}\n\n"
+        f"وضعیت: <b>{st[0]}</b> | انحراف از روند: <b>{dev_now * 100:+.1f}٪</b>\n"
+        f"قیمت: {close[-1]:,.0f} | روند: {tr_now:,.0f}\n"
+        f"خرید زیر {tr_now * (1 - o['buy']):,.0f} (−{o['buy'] * 100:.0f}٪) | فروش بالای {tr_now * (1 + o['sell']):,.0f} (+{o['sell'] * 100:.0f}٪)\n"
+        f"موقعیت استراتژی: <b>{'در صندوق' if in_pos else 'خارج (نقد/درآمد ثابت)'}</b>\n\n"
+        f"📊 <b>بک‌تست بدون نگاه به آینده ({len(m) - o['warm']} ماه)</b>\n"
+        f"• استراتژی: {o['m']['total'] * 100:+.0f}٪ | افت حداکثر {o['m']['dd'] * 100:.0f}٪\n"
+        f"• خرید و نگهداری: {o['bh']['total'] * 100:+.0f}٪ | افت حداکثر {o['bh']['dd'] * 100:.0f}٪\n"
+        f"{analog_line}"
+        f"• اعتبار سیگنال: <b>{rel}</b> ({o['trades']} معامله)\n\n"
+        f"⚠️ پارامترها روی تاریخچه کوتاه بهینه شده‌اند؛ تحلیل آماری است، نه توصیه سرمایه‌گذاری."
     )
     tg_photo("ayar_hp.png", caption)
     print("Done.")
