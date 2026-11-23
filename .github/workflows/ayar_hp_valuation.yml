@@ -1,0 +1,27 @@
+name: Ayar HP Valuation to Telegram
+
+on:
+  schedule:
+    - cron: "47 6 * * 6,0,1,2,3"  # شنبه تا چهارشنبه، 10:17 صبح تهران (UTC+3:30) = 06:47 UTC
+  workflow_dispatch: {}
+
+jobs:
+  run-agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install numpy pandas scipy matplotlib requests "algotik-tse>=1.1.0" finpy-tse
+
+      - name: Run Ayar HP valuation
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python ayar_hp_valuation.py
