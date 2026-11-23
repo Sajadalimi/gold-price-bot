@@ -18,10 +18,11 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install numpy pandas scipy matplotlib requests "algotik-tse>=1.1.0"
+        run: pip install numpy pandas scipy matplotlib requests "algotik-tse>=1.1.0" oxtapus
 
       - name: Run portfolio optimizer
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
+          NAVASAN_API_KEY: ${{ secrets.NAVASAN_API_KEY }}
         run: python portfolio_optimizer_agent.py
