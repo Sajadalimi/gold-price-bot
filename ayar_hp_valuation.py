@@ -23,7 +23,7 @@ Two deliberate engineering notes
    ALSO reports a real-time version: the HP trend at month t is recomputed with data up to t only.
    The Telegram caption shows both; the chart shows the classic one (as in the original script).
 
-Data: algotik_tse.get_history("عیار", ins_code=..., asset_type="fund") -> fallback finpy_tse (as in
+Data: oxtapus ox.tsetmc.daily_prices(['عیار']) -> algotik_tse.get_history("عیار", ins_code=..., asset_type="fund") -> fallback finpy_tse (as in
 the original) -> fallback TGJU 'ime_fund_ayar'.  Set DRY_RUN=1 to skip Telegram.
 No channel handle at the end of messages (standing rule).
 """
@@ -119,8 +119,28 @@ def _to_series(df):
     return s if len(s) else None
 
 
+def _ox_prices():
+    import oxtapus as ox
+    end = datetime.now().date()
+    d = ox.tsetmc.daily_prices(symbols=[SYMBOL], start="1400/01/01", end=str(end), progress=False)
+    dd = d.to_dict(as_series=False)
+    dc = "trading_date" if "trading_date" in dd else next(c for c in dd if "date" in c.lower())
+    cc = "close_price" if "close_price" in dd else next(c for c in dd if "close" in c.lower())
+    s = pd.Series(dd[cc], index=pd.to_datetime(dd[dc])).astype(float).dropna()
+    s = s[s > 0]
+    return s[~s.index.duplicated(keep="last")].sort_index()
+
+
 def load_prices():
     errs = []
+    try:
+        s = _ox_prices()
+        if len(s) > 150:
+            print(f"data: oxtapus tsetmc.daily_prices -> {len(s)} daily rows")
+            return s
+        errs.append(f"oxtapus: only {len(s)} rows")
+    except Exception as e:  # noqa
+        errs.append(f"oxtapus: {str(e)[:100]}")
     if att is not None:
         for kw in ({"symbol": SYMBOL, "ins_code": INS_CODE, "asset_type": "fund"},
                    {"symbol": SYMBOL, "asset_type": "fund"}, {"symbol": SYMBOL}):
