@@ -18,7 +18,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install numpy pandas scipy matplotlib requests "algotik-tse>=1.1.0" finpy-tse
+        run: pip install numpy pandas scipy matplotlib requests "algotik-tse>=1.1.0" oxtapus
 
       - name: Run Ayar HP valuation
         env:
