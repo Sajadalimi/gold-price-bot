@@ -41,6 +41,7 @@ Set DRY_RUN=1 to print everything and skip Telegram.
 """
 
 import os
+import re
 import math
 import warnings
 from datetime import datetime, timedelta
@@ -125,6 +126,14 @@ OX_SYMBOLS = {"TEPIX": os.getenv("OX_TEPIX_SYMBOLS", "شاخص کل").split(",")
               "Gold18": os.getenv("OX_GOLD18_SYMBOLS", "عیار").split(","),   # gold-fund proxy
               "USD": []}
 NAVASAN_ITEM = {"Gold18": "18ayar", "USD": "usd_sell"}
+# direct tgju.org slugs (same mechanism the TEPIX regression agent used); override with TGJU_<ASSET>_SLUG
+TGJU_DIRECT = {"TEPIX": ["bourse", "tse_index", "tepix", "tedpix", "tse"],
+               "Gold18": ["geram18"],
+               "USD": ["price_dollar_rl"]}
+TGJU_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                              "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Accept": "application/json, text/plain, */*", "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.8",
+                "Referer": "https://www.tgju.org/"}
 
 ENSEMBLE = {"resampled_msr": 0.30, "mean_cvar": 0.25, "erc": 0.15, "hrp": 0.15, "min_var": 0.15}
 METHOD_LABEL = {"resampled_msr": "Resampled MSR", "mean_cvar": "Mean-CVaR", "erc": "Risk Parity",
@@ -153,6 +162,53 @@ def try_algotik(slug):
     if df is None or len(df) == 0:
         return None
     return _clean(df["Close"])
+
+
+_FA_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٫٬", "0123456789.,")
+_DATE_RE = re.compile(r"(20\d\d)[/-](\d{1,2})[/-](\d{1,2})")
+
+
+def _num(x):
+    t = re.sub(r"<[^>]+>", "", str(x)).translate(_FA_DIGITS).replace(",", "").replace("\u066c", "").strip()
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
+def try_tgju_direct(slug):
+    """tgju.org indicator history (rows: open, low, high, close, change, change%, date_gregorian, date_jalali)."""
+    url = f"https://api.tgju.org/v1/market/indicator/summary-table-data/{slug}"
+    data = None
+    for params in ({"lang": "fa", "order_dir": "asc"}, None):
+        r = requests.get(url, params=params, headers=TGJU_HEADERS, timeout=40)
+        if r.status_code != 200:
+            continue
+        try:
+            data = r.json().get("data")
+        except Exception:  # noqa
+            data = None
+        if data:
+            break
+    if not data:
+        return None
+    dates, closes = [], []
+    for row in data:
+        cells = list(row.values()) if isinstance(row, dict) else list(row)
+        d = None
+        for c in cells:
+            m = _DATE_RE.search(re.sub(r"<[^>]+>", "", str(c)).translate(_FA_DIGITS))
+            if m:
+                d = pd.Timestamp(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                break
+        nums = [_num(c) for c in cells[:4]]
+        if d is None or len(nums) < 4 or nums[3] is None:
+            continue
+        dates.append(d)
+        closes.append(nums[3])
+    if not dates:
+        return None
+    return _clean(pd.Series(closes, index=dates))
 
 
 def tgju_names():
@@ -190,6 +246,9 @@ def discover_slugs(asset, names):
 
 def try_oxtapus(symbols):
     if ox is None or not symbols:
+        return None
+    if not hasattr(ox, "daily_prices"):
+        print("  installed oxtapus has no daily_prices (API differs by version) - skipping")
         return None
     end = datetime.now().date()
     start = end - timedelta(days=int(LOOKBACK_ROWS * 1.5))
@@ -231,22 +290,46 @@ _NAMES_CACHE = {}
 
 
 def get_series(asset):
-    env_slug = os.getenv(f"{asset.upper()}_SLUG")
     tried = []
-    if att is not None:
-        cands = ([env_slug] if env_slug else []) + STATIC_SLUGS[asset]
+
+    def direct():
+        env = os.getenv(f"TGJU_{asset.upper()}_SLUG") or os.getenv(f"{asset.upper()}_SLUG")
+        for slug in list(dict.fromkeys(([env] if env else []) + TGJU_DIRECT[asset])):
+            try:
+                s = try_tgju_direct(slug)
+                if s is not None and len(s) >= MIN_ROWS:
+                    print(f"{asset}: tgju.org direct slug '{slug}' -> {len(s)} rows")
+                    return s
+                tried.append(f"tgju:{slug}")
+                print(f"{asset}: tgju direct '{slug}' -> no/short data")
+            except Exception as e:  # noqa
+                tried.append(f"tgju:{slug}")
+                print(f"{asset}: tgju direct '{slug}' failed: {str(e)[:110]}")
+        return None
+
+    def algotik():
+        if att is None:
+            return None
+        env = os.getenv(f"{asset.upper()}_SLUG")
         if "names" not in _NAMES_CACHE:
             _NAMES_CACHE["names"] = tgju_names()
         disc = discover_slugs(asset, _NAMES_CACHE["names"])
-        for slug in list(dict.fromkeys(cands + disc)):
+        for slug in list(dict.fromkeys(([env] if env else []) + STATIC_SLUGS[asset] + disc)):
             try:
                 s = try_algotik(slug)
                 if s is not None and len(s) >= MIN_ROWS:
                     print(f"{asset}: algotik_tse slug '{slug}' -> {len(s)} rows")
                     return s
             except Exception as e:  # noqa
-                tried.append(slug)
-                print(f"{asset}: algotik slug '{slug}' failed: {str(e)[:110]}")
+                tried.append(f"algotik:{slug}")
+                print(f"{asset}: algotik slug '{slug}' failed: {str(e)[:90]}")
+        return None
+
+    order = (direct, algotik) if asset == "TEPIX" else (algotik, direct)
+    for fn in order:
+        s = fn()
+        if s is not None:
+            return s
     print(f"{asset}: trying oxtapus...")
     s = try_oxtapus(OX_SYMBOLS.get(asset, []))
     if s is not None:
@@ -259,10 +342,8 @@ def get_series(asset):
                 return s
         except Exception as e:  # noqa
             print(f"{asset}: navasan failed: {e}")
-    hint = _NAMES_CACHE.get("names", [])
-    hint = [n for n in hint if any(k.lower() in n.lower() for k in DISCOVER_KW[asset])][:30]
-    raise RuntimeError(f"No data for {asset}. Tried slugs {tried}. Set env {asset.upper()}_SLUG to one of the "
-                       f"TGJU names, e.g. {hint}")
+    raise RuntimeError(f"No data for {asset}. Tried: {tried}. Set TGJU_{asset.upper()}_SLUG to the slug in the "
+                       f"tgju.org/profile/<slug> page URL.")
 
 
 def load_market():
