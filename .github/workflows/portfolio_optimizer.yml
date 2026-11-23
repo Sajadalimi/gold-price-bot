@@ -1,0 +1,27 @@
+name: Portfolio Optimizer (1-Month) to Telegram
+
+on:
+  schedule:
+    - cron: "13 7 * * 6"  # شنبه، 10:43 صبح تهران (UTC+3:30) = 07:13 UTC
+  workflow_dispatch: {}
+
+jobs:
+  run-agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install numpy pandas scipy matplotlib requests "algotik-tse>=1.1.0"
+
+      - name: Run portfolio optimizer
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python portfolio_optimizer_agent.py
