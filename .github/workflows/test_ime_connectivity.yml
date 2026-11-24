@@ -1,0 +1,23 @@
+name: Test IME and TSETMC Connectivity
+
+on:
+  workflow_dispatch: {}  # دستی از تب Actions اجرا کن
+
+jobs:
+  test-connectivity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        continue-on-error: true
+        run: pip install requests oxtapus ime-mcp
+
+      - name: Run connectivity test
+        run: python test_ime_connectivity.py
