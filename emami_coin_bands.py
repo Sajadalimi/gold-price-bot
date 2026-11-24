@@ -20,7 +20,7 @@ NAVASAN_API_KEY = os.environ.get("NAVASAN_API_KEY")  # optional fallback
 
 TEHRAN = ZoneInfo("Asia/Tehran")
 LOOKBACK_DAYS = 3000
-CEIL_MULT = 4
+CEIL_MULT = 1.5
 FORECAST_DAYS = 90
 IMG = "emami_coin_bands.png"
 
