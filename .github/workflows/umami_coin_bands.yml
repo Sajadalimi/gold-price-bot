@@ -1,0 +1,28 @@
+name: Emami Coin Bands to Telegram
+
+on:
+  schedule:
+    - cron: "17 7 * * *"  # 10:47 Tehran (UTC+3:30)
+  workflow_dispatch: {}
+
+jobs:
+  send-chart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install algotik-tse pandas numpy matplotlib requests
+
+      - name: Run script
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          NAVASAN_API_KEY: ${{ secrets.NAVASAN_API_KEY }}
+        run: python emami_coin_bands.py
