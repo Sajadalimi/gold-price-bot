@@ -58,7 +58,59 @@ def fetch_navasan():
     return df.set_index("date")["close"]
 
 
+def fetch_tgju(slug="sekee"):
+    """Direct TGJU history (سکه امامی). Values are Rial -> converted to Toman."""
+    import re
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Referer": f"https://www.tgju.org/profile/{slug}",
+    }
+    url = f"https://api.tgju.org/v1/market/indicator/summary-table-data/{slug}"
+    rows, start, page = [], 0, 1000
+    while len(rows) < LOOKBACK_DAYS:
+        r = requests.get(url, headers=headers, timeout=30,
+                         params={"lang": "fa", "order_dir": "desc", "draw": 1,
+                                 "start": start, "length": page})
+        r.raise_for_status()
+        chunk = r.json().get("data", [])
+        if not chunk:
+            break
+        rows += chunk
+        start += page
+        if len(chunk) < page:
+            break
+
+    def num(x):
+        x = re.sub(r"<[^>]+>", "", str(x)).replace(",", "").strip()
+        try:
+            return float(x)
+        except ValueError:
+            return np.nan
+
+    out = {}
+    for row in rows:
+        # row: [open, low, high, close, change, change%, gregorian date, jalali date]
+        date = next((pd.to_datetime(re.sub(r"<[^>]+>", "", str(c)).strip(), errors="coerce")
+                     for c in row if re.match(r"^\s*20\d{2}[/-]\d{2}[/-]\d{2}", re.sub(r"<[^>]+>", "", str(c)))),
+                    pd.NaT)
+        close = num(row[3])
+        if pd.notna(date) and pd.notna(close) and close > 0:
+            out[date.normalize()] = close / 10.0  # Rial -> Toman
+    s = pd.Series(out).sort_index()
+    print(f"TGJU rows: {len(s)} ({s.index.min().date()} -> {s.index.max().date()})")
+    return s
+
+
 def get_price():
+    try:
+        s = fetch_tgju()
+        if len(s) >= 300:
+            return s
+        print("TGJU history too short, trying fallbacks")
+    except Exception as e:
+        print(f"TGJU direct failed: {e}")
     try:
         s = fetch_algotik()
         if len(s) >= 300:
