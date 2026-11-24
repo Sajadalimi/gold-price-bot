@@ -27,16 +27,37 @@ IMG = "emami_coin_bands.png"
 
 # ---------------------------------------------------------------- data
 def fetch_algotik():
-    df = att.get_currency(
-        name="sekeh",  # سکه امامی (TGJU)
-        limit=LOOKBACK_DAYS,
-        date_format="gregorian",
-        ascending=True,
-        progress=False,
-    ).copy()
-    s = pd.to_numeric(df["Close"], errors="coerce").dropna()
-    s.index = pd.to_datetime(df.index).tz_localize(None).normalize()
-    return s[~s.index.duplicated(keep="last")]
+    # asset name differs between algotik_tse versions -> try candidates
+    candidates = ["seke", "sekee", "sekeh", "sekke", "sekkeh", "sekeh-emami", "seke-emami"]
+    try:
+        assets = att.list_tgju_assets()
+        print("TGJU assets matching 'sek':")
+        txt = assets.to_string() if hasattr(assets, "to_string") else str(assets)
+        for line in txt.splitlines():
+            if "sek" in line.lower() or "سکه" in line:
+                print("  ", line)
+    except Exception as e:
+        print(f"list_tgju_assets failed: {e}")
+
+    last_err = None
+    for name in candidates:
+        try:
+            df = att.get_currency(
+                name=name,
+                limit=LOOKBACK_DAYS,
+                date_format="gregorian",
+                ascending=True,
+                progress=False,
+            ).copy()
+            s = pd.to_numeric(df["Close"], errors="coerce").dropna()
+            if len(s) < 300:
+                continue
+            s.index = pd.to_datetime(df.index).tz_localize(None).normalize()
+            print(f"algotik asset used: {name} ({len(s)} rows, last={s.iloc[-1]:,.0f})")
+            return s[~s.index.duplicated(keep="last")]
+        except Exception as e:
+            last_err = e
+    raise RuntimeError(f"no valid TGJU asset name worked: {last_err}")
 
 
 def fetch_navasan():
@@ -70,7 +91,7 @@ def fetch_tgju(slug="sekee"):
     url = f"https://api.tgju.org/v1/market/indicator/summary-table-data/{slug}"
     rows, start, page = [], 0, 1000
     while len(rows) < LOOKBACK_DAYS:
-        r = requests.get(url, headers=headers, timeout=30,
+        r = requests.get(url, headers=headers, timeout=12,
                          params={"lang": "fa", "order_dir": "desc", "draw": 1,
                                  "start": start, "length": page})
         r.raise_for_status()
