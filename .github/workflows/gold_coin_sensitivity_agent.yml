@@ -1,0 +1,28 @@
+name: Gold 18K and Emami Coin Sensitivity Tables to Telegram
+
+on:
+  schedule:
+    - cron: "37 6 * * *"  # 10:07 صبح تهران (UTC+3:30) = 06:37 UTC
+  workflow_dispatch: {}
+
+jobs:
+  send-tables:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install algotik-tse yfinance pandas numpy requests matplotlib
+
+      - name: Run script
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          NAVASAN_API_KEY: ${{ secrets.NAVASAN_API_KEY }}
+        run: python gold_coin_sensitivity_agent.py
