@@ -118,39 +118,28 @@ def exp_regression(series):
 # CHART
 # ------------------------------------------------------------
 
-BG = "#0B0F19"
-PANEL = "#111827"
-GRID = "#1F2937"
-TXT = "#E5E7EB"
-MUTED = "#9CA3AF"
+BG = "#0A0E17"
+PANEL = "#0F1626"
+GRID = "#1E293B"
+TXT = "#F1F5F9"
+MUTED = "#94A3B8"
 
-STYLE = {
-    "price": dict(color="#F9FAFB", lw=1.1, alpha=0.9),
-    "MA65": dict(color="#38BDF8", lw=1.3),
-    "MA85": dict(color="#34D399", lw=1.3),
-    "MA160": dict(color="#FBBF24", lw=1.5),
-    "MA240": dict(color="#F97316", lw=2.2),
-    "MA370": dict(color="#A78BFA", lw=2.2),
-    "MA370x1.1": dict(color="#FCA5A5", lw=1.2, ls="--"),
-    "MA370x1.3": dict(color="#F87171", lw=1.3, ls="--"),
-    "MA370x1.6": dict(color="#DC2626", lw=1.8, ls="--"),
-}
-LABELS = {
-    "price": "Gold 18K",
-    "MA65": "MA 65",
-    "MA85": "MA 85",
-    "MA160": "MA 160",
-    "MA240": "MA 240 (Arbitrage)",
-    "MA370": "MA 370",
-    "MA370x1.1": "MA 370 × 1.1",
-    "MA370x1.3": "MA 370 × 1.3",
-    "MA370x1.6": "MA 370 × 1.6",
-}
+SERIES = [
+    # key, label, color, lw, ls, zorder
+    ("MA370x1.6", "370×1.6", "#EF4444", 1.6, (0, (5, 3)), 3),
+    ("MA370x1.3", "370×1.3", "#FB923C", 1.5, (0, (5, 3)), 3),
+    ("MA370x1.1", "370×1.1", "#FACC15", 1.4, (0, (5, 3)), 3),
+    ("MA370", "MA 370", "#A78BFA", 2.8, "-", 5),
+    ("MA240", "MA 240 (Arb.)", "#F97316", 2.8, "-", 5),
+    ("MA160", "MA 160", "#22D3EE", 1.8, "-", 4),
+    ("MA85", "MA 85", "#34D399", 1.4, "-", 4),
+    ("MA65", "MA 65", "#60A5FA", 1.2, "-", 4),
+]
 
 
 def fmt_num(x, _=None):
     if x >= 1e9:
-        return f"{x / 1e9:.1f}B"
+        return f"{x / 1e9:.2f}B"
     if x >= 1e6:
         return f"{x / 1e6:.1f}M"
     if x >= 1e3:
@@ -158,62 +147,146 @@ def fmt_num(x, _=None):
     return f"{x:.0f}"
 
 
+def spread_labels(items, log_gap):
+    """items: list of (key, y). Returns dict key->adjusted y with min gap in log space."""
+    items = sorted(items, key=lambda t: t[1])
+    pos = [np.log(y) for _, y in items]
+    adj = pos[:]
+    for _ in range(200):
+        moved = False
+        for i in range(1, len(adj)):
+            if adj[i] - adj[i - 1] < log_gap:
+                push = (log_gap - (adj[i] - adj[i - 1])) / 2
+                adj[i] += push
+                adj[i - 1] -= push
+                moved = True
+        if not moved:
+            break
+    return {k: float(np.exp(v)) for (k, _), v in zip(items, adj)}
+
+
 def make_chart(df, reg240, reg1600):
+    plt.rcParams["font.family"] = "DejaVu Sans"
     start = df["MA370"].first_valid_index() or df.index[0]
-    d = df.loc[start:]
+    d = df.loc[start:].copy()
+    last_date = d.index[-1]
+    span = (last_date - d.index[0]).days
+    x_end = last_date + pd.Timedelta(days=int(span * 0.25))
 
-    fig, ax = plt.subplots(figsize=(16, 9), dpi=170, facecolor=BG)
-    ax.set_facecolor(PANEL)
-
-    for col in ["MA370x1.6", "MA370x1.3", "MA370x1.1", "MA370", "MA240", "MA160", "MA85", "MA65"]:
-        ax.plot(d.index, d[col], label=LABELS[col], **STYLE[col])
-    ax.plot(d.index, d["price"], label=LABELS["price"], zorder=6, **STYLE["price"])
-
-    # fill between 1.3 and 1.6 (danger zone)
-    ax.fill_between(d.index, d["MA370x1.3"], d["MA370x1.6"], color="#DC2626", alpha=0.07, zorder=1)
-
-    (fit240, r2_240, ann240) = reg240
-    (fit16, r2_16, ann16) = reg1600
+    fit240, r2_240, ann240 = reg240
+    fit16, r2_16, ann16 = reg1600
     f240 = fit240.loc[fit240.index >= start]
     f16 = fit16.loc[fit16.index >= start]
-    ax.plot(f240.index, f240.values, color="#FDBA74", lw=2.0, ls=(0, (6, 3)),
-            label=f"Exp. Regression MA240  (R²={r2_240:.2f}, {ann240 * 100:+.0f}%/yr)", zorder=5)
-    ax.plot(f16.index, f16.values, color="#FF4D6D", lw=2.0, ls=(0, (6, 3)),
-            label=f"Exp. Regression MA370×1.6  (R²={r2_16:.2f}, {ann16 * 100:+.0f}%/yr)", zorder=5)
+
+    fig = plt.figure(figsize=(16, 10.5), dpi=170, facecolor=BG)
+    gs = fig.add_gridspec(2, 1, height_ratios=[3.6, 1], hspace=0.07,
+                          left=0.06, right=0.995, top=0.862, bottom=0.07)
+    ax = fig.add_subplot(gs[0])
+    axr = fig.add_subplot(gs[1], sharex=ax)
+
+    for a in (ax, axr):
+        a.set_facecolor(PANEL)
+        for sp in a.spines.values():
+            sp.set_color(GRID)
+        a.grid(True, color=GRID, lw=0.7, alpha=0.8)
+        a.tick_params(colors=MUTED, labelsize=11)
+
+    # ---------------- main panel ----------------
+    ax.fill_between(d.index, d["MA370x1.1"], d["MA370x1.3"], color="#FACC15", alpha=0.06, lw=0, zorder=1)
+    ax.fill_between(d.index, d["MA370x1.3"], d["MA370x1.6"], color="#FB923C", alpha=0.09, lw=0, zorder=1)
+
+    for key, label, color, lw, ls, z in SERIES:
+        ax.plot(d.index, d[key], color=color, lw=lw, ls=ls, zorder=z, solid_capstyle="round")
+
+    ax.plot(f240.index, f240.values, color="#FDE68A", lw=2.0, ls=(0, (1, 2.2)), zorder=6)
+    ax.plot(f16.index, f16.values, color="#FDA4AF", lw=2.0, ls=(0, (1, 2.2)), zorder=6)
+    ax.plot(d.index, d["price"], color="#FFFFFF", lw=2.4, zorder=8)
 
     ax.set_yscale("log")
+    ymin = min(d["price"].min(), d["MA65"].min(), d["MA370"].min()) * 0.93
+    ymax = max(d["price"].max(), d["MA370x1.6"].max(), f16.max()) * 1.07
+    ax.set_ylim(ymin, ymax)
+    ax.set_xlim(d.index[0], x_end)
+    ax.yaxis.set_major_locator(matplotlib.ticker.LogLocator(base=10, subs=(1, 1.5, 2, 3, 4, 5, 7), numticks=30))
     ax.yaxis.set_major_formatter(FuncFormatter(fmt_num))
-    ax.yaxis.set_minor_formatter(FuncFormatter(fmt_num))
-    ax.tick_params(axis="y", which="both", colors=MUTED, labelsize=10)
-    ax.tick_params(axis="x", colors=MUTED, labelsize=10)
-    ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=6, maxticks=12))
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
-    ax.grid(True, which="major", color=GRID, lw=0.8)
-    ax.grid(True, which="minor", color=GRID, lw=0.4, alpha=0.5)
-    for sp in ax.spines.values():
-        sp.set_color(GRID)
+    ax.yaxis.set_minor_locator(matplotlib.ticker.NullLocator())
+    ax.yaxis.tick_left()
+    plt.setp(ax.get_xticklabels(), visible=False)
 
-    # right-edge value tags
-    last = d.iloc[-1]
-    for col in ["MA370x1.6", "MA370x1.3", "MA370x1.1", "MA370", "MA240", "MA160", "MA85", "MA65"]:
-        ax.annotate(fmt_num(last[col]), (d.index[-1], last[col]), xytext=(6, 0),
-                    textcoords="offset points", color=STYLE[col]["color"], fontsize=8.5,
-                    va="center", fontweight="bold")
-    ax.annotate(fmt_num(last["price"]), (d.index[-1], last["price"]), xytext=(6, 0),
-                textcoords="offset points", color="#FFFFFF", fontsize=9.5,
-                va="center", fontweight="bold",
-                bbox=dict(boxstyle="round,pad=0.25", fc="#374151", ec="none"))
+    # direct right-edge labels (no legend)
+    labels = []
+    for key, label, color, *_ in SERIES:
+        labels.append((key, float(d[key].iloc[-1])))
+    labels.append(("PRICE", float(d["price"].iloc[-1])))
+    labels.append(("REG240", float(f240.iloc[-1])))
+    labels.append(("REG16", float(f16.iloc[-1])))
+    log_gap = (np.log(ymax) - np.log(ymin)) * 0.036
+    adj = spread_labels(labels, log_gap)
 
-    leg = ax.legend(loc="upper left", fontsize=9.5, frameon=True, facecolor=BG,
-                    edgecolor=GRID, labelcolor=TXT, ncol=2)
-    leg.get_frame().set_alpha(0.9)
+    meta = {k: (lab, col) for k, lab, col, *_ in SERIES}
+    meta["PRICE"] = ("Gold 18K", "#FFFFFF")
+    meta["REG240"] = (f"Reg 240 · R² {r2_240:.2f}", "#FDE68A")
+    meta["REG16"] = (f"Reg 370×1.6 · R² {r2_16:.2f}", "#FDA4AF")
+    label_x = last_date + pd.Timedelta(days=int(span * 0.012))
+    for key, y in labels:
+        lab, col = meta[key]
+        txt = f"{lab}  {fmt_num(y)}"
+        is_price = key == "PRICE"
+        ax.annotate(
+            txt, xy=(last_date, y), xytext=(label_x, adj[key]), textcoords="data",
+            color="#0A0E17" if is_price else col, fontsize=11.5 if is_price else 10.5,
+            fontweight="bold", va="center", ha="left", annotation_clip=False, zorder=10,
+            bbox=dict(boxstyle="round,pad=0.28", fc=col if is_price else BG, ec=col, lw=1.0),
+            arrowprops=dict(arrowstyle="-", color=col, lw=0.8, alpha=0.8, shrinkA=0, shrinkB=0),
+        )
 
+    # ---------------- ratio panel ----------------
+    ratio = d["price"] / d["MA370"]
+    axr.axhspan(1.6, max(ratio.max() * 1.05, 1.7), color="#EF4444", alpha=0.10, lw=0)
+    axr.axhspan(1.3, 1.6, color="#FB923C", alpha=0.09, lw=0)
+    axr.axhspan(1.1, 1.3, color="#FACC15", alpha=0.06, lw=0)
+    for lvl, col in [(1.0, "#A78BFA"), (1.1, "#FACC15"), (1.3, "#FB923C"), (1.6, "#EF4444")]:
+        axr.hlines(lvl, d.index[0], last_date, color=col, lw=1.2, ls=(0, (5, 3)) if lvl != 1.0 else "-", alpha=0.9)
+        axr.text(label_x, lvl, f"×{lvl:g}", color=col, fontsize=10.5, fontweight="bold",
+                 va="center", ha="left", clip_on=False,
+                 bbox=dict(boxstyle="round,pad=0.2", fc=PANEL, ec=col, lw=0.8))
+    axr.plot(ratio.index, ratio.values, color="#FFFFFF", lw=1.9)
+    cur = float(ratio.iloc[-1])
+    axr.annotate(f"{cur:.2f}×", xy=(last_date, cur), xytext=(label_x + pd.Timedelta(days=int(span * 0.05)), cur),
+                 textcoords="data", color="#0A0E17", fontsize=11, fontweight="bold", va="center",
+                 annotation_clip=False, bbox=dict(boxstyle="round,pad=0.28", fc="#FFFFFF", ec="none"))
+    axr.set_ylim(min(ratio.min() * 0.97, 0.95), max(ratio.max() * 1.06, 1.7))
+    axr.set_ylabel("Price / MA370", color=MUTED, fontsize=11)
+    axr.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=6, maxticks=10))
+    axr.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+
+    # ---------------- header ----------------
     now = datetime.now(TEHRAN).strftime("%Y-%m-%d")
-    fig.suptitle("SAINVEST_  |  Gold 18K — Moving Averages, Upper Bands & Exponential Regression",
-                 color=TXT, fontsize=16, fontweight="bold", x=0.075, ha="left", y=0.965)
-    ax.set_title(f"Log scale  •  Data: TGJU  •  {now}", color=MUTED, fontsize=10.5, loc="left", pad=10)
+    fig.text(0.06, 0.975, "SAINVEST_", color="#F59E0B", fontsize=15, fontweight="bold", ha="left")
+    fig.text(0.06, 0.937, "Gold 18K  ·  Moving Averages, Upper Bands & Exponential Regression",
+             color=TXT, fontsize=19, fontweight="bold", ha="left")
+    fig.text(0.995, 0.975, f"{now}  ·  TGJU  ·  log scale", color=MUTED, fontsize=11, ha="right")
 
-    fig.tight_layout(rect=[0, 0, 0.985, 0.95])
+    # key stats strip
+    p = float(d["price"].iloc[-1])
+    stats = [
+        ("PRICE", fmt_num(p), "#FFFFFF"),
+        ("vs MA240", f"{(p / d['MA240'].iloc[-1] - 1) * 100:+.1f}%", "#F97316"),
+        ("vs MA370", f"{(p / d['MA370'].iloc[-1] - 1) * 100:+.1f}%", "#A78BFA"),
+        ("to ×1.6 band", f"{(d['MA370x1.6'].iloc[-1] / p - 1) * 100:+.1f}%", "#EF4444"),
+        ("Reg240 growth", f"{ann240 * 100:+.0f}%/yr", "#FDE68A"),
+        ("Reg×1.6 growth", f"{ann16 * 100:+.0f}%/yr", "#FDA4AF"),
+    ]
+    n = len(stats)
+    x0, x1 = 0.06, 0.995
+    w = (x1 - x0) / n
+    for i, (k, v, c) in enumerate(stats):
+        cx = x0 + w * i
+        fig.patches.append(plt.Rectangle((cx + 0.004, 0.870), w - 0.008, 0.026, transform=fig.transFigure,
+                                         fc=PANEL, ec=GRID, lw=1.0))
+        fig.text(cx + 0.012, 0.891, k, color=MUTED, fontsize=10.5, va="center", ha="left")
+        fig.text(cx + w - 0.012, 0.891, v, color=c, fontsize=12.5, fontweight="bold", va="center", ha="right")
+
     fig.savefig(IMAGE_PATH, facecolor=BG)
     plt.close(fig)
     return IMAGE_PATH
