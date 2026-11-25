@@ -1,0 +1,27 @@
+name: Gold Ounce Cost of Carry Model to Telegram
+
+on:
+  schedule:
+    - cron: "41 5 * * *"  # 09:11 صبح تهران (UTC+3:30) = 05:41 UTC
+  workflow_dispatch: {}
+
+jobs:
+  carry-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install yfinance pandas numpy requests matplotlib
+
+      - name: Run script
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python gold_carry_agent.py
