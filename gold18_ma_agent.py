@@ -24,6 +24,8 @@ TGJU_SLUGS = ["geram18", "gold-18", "gold_18"]
 MA_WINDOWS = [65, 85, 160, 240, 370]
 UPPER_MULTIPLIERS = [1.1, 1.3, 1.6]
 IMAGE_PATH = "gold18_ma_chart.png"
+SMI_IMAGE_PATH = "gold18_smi_chart.png"
+SMI_SHORT, SMI_LONG, SMI_SIG = 105, 175, 42
 
 # ------------------------------------------------------------
 # DATA
@@ -293,6 +295,131 @@ def make_chart(df, reg240, reg1600):
 
 
 # ------------------------------------------------------------
+# SMI ERGODIC INDICATOR
+# ------------------------------------------------------------
+
+def compute_smi(price, short_len=SMI_SHORT, long_len=SMI_LONG, sig_len=SMI_SIG):
+    """TradingView 'SMI Ergodic Indicator': TSI (double-smoothed momentum), signal EMA, oscillator."""
+    ema = lambda x, n: x.ewm(span=n, adjust=False).mean()
+    chg = price.diff()
+    num = ema(ema(chg, long_len), short_len)
+    den = ema(ema(chg.abs(), long_len), short_len)
+    erg = 100 * num / den
+    sig = ema(erg, sig_len)
+    osc = erg - sig
+    return pd.DataFrame({"price": price, "erg": erg, "sig": sig, "osc": osc})
+
+
+def make_smi_chart(price, smi):
+    plt.rcParams["font.family"] = "DejaVu Sans"
+    d = smi.iloc[max(long_warm := SMI_LONG + SMI_SHORT, 0):].dropna()
+    if d.empty:
+        d = smi.dropna()
+    last_date = d.index[-1]
+    span = max((last_date - d.index[0]).days, 1)
+    x_end = last_date + pd.Timedelta(days=int(span * 0.17))
+
+    fig = plt.figure(figsize=(16, 10.5), dpi=170, facecolor=BG)
+    gs = fig.add_gridspec(3, 1, height_ratios=[2.2, 1.6, 1.0], hspace=0.07,
+                          left=0.06, right=0.995, top=0.862, bottom=0.07)
+    axp = fig.add_subplot(gs[0])
+    axe = fig.add_subplot(gs[1], sharex=axp)
+    axo = fig.add_subplot(gs[2], sharex=axp)
+    for a in (axp, axe, axo):
+        a.set_facecolor(PANEL)
+        for sp in a.spines.values():
+            sp.set_color(GRID)
+        a.grid(True, color=GRID, lw=0.7, alpha=0.8)
+        a.tick_params(colors=MUTED, labelsize=11)
+    plt.setp(axp.get_xticklabels(), visible=False)
+    plt.setp(axe.get_xticklabels(), visible=False)
+
+    # price panel
+    axp.plot(d.index, d["price"], color="#FFFFFF", lw=2.0)
+    axp.set_yscale("log")
+    axp.yaxis.set_major_locator(matplotlib.ticker.LogLocator(base=10, subs=(1, 1.5, 2, 3, 4, 5, 7), numticks=30))
+    axp.yaxis.set_major_formatter(FuncFormatter(fmt_num))
+    axp.yaxis.set_minor_locator(matplotlib.ticker.NullLocator())
+    # shade bullish / bearish regimes (erg above/below signal)
+    bull = (d["erg"] > d["sig"]).values
+    axp.fill_between(d.index, 0, 1, where=bull, transform=axp.get_xaxis_transform(), color="#22C55E", alpha=0.07, lw=0)
+    axp.fill_between(d.index, 0, 1, where=~bull, transform=axp.get_xaxis_transform(), color="#EF4444", alpha=0.07, lw=0)
+    axp.set_xlim(d.index[0], x_end)
+    axp.annotate(f"Gold 18K  {fmt_num(float(d['price'].iloc[-1]))}", xy=(last_date, float(d["price"].iloc[-1])),
+                 xytext=(last_date + pd.Timedelta(days=int(span * 0.008)), float(d["price"].iloc[-1])),
+                 textcoords="data", color="#0A0E17", fontsize=11, fontweight="bold", va="center", ha="left",
+                 annotation_clip=False, bbox=dict(boxstyle="round,pad=0.28", fc="#FFFFFF", ec="none"))
+
+    # SMI panel
+    axe.axhline(0, color="#475569", lw=1.2)
+    axe.plot(d.index, d["erg"], color="#38BDF8", lw=2.2)
+    axe.plot(d.index, d["sig"], color="#F97316", lw=2.0)
+    axe.fill_between(d.index, d["erg"], d["sig"], where=bull, color="#22C55E", alpha=0.12, lw=0)
+    axe.fill_between(d.index, d["erg"], d["sig"], where=~bull, color="#EF4444", alpha=0.12, lw=0)
+    axe.set_ylabel("SMI Ergodic", color=MUTED, fontsize=11)
+    yr = float(max(d["erg"].max(), d["sig"].max()) - min(d["erg"].min(), d["sig"].min()))
+    gap = yr * 0.09
+    ev, sv = float(d["erg"].iloc[-1]), float(d["sig"].iloc[-1])
+    ly = {"erg": ev, "sig": sv}
+    if abs(ev - sv) < gap:
+        mid = (ev + sv) / 2
+        up, dn = ("erg", "sig") if ev >= sv else ("sig", "erg")
+        ly[up], ly[dn] = mid + gap / 2, mid - gap / 2
+    for key, col, txt in [("erg", "#38BDF8", "ERG"), ("sig", "#F97316", "SIG")]:
+        v = float(d[key].iloc[-1])
+        axe.annotate(f"{txt} {v:+.1f}", xy=(last_date, v),
+                     xytext=(last_date + pd.Timedelta(days=int(span * 0.008)), ly[key]), textcoords="data",
+                     color=col, fontsize=10.5, fontweight="bold", va="center", ha="left",
+                     annotation_clip=False, bbox=dict(boxstyle="round,pad=0.25", fc=BG, ec=col, lw=1.0),
+                     arrowprops=dict(arrowstyle="-", color=col, lw=0.8, shrinkA=0, shrinkB=0))
+
+    # oscillator histogram
+    pos = d["osc"] >= 0
+    axo.bar(d.index[pos], d["osc"][pos], width=1.0, color="#22C55E", alpha=0.85, lw=0)
+    axo.bar(d.index[~pos], d["osc"][~pos], width=1.0, color="#EF4444", alpha=0.85, lw=0)
+    axo.axhline(0, color="#475569", lw=1.2)
+    axo.set_ylabel("Oscillator", color=MUTED, fontsize=11)
+    ov = float(d["osc"].iloc[-1])
+    axo.annotate(f"OSC {ov:+.1f}", xy=(last_date, ov),
+                 xytext=(last_date + pd.Timedelta(days=int(span * 0.008)), ov), textcoords="data",
+                 color="#22C55E" if ov >= 0 else "#EF4444", fontsize=10.5, fontweight="bold",
+                 va="center", ha="left", annotation_clip=False,
+                 bbox=dict(boxstyle="round,pad=0.25", fc=BG, ec="#22C55E" if ov >= 0 else "#EF4444", lw=1.0))
+    axo.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=6, maxticks=10))
+    axo.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+
+    now = datetime.now(TEHRAN).strftime("%Y-%m-%d")
+    fig.text(0.06, 0.975, "SAINVEST_", color="#F59E0B", fontsize=15, fontweight="bold", ha="left")
+    fig.text(0.06, 0.937, "Gold 18K  ·  SMI Ergodic Indicator", color=TXT, fontsize=19, fontweight="bold", ha="left")
+    fig.text(0.995, 0.975, f"{now}  ·  TGJU  ·  Short {SMI_SHORT} / Long {SMI_LONG} / Signal {SMI_SIG}",
+             color=MUTED, fontsize=11, ha="right")
+
+    state = "BULLISH" if d["erg"].iloc[-1] > d["sig"].iloc[-1] else "BEARISH"
+    scol = "#22C55E" if state == "BULLISH" else "#EF4444"
+    cross = np.sign(d["erg"] - d["sig"])
+    last_cross = cross[cross != cross.shift(1)].index[-1]
+    stats = [
+        ("PRICE", fmt_num(float(d["price"].iloc[-1])), "#FFFFFF"),
+        ("ERG", f"{d['erg'].iloc[-1]:+.1f}", "#38BDF8"),
+        ("SIGNAL", f"{d['sig'].iloc[-1]:+.1f}", "#F97316"),
+        ("OSC", f"{ov:+.1f}", "#22C55E" if ov >= 0 else "#EF4444"),
+        ("STATE", state, scol),
+        ("LAST CROSS", last_cross.strftime("%Y-%m-%d"), MUTED),
+    ]
+    n = len(stats); x0, x1 = 0.06, 0.995; w = (x1 - x0) / n
+    for i, (k, v, c) in enumerate(stats):
+        cx = x0 + w * i
+        fig.patches.append(plt.Rectangle((cx + 0.004, 0.870), w - 0.008, 0.026, transform=fig.transFigure,
+                                         fc=PANEL, ec=GRID, lw=1.0))
+        fig.text(cx + 0.012, 0.883, k, color=MUTED, fontsize=10.5, va="center", ha="left")
+        fig.text(cx + w - 0.012, 0.883, v, color=c, fontsize=12.5, fontweight="bold", va="center", ha="right")
+
+    fig.savefig(SMI_IMAGE_PATH, facecolor=BG)
+    plt.close(fig)
+    return SMI_IMAGE_PATH
+
+
+# ------------------------------------------------------------
 # TELEGRAM
 # ------------------------------------------------------------
 
@@ -321,6 +448,14 @@ def main():
         f"💰 قیمت: <b>{last['price']:,.0f}</b>"
     )
     send_photo(path, caption)
+
+    smi = compute_smi(df["price"])
+    smi_path = make_smi_chart(df["price"], smi)
+    smi_caption = (
+        f"🥇 <b>طلای ۱۸ عیار | SMI Ergodic</b>\n"
+        f"📅 {now}  |  {SMI_SHORT}/{SMI_LONG}/{SMI_SIG}"
+    )
+    send_photo(smi_path, smi_caption)
     print("Sent.")
 
 
