@@ -1,0 +1,27 @@
+name: Price-Path Convexity to Telegram
+
+on:
+  schedule:
+    - cron: "47 5 * * 6"  # شنبه، حدود 09:17 صبح تهران (UTC+3:30) - دقیقه غیرگرد برای جلوگیری از تداخل
+  workflow_dispatch: {}
+
+jobs:
+  send-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run script
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python price_path_convexity_agent.py
