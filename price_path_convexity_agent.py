@@ -246,6 +246,14 @@ def analyze_window(prices: pd.Series, n: int) -> dict:
                 spread=spread * 100,                  # Q1 - Q5, % per n-day holding period
                 spread_t=spread / se if se > 0 else np.nan,
             )
+        qnow = min(int(pct / 100.0 * 5), 4)
+        sel = y[m][q[m] == qnow]
+        if len(sel) >= 15:
+            res["cond"] = {
+                "qnow": qnow, "n": int(len(sel)),
+                "mean": float(sel.mean() * 100), "hit": float((sel > 0).mean() * 100),
+                "base_mean": float(y[m].mean() * 100), "base_hit": float((y[m] > 0).mean() * 100),
+            }
     res["stats_ok"] = True
     res["nobs"] = len(df)
     return res
@@ -533,34 +541,36 @@ def build_chart(prices: dict, results: dict, path: str):
 # TELEGRAM
 # ============================================================
 
-def build_caption(results: dict) -> str:
-    lines = ["📐 <b>مانیتور انحنای مسیر قیمت</b> (Gulen &amp; Woeppel، JFQA)", ""]
+def build_caption(results: dict, missing=()) -> str:
+    """Short, decision-oriented caption: direction, historical backtest in the same state, confidence."""
+    lines = ["📐 <b>انحنای مسیر قیمت — سیگنال ماهانه (۲۱ روزه)</b>", ""]
     for key, _en, fa in ASSETS:
         if key not in results:
             continue
         w = results[key]["windows"][PRIMARY_N]
         pc = w["pctile"]
         if pc >= 80:
-            state, em = "محدب (شتاب اخیر، ریسک اصلاح)", "🔴"
+            em, state, call = "🔴", "محدب", "تمایل به اصلاح"
         elif pc <= 20:
-            state, em = "مقعر (افت شتابدار، پتانسیل برگشت)", "🟢"
+            em, state, call = "🟢", "مقعر", "تمایل به صعود"
         else:
-            state, em = "نزدیک به خطی", "🟡"
-        v = verdict(w)
-        ev = {"supported": "معنادار و هم‌جهت با مقاله",
-              "not significant": "از نظر آماری معنادار نیست",
-              "opposite sign": "معنادار ولی خلاف جهت مقاله",
-              "insufficient data": "داده کافی نیست"}[v]
-        t_txt = f" (t={w['beta_t']:+.2f})" if w.get("stats_ok") else ""
-        lines.append(f"{em} <b>{fa}</b>: CON ماهانه {w['con_now']:+.3f} | صدک {pc:.0f} | {state}")
-        lines.append(f"   شواهد روی همین دارایی: {ev}{t_txt}")
-    lines += [
-        "",
-        "ℹ️ مقاله روی سهام (مقطعی) و شاخص S&amp;P 500 تست شده؛ اینجا همان آزمون‌ها برای هر دارایی "
-        "به‌صورت سری زمانی اجرا شده و نتیجه بدون تعدیل گزارش می‌شود.",
-    ]
-    cap = "\n".join(lines)
-    return cap[:1020]
+            em, state, call = "⚪", "خنثی", "بدون سیگنال"
+        lines.append(f"{em} <b>{fa}</b> — {state} (صدک {pc:.0f}) ← <b>{call}</b>")
+
+        c = w.get("cond")
+        if c:
+            lines.append(f"   بک‌تست: در شرایط مشابه میانگین بازده ۲۱ روز بعد {c['mean']:+.1f}٪ "
+                         f"(کل تاریخ {c['base_mean']:+.1f}٪)، مثبت‌شدن {c['hit']:.0f}٪ موارد (n={c['n']})")
+        if call != "بدون سیگنال":
+            v = verdict(w)
+            conf = {"supported": "قوی (معنادار آماری)", "not significant": "ضعیف (معنادار نیست)",
+                    "opposite sign": "برعکس مقاله؛ اتکا نکنید", "insufficient data": "داده کم"}[v]
+            lines.append(f"   اعتبار سیگنال: {conf}")
+        lines.append("")
+    for fa in missing:
+        lines.append(f"⚠️ {fa}: داده در دسترس نبود")
+    lines.append("آزمون سری‌زمانی روی هر دارایی؛ مقاله اصلی روی سهام است. توصیه خرید/فروش نیست.")
+    return "\n".join(lines).strip()[:1020]
 
 
 def send_photo(path: str, caption: str):
@@ -592,7 +602,8 @@ def main(argv):
                      w["pctile"], fmt_t(w.get("beta_t")), verdict(w))
 
     build_chart(prices, results, OUT_PNG)
-    caption = build_caption(results)
+    missing = [fa for k, _en, fa in ASSETS if k not in results]
+    caption = build_caption(results, missing)
     print(caption)
     if send:
         send_photo(OUT_PNG, caption)
