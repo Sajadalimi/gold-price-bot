@@ -18,8 +18,9 @@ Daily agent (runs before 12:00 Tehran time via GitHub Actions) that:
       - Rolling Z-score    : 60-trading-day rolling z of ln P (short-term swing)
 6. Historical-analog backtest: past weeks with a similar regression Z ->
    forward 4/13/26-week return distribution -> probabilistic price scenarios.
-7. Renders the 3-panel dashboard (cream/light theme, English axis labels)
-   and sends photo + Persian text report to Telegram.
+7. Renders ONE dashboard image (header KPIs, price channel, Rolling Z, Regression Z,
+   scenario table; cream theme, English labels) and sends it with a SHORT Persian caption.
+   Data source: TGJU only (algotik_tse), CSV cache as fallback.
 
 ENV:
     BOT_TOKEN, CHAT_ID
@@ -312,7 +313,74 @@ def human_axis(v, _pos):
     return f"{v:,.0f}"
 
 
-def make_chart(reg: dict, fc: dict, path: Path):
+
+def z_zone(z: float):
+    if z >= 3:
+        return "Far above channel (> +3σ)", "#c0392b"
+    if z >= 2:
+        return "Statistically expensive (+2σ to +3σ)", "#c0392b"
+    if z >= 1:
+        return "Above trend (+1σ to +2σ)", "#d98324"
+    if z > -1:
+        return "Near trend (fair zone)", "#6b7280"
+    if z > -2:
+        return "Below trend (-1σ to -2σ)", "#2f9e75"
+    return "Statistically cheap (< -2σ)", "#2f9e75"
+
+
+def draw_header(ax, reg: dict):
+    ax.axis("off")
+    last = reg["daily"].iloc[-1]
+    price, trend, z = float(last["close"]), float(last["trend"]), float(last["z"])
+    rz = last["rolling_z"]
+    label, col = z_zone(z)
+    ax.text(0.0, 0.95, "TALA 18G — REGRESSION & Z-SCORES", fontsize=16, fontweight="bold",
+            color="#1f2430", va="top")
+    ax.text(0.0, 0.50, f"Source: TGJU  |  Last: {reg['daily'].index[-1].date()}  |  prices in Rial / gram",
+            fontsize=9.5, color="#6b7280", va="top")
+    kp = [("PRICE (TOMAN)", toman(price), "#1f2430"), ("TREND (TOMAN)", toman(trend), "#1f2430"),
+          ("REGRESSION Z", f"{z:+.2f}", col),
+          ("ROLLING Z", f"{float(rz):+.2f}" if pd.notna(rz) else "—", "#6f42c1")]
+    for i, (k, v, c) in enumerate(kp):
+        x = 0.56 + i * 0.115
+        ax.text(x, 0.92, k, fontsize=8.5, color="#6b7280", fontweight="bold", va="top")
+        ax.text(x, 0.62, v, fontsize=14, color=c, fontweight="bold", va="top")
+    ax.text(0.56, 0.14, f"● {label}", fontsize=11, color=col, fontweight="bold", va="top")
+
+
+def draw_scenarios(ax, reg: dict, bt: dict, bt_short: dict):
+    ax.axis("off")
+    price = float(reg["daily"]["close"].iloc[-1])
+    ax.text(0.0, 1.0, f"HISTORICAL SCENARIOS (TOMAN) — {bt['n_analogs']} past days with similar "
+            f"Regression Z (±{ANALOG_Z_TOL})", fontsize=12, fontweight="bold", color="#1f2430",
+            va="top", transform=ax.transAxes)
+    cols = ["Horizon", "Pessimistic\n(P10)", "Cautious\n(P25)", "Median", "Optimistic\n(P75)",
+            "Strong\n(P90)", "Up-prob."]
+    rows = []
+    for lab, res in bt["horizons"].items():
+        en = {"۱ ماه": "1M", "۳ ماه": "3M", "۶ ماه": "6M"}.get(lab, lab)
+        if res is None:
+            rows.append([en] + ["—"] * 6)
+            continue
+        cell = lambda k: f"{toman(price * (1 + res[k] / 100))}\n({res[k]:+.1f}%)"
+        rows.append([en, cell("p10"), cell("p25"), cell("median"), cell("p75"), cell("p90"), f"{res['win']:.0f}%"])
+    tb = ax.table(cellText=rows, colLabels=cols, loc="center", cellLoc="center", bbox=[0, 0.08, 1, 0.74])
+    tb.auto_set_font_size(False)
+    tb.set_fontsize(10.5)
+    for (ri, ci), c in tb.get_celld().items():
+        c.set_edgecolor("#d8d4c8")
+        if ri == 0:
+            c.set_facecolor("#ece8dc")
+            c.set_text_props(fontweight="bold", fontsize=9.5)
+        else:
+            c.set_facecolor("white" if ri % 2 else "#f6f4ec")
+            if ci == 0:
+                c.set_text_props(fontweight="bold")
+            if ci == 3:
+                c.set_text_props(fontweight="bold", color="#6f42c1")
+
+
+def make_chart(reg: dict, fc: dict, bt: dict, bt_short: dict, path: Path):
     d = reg["daily"]
     mo = reg["monthly"]
     sigma = reg["sigma"]
@@ -326,11 +394,12 @@ def make_chart(reg: dict, fc: dict, path: Path):
     trend_line = reg["trend_at"](grid)
 
     plt.rcParams.update({"font.family": "DejaVu Sans"})
-    fig = plt.figure(figsize=(16, 14), facecolor=CREAM)
-    gs = fig.add_gridspec(3, 1, height_ratios=[3.4, 1.15, 1.6], hspace=0.12)
+    fig = plt.figure(figsize=(16, 18), facecolor=CREAM)
+    gs = fig.add_gridspec(5, 1, height_ratios=[0.55, 3.4, 1.15, 1.6, 1.5], hspace=0.3)
+    draw_header(fig.add_subplot(gs[0]), reg)
 
     # ---------------- Panel 1: monthly candles + channel ----------------
-    ax1 = fig.add_subplot(gs[0])
+    ax1 = fig.add_subplot(gs[1])
     ax1.set_facecolor(CREAM)
     ax1.set_yscale("log")
 
@@ -354,8 +423,6 @@ def make_chart(reg: dict, fc: dict, path: Path):
     ax1.yaxis.set_minor_formatter(FuncFormatter(human_axis))
     ax1.tick_params(axis="y", which="minor", labelsize=7)
     ax1.grid(True, which="major", alpha=0.35, linestyle=":")
-    ax1.set_title("TALA 18G MASTER DASHBOARD — REGRESSION CHANNEL & Z-SCORES",
-                  fontsize=14, fontweight="bold", pad=10)
     plt.setp(ax1.get_xticklabels(), visible=False)
     ax1.legend(loc="upper left", bbox_to_anchor=(0.01, 0.70), frameon=False, fontsize=8)
 
@@ -388,7 +455,7 @@ def make_chart(reg: dict, fc: dict, path: Path):
              bbox=dict(boxstyle="round,pad=0.5", facecolor="white", edgecolor="#555", alpha=0.95), zorder=10)
 
     # ---------------- Panel 2: Rolling Z (short-term swing) ----------------
-    ax2 = fig.add_subplot(gs[1], sharex=ax1)
+    ax2 = fig.add_subplot(gs[2], sharex=ax1)
     ax2.set_facecolor(CREAM)
     rz = d["rolling_z"]
     rmax = max(3.0, float(np.nanmax(rz)) + 0.4)
@@ -412,7 +479,7 @@ def make_chart(reg: dict, fc: dict, path: Path):
     plt.setp(ax2.get_xticklabels(), visible=False)
 
     # ---------------- Panel 3: Regression Z ----------------
-    ax3 = fig.add_subplot(gs[2], sharex=ax1)
+    ax3 = fig.add_subplot(gs[3], sharex=ax1)
     ax3.set_facecolor(CREAM)
     zmax = max(4.0, float(np.nanmax(d["z"])) + 0.6)
     zmin = min(-2.5, float(np.nanmin(d["z"])) - 0.4)
@@ -434,7 +501,9 @@ def make_chart(reg: dict, fc: dict, path: Path):
     ax3.xaxis.set_major_locator(mdates.YearLocator())
     ax3.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
 
-    fig.text(0.012, 0.115, "SAINVEST_ | t.me/GoldSAinvest", fontsize=9, color="#555")
+    draw_scenarios(fig.add_subplot(gs[4]), reg, bt, bt_short)
+    fig.text(0.5, 0.075, "Statistical analysis, not investment advice.  |  SAINVEST_ · t.me/GoldSAinvest",
+             fontsize=9, color="#555", ha="center")
     fig.savefig(path, dpi=130, facecolor=CREAM, bbox_inches="tight")
     plt.close(fig)
     print(f"Chart saved: {path}")
@@ -627,18 +696,24 @@ def build_message(reg: dict, fc: dict, bt: dict, bt_short: dict) -> str:
     return "\n".join(L)
 
 
-def build_caption(reg: dict, fc: dict) -> str:
+def build_caption(reg: dict, fc: dict, bt: dict) -> str:
     last = reg["daily"].iloc[-1]
-    emoji, label = classify_z(float(last["z"]))
+    price = float(last["close"])
+    z = float(last["z"])
+    emoji, label = classify_z(z)
     rz = last["rolling_z"]
     rz_txt = f"{float(rz):+.2f}" if pd.notna(rz) else "—"
-    return (
-        "🥇 <b>داشبورد رگرسیون طلای ۱۸ عیار</b>\n"
-        f"💰 {toman(float(last['close']))} تومان\n"
-        f"{emoji} Regression Z = <b>{float(last['z']):+.2f}</b> | ⚡ Rolling Z = <b>{rz_txt}</b>\n"
-        f"{label}\n\n"
-        f"{CHANNEL_LINK}"
-    )
+    lines = [
+        "🥇 <b>طلای ۱۸ عیار — کانال رگرسیون و Z-Score</b>",
+        f"💰 {toman(price)} تومان | روند: {toman(float(last['trend']))}",
+        f"{emoji} Z = <b>{z:+.2f}</b> | Rolling Z = <b>{rz_txt}</b>",
+        label,
+    ]
+    r = bt["horizons"].get("۳ ماه")
+    if r:
+        lines.append(f"🎯 سناریوی ۳ ماهه (میانه): <b>{toman(price * (1 + r['median'] / 100))}</b> "
+                     f"| بازه P10–P90: {toman(price * (1 + r['p10'] / 100))} تا {toman(price * (1 + r['p90'] / 100))}")
+    return "\n".join(lines)
 
 
 # ----------------------------------------------------------------------------
@@ -685,10 +760,9 @@ def main():
     bt = analog_backtest(d, "z", FORWARD_DAYS, ANALOG_Z_TOL, MIN_ANALOG_SAMPLES)
     bt_short = analog_backtest(d, "rolling_z", FORWARD_DAYS_SHORT, ANALOG_ROLL_TOL, MIN_SHORT_SAMPLES)
 
-    make_chart(reg, fc, CHART_PATH)
-    message = build_message(reg, fc, bt, bt_short)
-    caption = build_caption(reg, fc)
-    print(message)
+    make_chart(reg, fc, bt, bt_short, CHART_PATH)
+    caption = build_caption(reg, fc, bt)
+    print(caption)
 
     if DRY_RUN:
         print("DRY_RUN: Telegram skipped.")
@@ -696,7 +770,6 @@ def main():
     if not BOT_TOKEN or not CHAT_ID:
         raise RuntimeError("BOT_TOKEN / CHAT_ID تنظیم نشده‌اند")
     send_photo(CHART_PATH, caption)
-    send_text(message)
     print("Sent to Telegram successfully.")
 
 
