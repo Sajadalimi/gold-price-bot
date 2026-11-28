@@ -1,0 +1,28 @@
+name: USD MA/LRC Chart and Liquidity Model to Telegram
+
+on:
+  schedule:
+    - cron: "52 7 * * *"  # 11:22 صبح تهران (UTC+3:30) = 07:52 UTC
+  workflow_dispatch: {}
+
+jobs:
+  send-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run script
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          NAVASAN_API_KEY: ${{ secrets.NAVASAN_API_KEY }}
+        run: python usd_ma_lrc_model_agent.py
