@@ -9,8 +9,8 @@ Two Telegram messages per run:
        - SMMA 110 and SMMA 62 (Wilder smoothed MA, SMA-seeded like TradingView)
        - Linear Regression Channel over the last 1180 bars (mid line, ±1σ, ±2σ)
 
-  2) Text message: "Liquidity x Velocity x Alpha" dollar model, replicated from the
-     user's spreadsheet.
+  2) Image + caption: "Liquidity x Velocity x Alpha" dollar model (from the user's
+     spreadsheet) with live US M2 (FRED) and live gold price.
 
 Data: algotik_tse.get_currency("dollar") (TGJU, works on GitHub Actions) with Navasan
 usd_sell as a fallback only if TGJU fails.
@@ -49,6 +49,7 @@ LRC_BANDS = (1.0, 2.0)          # standard deviations
 FETCH_LIMIT = 3500              # daily rows requested from TGJU
 CHART_EXTRA_BARS = 40           # padding before the LRC window start
 CHART_FILE = "usd_ma_lrc_chart.png"
+MODEL_CHART_FILE = "usd_liquidity_model.png"
 
 # TGJU "dollar" is quoted in Rial; the model/spreadsheet works in Toman.
 # Auto-detect: anything above this on the last close is treated as Rial (divide by 10).
@@ -56,24 +57,32 @@ CHART_FILE = "usd_ma_lrc_chart.png"
 RIAL_DETECT_THRESHOLD = 400_000
 
 # ============================================================
-# CONFIG - liquidity model (defaults = values from the spreadsheet)
+# CONFIG - liquidity model
 # ============================================================
-TARGET_GOLD_PRICE = 4500.0       # gold price per oz in the target year (dynamic input)
-PEAK_M2_GDP = 0.818              # display only
-CURRENT_M2_GDP = 0.4769          # display only
-VELOCITY_V = 1.0                 # velocity factor (V)
-TIME_FRAME_MONTHS = 300          # display only
+VELOCITY_V = float(os.environ.get("VELOCITY_V", "1"))    # velocity factor (V)
+TIME_FRAME_MONTHS = 300          # 2001 -> 2026 (1380 -> 1405)
 
+# (kept from the sheet for reference; not used by any formula)
+PEAK_M2_GDP = 0.818
+CURRENT_M2_GDP = 0.4769
+
+# --- US side ---
 US_BASE_YEAR = 2001
-US_TARGET_YEAR = 2025
 US_BASE_GOLD = 282.3
-US_BASE_LIQUIDITY_B = 5433.8     # $B
-US_TARGET_LIQUIDITY_B = 22371.0  # $B
+US_BASE_LIQUIDITY_B = 5433.8     # $B (M2, 2001)
 
+# Live inputs fetched at run time (FRED M2SL + yfinance gold).
+# These are fallbacks, used only if a fetch fails. Override with env GOLD_USD / US_M2_B.
+FALLBACK_GOLD_USD = 3723.15      # close on 2026-11-18
+FALLBACK_US_M2_B = 23532.8       # FRED M2SL, Oct 2026
+FALLBACK_US_M2_LABEL = "Oct 2026"
+
+# --- Iran side (units are the sheet's units) ---
 IRAN_BASE_YEAR = 1380
-IRAN_TARGET_YEAR = 1404
+IRAN_TARGET_YEAR = 1405
 IRAN_BASE_LIQUIDITY = 320957.0
-IRAN_TARGET_LIQUIDITY = 139970995.0
+IRAN_TARGET_LIQUIDITY = float(os.environ.get("IRAN_TARGET_LIQUIDITY", "300000000"))  # 1405 estimate
+IRAN_LIQUIDITY_SENS = 0.10       # +-10% sensitivity shown on the chart
 BASE_DOLLAR_1380_TOMAN = 792.0   # "BASE US 1380" in the sheet
 
 # Sheet formula for "V-Adjusted Parity":
@@ -364,24 +373,66 @@ def chart_caption(ind, lrc):
 # ============================================================
 # LIQUIDITY MODEL
 # ============================================================
-def liquidity_model(gold_target=TARGET_GOLD_PRICE, velocity=VELOCITY_V):
-    gold_ratio = gold_target / US_BASE_GOLD
-    us_liq_ratio = US_TARGET_LIQUIDITY_B / US_BASE_LIQUIDITY_B
+def fetch_us_m2():
+    """Latest US M2 (FRED M2SL, $B, seasonally adjusted)."""
+    forced = os.environ.get("US_M2_B", "").strip()
+    if forced:
+        return float(forced), "manual"
+    try:
+        r = requests.get("https://fred.stlouisfed.org/graph/fredgraph.csv?id=M2SL", timeout=30)
+        r.raise_for_status()
+        df = pd.read_csv(io.StringIO(r.text))
+        dcol, vcol = df.columns[0], df.columns[1]
+        df[vcol] = pd.to_numeric(df[vcol], errors="coerce")
+        df = df.dropna(subset=[vcol])
+        label = pd.to_datetime(df[dcol].iloc[-1]).strftime("%b %Y")
+        return float(df[vcol].iloc[-1]), label
+    except Exception as e:
+        print(f"FRED M2SL failed ({e}); using fallback.")
+        return FALLBACK_US_M2_B, FALLBACK_US_M2_LABEL
+
+
+def fetch_gold_usd():
+    """Latest gold price per ounce (yfinance GC=F, fallback XAUUSD=X)."""
+    forced = os.environ.get("GOLD_USD", "").strip()
+    if forced:
+        return float(forced)
+    try:
+        import yfinance as yf
+        for ticker in ("GC=F", "XAUUSD=X"):
+            d = yf.download(ticker, period="10d", interval="1d", progress=False, auto_adjust=True)
+            if isinstance(d.columns, pd.MultiIndex):
+                d.columns = d.columns.get_level_values(0)
+            s = d["Close"].dropna()
+            if len(s):
+                return float(s.iloc[-1])
+    except Exception as e:
+        print(f"Gold fetch failed ({e}); using fallback.")
+    return FALLBACK_GOLD_USD
+
+
+def liquidity_model(gold, us_liq, iran_liq=None, velocity=None):
+    iran_liq = IRAN_TARGET_LIQUIDITY if iran_liq is None else iran_liq
+    velocity = VELOCITY_V if velocity is None else velocity
+
+    gold_ratio = gold / US_BASE_GOLD
+    us_liq_ratio = us_liq / US_BASE_LIQUIDITY_B
     growth_gap = gold_ratio - us_liq_ratio                       # Ggold
-    iran_ratio = IRAN_TARGET_LIQUIDITY / IRAN_BASE_LIQUIDITY
+    iran_ratio = iran_liq / IRAN_BASE_LIQUIDITY
 
     baseline_a = BASE_DOLLAR_1380_TOMAN * iran_ratio / us_liq_ratio
     v_adj_base = baseline_a * velocity
-
     slope = growth_gap / (1 + growth_gap)
+
     rows = []
     for alpha, en, fa in SCENARIOS:
         denom = (1 - alpha) + alpha / (1 + growth_gap)
-        final = v_adj_base / denom
-        parity = PARITY_BASE * velocity / denom
-        rows.append({"alpha": alpha, "en": en, "fa": fa, "final": final, "parity": parity})
+        rows.append({"alpha": alpha, "en": en, "fa": fa,
+                     "final": v_adj_base / denom,
+                     "parity": PARITY_BASE * velocity / denom})
 
     return {
+        "gold": gold, "us_liq": us_liq, "iran_liq": iran_liq, "velocity": velocity,
         "gold_ratio": gold_ratio, "us_liq_ratio": us_liq_ratio, "growth_gap": growth_gap,
         "iran_ratio": iran_ratio, "baseline_a": baseline_a, "v_adj_base": v_adj_base,
         "slope": slope, "rows": rows,
@@ -389,51 +440,154 @@ def liquidity_model(gold_target=TARGET_GOLD_PRICE, velocity=VELOCITY_V):
 
 
 def implied_alpha(model, price):
-    """Alpha that makes the model's final price equal the current market price."""
-    a = model["v_adj_base"]
-    if price <= 0:
+    """Alpha that makes the model price equal the market price."""
+    if price <= 0 or model["slope"] == 0:
         return None
-    return (1 - a / price) / model["slope"]
+    return (1 - model["v_adj_base"] / price) / model["slope"]
 
 
-def model_message(model, current_price):
-    lines = []
-    lines.append("🧮 <b>مدل دلار: رشد نقدینگی × سرعت گردش × آلفا</b>")
-    lines.append(f"📅 {datetime.now(TEHRAN):%Y-%m-%d %H:%M}")
-    lines.append("")
-    lines.append("<b>ورودی‌ها</b>")
-    lines.append(f"• قیمت هدف طلا: {TARGET_GOLD_PRICE:,.0f}$ | نسبت M2/GDP فعلی: {CURRENT_M2_GDP} (اوج: {PEAK_M2_GDP})")
-    lines.append(f"• ضریب سرعت گردش (V): {VELOCITY_V} | افق: {TIME_FRAME_MONTHS} ماه")
-    lines.append("")
-    lines.append("<b>محاسبات پایه</b>")
-    lines.append(f"• رشد طلا ({US_BASE_YEAR}→{US_TARGET_YEAR}): {model['gold_ratio']:.2f}x")
-    lines.append(f"• رشد نقدینگی آمریکا: {model['us_liq_ratio']:.2f}x")
-    lines.append(f"• شکاف رشد طلا (Ggold): {model['growth_gap']:.2f}")
-    lines.append(f"• رشد نقدینگی ایران ({IRAN_BASE_YEAR}→{IRAN_TARGET_YEAR}): {model['iran_ratio']:.2f}x")
-    lines.append(f"• قیمت پایه (A): {model['baseline_a']:,.0f} تومان")
-    lines.append(f"• پایه تعدیل‌شده با V: {model['v_adj_base']:,.0f} تومان")
-    lines.append("")
-    lines.append("<b>سناریوها (قیمت نهایی دلار)</b>")
+def alpha_reading(alpha):
+    """(English, Persian) description of where the market sits on the alpha ladder."""
+    if alpha is None:
+        return "n/a", "نامشخص"
+    if alpha < 0:
+        return "Below Monetary Base (cheap vs liquidity)", "زیر پایه پولی (ارزان‌تر از پاریته نقدینگی)"
+    if alpha > 0.6:
+        return "Above Crisis Mode", "بالاتر از حالت بحران"
+    lo = min(SCENARIOS, key=lambda s: abs(s[0] - alpha))
+    return f"Near {lo[1]} (α≈{lo[0]:.1f})", f"نزدیک {lo[2]} (α≈{lo[0]:.1f})"
 
-    nearest = min(model["rows"], key=lambda r: abs(r["final"] - current_price))
-    for r in model["rows"]:
-        diff = (r["final"] / current_price - 1) * 100
-        mark = " 📍" if r is nearest else ""
-        lines.append(
-            f"• α={r['alpha']:.1f} {r['fa']}: <b>{r['final']:,.0f}</b> تومان "
-            f"(پاریته {r['parity']:.2f}) | نسبت به بازار: {diff:+.1f}%{mark}"
-        )
 
-    lines.append("")
-    lines.append(f"💵 دلار بازار: <b>{current_price:,.0f}</b> تومان")
-    ia = implied_alpha(model, current_price)
-    if ia is not None:
-        lines.append(f"📍 آلفای ضمنی قیمت فعلی: <b>{ia:.2f}</b> (نزدیک‌ترین سناریو: {nearest['fa']})")
-    lines.append("")
-    lines.append("ℹ️ فرمول: قیمت نهایی = پایه تعدیل‌شده ÷ (1 − α × Ggold/(1+Ggold)). "
-                 "این یک مدل پاریته‌ی پولی است، نه پیش‌بینی قطعی؛ شوک‌های سیاسی و تحریمی خارج از مدل‌اند.")
-    lines.append("⚠️ صرفاً تحلیل آماری است و توصیه سرمایه‌گذاری محسوب نمی‌شود.")
-    return "\n".join(lines)
+def sensitivity_range(model):
+    lo = liquidity_model(model["gold"], model["us_liq"], model["iran_liq"] * (1 - IRAN_LIQUIDITY_SENS), model["velocity"])
+    hi = liquidity_model(model["gold"], model["us_liq"], model["iran_liq"] * (1 + IRAN_LIQUIDITY_SENS), model["velocity"])
+    return lo["rows"][0]["final"], hi["rows"][0]["final"]
+
+
+def make_model_chart(model, price, us_label, path="usd_liquidity_model.png"):
+    from matplotlib.patches import FancyBboxPatch
+
+    bg, ink, muted, card = "#FBF7EE", "#14213D", "#6B6B6B", "#FFFFFF"
+    fig = plt.figure(figsize=(12, 10), dpi=170)
+    fig.patch.set_facecolor(bg)
+
+    # ---- header
+    fig.text(0.05, 0.952, "USD / Toman  |  Liquidity Parity Model", fontsize=21, fontweight="bold", color=ink)
+    fig.text(0.05, 0.922, "Money-supply growth × velocity × hedge factor (α)", fontsize=11.5, color=muted)
+    fig.text(0.95, 0.952, "SAINVEST_", fontsize=12, fontweight="bold", color=ink, ha="right")
+    fig.text(0.95, 0.925, f"{datetime.now(TEHRAN):%Y-%m-%d}", fontsize=10, color=muted, ha="right")
+
+    # ---- KPI cards
+    axc = fig.add_axes([0.05, 0.745, 0.90, 0.15])
+    axc.set_xlim(0, 4); axc.set_ylim(0, 1); axc.axis("off")
+    cards = [
+        ("US M2 GROWTH", f"{model['us_liq_ratio']:.2f}x",
+         f"\\${US_BASE_LIQUIDITY_B:,.0f}B → \\${model['us_liq']:,.0f}B ({us_label})"),
+        ("GOLD GROWTH", f"{model['gold_ratio']:.2f}x", f"\\${US_BASE_GOLD:,.0f} → \\${model['gold']:,.0f} / oz"),
+        ("GROWTH GAP (Ggold)", f"{model['growth_gap']:.2f}", "gold growth − M2 growth"),
+        ("IRAN LIQUIDITY GROWTH", f"{model['iran_ratio']:,.0f}x",
+         f"{IRAN_BASE_YEAR} → {IRAN_TARGET_YEAR} (estimate)"),
+    ]
+    for i, (lab, val, sub) in enumerate(cards):
+        axc.add_patch(FancyBboxPatch((i + 0.03, 0.05), 0.94, 0.9, boxstyle="round,pad=0,rounding_size=0.03",
+                                     fc=card, ec="#E2DBC8", lw=1.2))
+        axc.text(i + 0.5, 0.80, lab, ha="center", va="center", fontsize=8.8, color=muted, fontweight="bold")
+        axc.text(i + 0.5, 0.52, val, ha="center", va="center", fontsize=24, color=ink, fontweight="bold")
+        axc.text(i + 0.5, 0.18, sub, ha="center", va="center", fontsize=8.3, color=muted)
+
+    # ---- scenario ladder
+    ax = fig.add_axes([0.25, 0.325, 0.66, 0.385])
+    ax.set_facecolor(bg)
+    rows = model["rows"]
+    n = len(rows)
+    ypos = np.arange(n)[::-1]
+    palette = ["#2A9D8F", "#6BB38A", "#B7C16B", "#F2C14E", "#EE9B3A", "#E4572E", "#B5179E"]
+    nearest = min(range(n), key=lambda i: abs(rows[i]["final"] - price))
+    xmax = max(max(r["final"] for r in rows), price) * 1.22
+    for i, r in enumerate(rows):
+        is_n = i == nearest
+        ax.barh(ypos[i], r["final"], height=0.62, color=palette[i], alpha=1.0 if is_n else 0.82,
+                ec=ink if is_n else "none", lw=2 if is_n else 0, zorder=3)
+        diff = (r["final"] / price - 1) * 100
+        ax.text(r["final"] + xmax * 0.012, ypos[i], f"{r['final']:,.0f}   ({diff:+.0f}% vs market)",
+                va="center", fontsize=10, color=ink, fontweight="bold" if is_n else "normal", zorder=6,
+                bbox=dict(boxstyle="round,pad=0.15", fc=bg, ec="none"))
+    ax.set_yticks(ypos)
+    ax.set_yticklabels([f"α {r['alpha']:.1f}   {r['en']}" for r in rows], fontsize=10.5, color=ink)
+    ax.set_xlim(0, xmax)
+    ax.set_ylim(-0.7, n - 0.3)
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v / 1000:,.0f}k"))
+    ax.tick_params(axis="x", colors=muted, labelsize=9)
+    ax.tick_params(axis="y", length=0)
+    ax.grid(True, axis="x", color="#E2DBC8", lw=0.8, zorder=0)
+    for s in ("top", "right", "left"):
+        ax.spines[s].set_visible(False)
+    ax.spines["bottom"].set_color("#BDB6A3")
+    ax.set_xlabel("Model price, Toman per USD", fontsize=9.5, color=muted, labelpad=8)
+
+    # market line + implied alpha marker
+    ax.axvline(price, color=ink, lw=2, ls="--", zorder=5)
+    ax.text(price, n - 0.18, f" Market {price:,.0f}", color="white", fontsize=10, fontweight="bold",
+            ha="left", va="center", zorder=6, bbox=dict(boxstyle="round,pad=0.3", fc=ink, ec="none"))
+    ia = implied_alpha(model, price)
+    if ia is not None and -0.5 <= ia / 0.1 <= n - 0.5:
+        y_imp = (n - 1) - ia / 0.1
+        ax.scatter([price], [y_imp], s=130, marker="D", color="white", ec=ink, lw=2, zorder=7)
+
+    # ---- reading strip
+    en_read, _ = alpha_reading(ia)
+    prem = (price / model["baseline_a"] - 1) * 100
+    axr = fig.add_axes([0.05, 0.155, 0.90, 0.095])
+    axr.set_xlim(0, 1); axr.set_ylim(0, 1); axr.axis("off")
+    axr.add_patch(FancyBboxPatch((0, 0), 1, 1, boxstyle="round,pad=0,rounding_size=0.02", fc=card, ec="#E2DBC8", lw=1.2))
+    ia_txt = f"{ia:.2f}" if ia is not None else "n/a"
+    axr.text(0.03, 0.68, "READING", fontsize=8.8, color=muted, fontweight="bold", va="center")
+    axr.text(0.03, 0.30, f"Market sits at implied α = {ia_txt}  →  {en_read}", fontsize=12.5,
+             color=ink, fontweight="bold", va="center")
+    axr.text(0.97, 0.68, "PREMIUM OVER MONETARY BASE", fontsize=8.8, color=muted, fontweight="bold", va="center", ha="right")
+    axr.text(0.97, 0.30, f"{prem:+.1f}%", fontsize=15, color="#B5179E" if prem > 0 else "#2A9D8F",
+             fontweight="bold", va="center", ha="right")
+
+    # ---- footer
+    lo, hi = sensitivity_range(model)
+    fig.text(0.05, 0.108, "Price = A × V ÷ [(1 − α) + α / (1 + Ggold)]", fontsize=10.5, color=ink, fontweight="bold")
+    fig.text(0.05, 0.080,
+             f"A = Base USD ({BASE_DOLLAR_1380_TOMAN:,.0f} Toman in {IRAN_BASE_YEAR}) × Iran liquidity growth ÷ US M2 growth "
+             f"= {model['baseline_a']:,.0f} Toman   |   V = {model['velocity']:g}",
+             fontsize=9, color=muted)
+    fig.text(0.05, 0.054,
+             f"Sensitivity: Iran liquidity ±{IRAN_LIQUIDITY_SENS * 100:.0f}% → Monetary Base {lo:,.0f} – {hi:,.0f} Toman",
+             fontsize=9, color=muted)
+    fig.text(0.05, 0.028,
+             "Live inputs: US M2 (FRED) and gold (COMEX). Iran liquidity is an estimate. "
+             "Statistical model, not investment advice.", fontsize=8.5, color=muted)
+
+    fig.savefig(path, facecolor=bg)
+    plt.close(fig)
+    return path
+
+
+def model_caption(model, price, us_label):
+    ia = implied_alpha(model, price)
+    _, fa_read = alpha_reading(ia)
+    prem = (price / model["baseline_a"] - 1) * 100
+    rows = model["rows"]
+    ia_txt = f"{ia:.2f}" if ia is not None else "—"
+    return (
+        "🧮 <b>مدل نقدینگی دلار</b>\n"
+        f"💵 دلار بازار: <b>{price:,.0f}</b> تومان\n"
+        f"📍 آلفای ضمنی: <b>{ia_txt}</b> — {fa_read}\n"
+        f"📊 اختلاف با پایه پولی: {prem:+.1f}%\n\n"
+        f"• پایه پولی (α=0): {rows[0]['final']:,.0f}\n"
+        f"• میانگین تاریخی (α=0.4): {rows[4]['final']:,.0f}\n"
+        f"• حالت بحران (α=0.6): {rows[6]['final']:,.0f}\n\n"
+        f"ورودی‌ها: M2 آمریکا {model['us_liq']:,.0f} میلیارد$ ({us_label}) | طلا {model['gold']:,.0f}$ | "
+        f"نقدینگی ایران {IRAN_TARGET_YEAR}: {model['iran_liq']:,.0f}\n"
+        "⚠️ مدل آماری است و توصیه سرمایه‌گذاری محسوب نمی‌شود."
+    )
+
+
+# ============================================================
 
 
 # ============================================================
@@ -477,17 +631,20 @@ def main():
 
     df = get_usd_toman()
     ind, lrc = build_indicators(df)
-    print(f"Last close: {ind['Close'].iloc[-1]:,.0f} | LRC window: {lrc['window']} | z: {lrc['z_now']:+.2f}")
+    price = float(ind["Close"].iloc[-1])
+    print(f"Last close: {price:,.0f} | LRC window: {lrc['window']} | z: {lrc['z_now']:+.2f}")
 
     make_chart(ind, lrc)
     send_photo(bot_token, chat_id, CHART_FILE, chart_caption(ind, lrc))
     print("Chart sent.")
 
-    model = liquidity_model()
-    msg = model_message(model, float(ind["Close"].iloc[-1]))
-    print(msg)
-    send_text(bot_token, chat_id, msg)
-    print("Model message sent.")
+    gold = fetch_gold_usd()
+    us_m2, us_label = fetch_us_m2()
+    print(f"Gold: {gold:,.2f} | US M2: {us_m2:,.1f} ({us_label})")
+    model = liquidity_model(gold, us_m2)
+    make_model_chart(model, price, us_label, MODEL_CHART_FILE)
+    send_photo(bot_token, chat_id, MODEL_CHART_FILE, model_caption(model, price, us_label))
+    print("Model chart sent.")
 
 
 if __name__ == "__main__":
