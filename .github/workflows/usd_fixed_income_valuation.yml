@@ -1,0 +1,24 @@
+name: USD Fixed Income Valuation
+
+on:
+  schedule:
+    - cron: "43 6 * * 0-4,6"   # 10:13 Tehran time, Sat-Wed (UTC 06:43)
+  workflow_dispatch:
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y fonts-dejavu fonts-noto-core
+          pip install oxtapus polars pandas numpy scipy statsmodels matplotlib requests arabic-reshaper python-bidi
+      - name: Run agent
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python usd_fixed_income_valuation.py
