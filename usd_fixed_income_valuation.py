@@ -82,9 +82,7 @@ except Exception:  # pragma: no cover
 
 
 def T(fa_text, en_text=None):
-    if HAVE_FA:
-        return get_display(arabic_reshaper.reshape(fa_text))
-    return en_text if en_text is not None else fa_text
+    return en_text if en_text is not None else fa_text  # image text is English-only
 
 
 plt.rcParams["font.family"] = "DejaVu Sans"
@@ -410,8 +408,8 @@ def render_image(ctx, path):
     d = ctx
     dates = d["dates"]
     W = d["W"]
-    fig = plt.figure(figsize=(12, 16.5), dpi=150, facecolor=BG)
-    gs = GridSpec(5, 1, height_ratios=[1.75, 3.2, 2.0, 2.6, 3.0], hspace=0.42,
+    fig = plt.figure(figsize=(12, 20), dpi=150, facecolor=BG)
+    gs = GridSpec(6, 1, height_ratios=[3.3, 3.2, 2.0, 1.6, 2.6, 3.0], hspace=0.45,
                   left=0.075, right=0.965, top=0.965, bottom=0.045, figure=fig)
 
     # ---- header ----
@@ -422,30 +420,36 @@ def render_image(ctx, path):
     ax0.text(0.0, 0.985, "SAINVEST_", ha="left", va="top", color=FG, fontsize=15, fontweight="bold",
              transform=ax0.transAxes)
     jy, jm, jd = g2j(dates[-1].year, dates[-1].month, dates[-1].day)
-    ax0.text(1.0, 0.80, T(f"داده تا {jy}/{jm:02d}/{jd:02d}  |  مدل: ln(دلار)=a+b·ln({FUND_SYMBOL})  |  b={d['b']:.2f}  R²={d['r2']:.2f}",
+    ax0.text(1.0, 0.895, T(f"داده تا {jy}/{jm:02d}/{jd:02d}  |  مدل: ln(دلار)=a+b·ln({FUND_SYMBOL})  |  b={d['b']:.2f}  R²={d['r2']:.2f}",
                           f"data to {dates[-1].date()} | ln(USD)=a+b*ln(fund) | b={d['b']:.2f} R2={d['r2']:.2f}"),
              ha="right", va="top", color=MUTED, fontsize=10, transform=ax0.transAxes)
-    cw, ch, gap = 0.228, 0.32, 0.02
+    cw, ch, gap = 0.228, 0.25, 0.02
     xs = [1 - (i + 1) * cw - i * gap for i in range(4)]
     dev_pct = d["dev_pct"]
-    card(ax0, xs[0], 0.36, cw, ch, T("دلار (تومان)", "USD (Toman)"), f"{d['price']:,.0f}", FG)
-    card(ax0, xs[1], 0.36, cw, ch, T("ارزش منصفانه (تومان)", "Fair value (Toman)"), f"{d['fair']:,.0f}", CYAN)
-    card(ax0, xs[2], 0.36, cw, ch, T("انحراف از منصفانه", "Deviation"), f"{dev_pct:+.1f}%", d["status_color"],
+    card(ax0, xs[0], 0.56, cw, ch, T("دلار (تومان)", "USD (Toman)"), f"{d['price']:,.0f}", FG)
+    card(ax0, xs[1], 0.56, cw, ch, T("ارزش منصفانه (تومان)", "Fair value (Toman)"), f"{d['fair']:,.0f}", CYAN)
+    card(ax0, xs[2], 0.56, cw, ch, T("انحراف از منصفانه", "Deviation"), f"{dev_pct:+.1f}%", d["status_color"],
          sub=T(f"پرسنتایل تاریخی {d['pct']:.0f}", f"percentile {d['pct']:.0f}"))
-    card(ax0, xs[3], 0.36, cw, ch, T("وضعیت", "Status"), d["status"], d["status_color"])
+    card(ax0, xs[3], 0.56, cw, ch, T("وضعیت", "Status"), d["status"], d["status_color"])
     hl = d["ou"]["half_life"]
     hl_txt = f"{hl:.0f}" if np.isfinite(hl) else "∞"
-    card(ax0, xs[0], 0.0, cw, ch, T("نیم‌عمر بازگشت (روز)", "Half-life (days)"), hl_txt, AMBER)
+    card(ax0, xs[0], 0.28, cw, ch, T("نیم‌عمر بازگشت (روز)", "Half-life (days)"), hl_txt, AMBER)
     adf = d["adf"]
-    card(ax0, xs[1], 0.0, cw, ch, T("آزمون ADF (انحراف)", "ADF (deviation)"),
+    card(ax0, xs[1], 0.28, cw, ch, T("آزمون ADF (انحراف)", "ADF (deviation)"),
          T("میانگین‌گرا ✓", "mean-reverting") if adf["stationary"] else T("میانگین‌گرا نیست", "not mean-rev."),
          GREEN if adf["stationary"] else RED, sub=f"t={adf['stat']:.2f}  (5%: {adf['crit5']:.2f})")
     mc = d["mc"]
-    card(ax0, xs[2], 0.0, cw, ch, T(f"احتمال رسیدن به منصفانه ({mc['horizon']} روز)", f"P(reach fair, {mc['horizon']}d)"),
+    card(ax0, xs[2], 0.28, cw, ch, T(f"احتمال رسیدن به منصفانه ({mc['horizon']} روز)", f"P(reach fair, {mc['horizon']}d)"),
          f"{mc['prob_cross'] * 100:.0f}%", BLUE)
     chg = (mc["end_median"] / d["price"] - 1) * 100
-    card(ax0, xs[3], 0.0, cw, ch, T(f"میانه قیمت {mc['horizon']} روز آینده", f"Median price +{mc['horizon']}d"),
+    card(ax0, xs[3], 0.28, cw, ch, T(f"میانه قیمت {mc['horizon']} روز آینده", f"Median price +{mc['horizon']}d"),
          f"{mc['end_median']:,.0f}", GREEN if chg >= 0 else RED, sub=f"{chg:+.1f}%")
+
+    card(ax0, xs[0], 0.0, cw, ch, "Fund yield (ann.)", f"{d['fund_ann']:+.1f}%", CYAN, sub="last 365 days")
+    card(ax0, xs[1], 0.0, cw, ch, "USD return (ann.)", f"{d['usd_ann']:+.1f}%", AMBER, sub="last 365 days")
+    gap_ = d["usd_ann"] - d["fund_ann"]
+    card(ax0, xs[2], 0.0, cw, ch, "USD minus fund", f"{gap_:+.1f} pp", GREEN if gap_ < 0 else RED, sub="carry gap (1y)")
+    card(ax0, xs[3], 0.0, cw, ch, "Deviation z-score", f"{d['zscore']:+.2f}", d["status_color"], sub="vs equilibrium sigma")
 
     # ---- panel 1: price vs fair value channel ----
     N = min(len(dates) - W, 900)
@@ -496,8 +500,24 @@ def render_image(ctx, path):
     ax2.set_title(T("انحراف دلار از ارزش منصفانه (٪) — مثبت یعنی دلار گران‌تر از صندوق", "Deviation from fair value (%)"),
                   color=FG, fontsize=12.5, loc="right", pad=10)
 
+    # ---- panel: rolling beta & R2 ----
+    axb = fig.add_subplot(gs[3])
+    style_ax(axb)
+    axb.plot(dates[sl], d["beta_arr"][sl], color=CYAN, lw=1.6, label="Rolling beta (USD sensitivity to fund)")
+    axb.set_ylabel("beta", color=CYAN)
+    axr = axb.twinx()
+    axr.plot(dates[sl], d["r2_arr"][sl], color=AMBER, lw=1.2, ls="--", label="Rolling R2")
+    axr.set_ylabel("R2", color=AMBER)
+    axr.tick_params(colors=MUTED, labelsize=9)
+    for sp in axr.spines.values():
+        sp.set_color(GRID)
+    axb.xaxis.set_major_formatter(FuncFormatter(jalali_label))
+    axb.set_title("Model stability: rolling beta and R2 (480-day window)", color=FG, fontsize=12.5, loc="right", pad=10)
+    h1, l1 = axb.get_legend_handles_labels(); h2, l2 = axr.get_legend_handles_labels()
+    axb.legend(h1 + h2, l1 + l2, facecolor=PANEL, edgecolor=GRID, labelcolor=FG, fontsize=9, loc="upper left")
+
     # ---- panel 3: Monte Carlo fan ----
-    ax3 = fig.add_subplot(gs[3])
+    ax3 = fig.add_subplot(gs[4])
     style_ax(ax3)
     hist_n = 60
     hx = np.arange(-hist_n + 1, 1)
@@ -520,7 +540,7 @@ def render_image(ctx, path):
     ax3.legend(facecolor=PANEL, edgecolor=GRID, labelcolor=FG, fontsize=9, loc="upper left", ncol=4)
 
     # ---- panel 4: backtest table ----
-    ax4 = fig.add_subplot(gs[4])
+    ax4 = fig.add_subplot(gs[5])
     ax4.axis("off")
     ax4.set_title(T("بک‌تست خارج‌نمونه — بازده آتی پس از سیگنال (آستانه: پرسنتایل گسترشی)",
                     "Out-of-sample backtest after signals (expanding percentiles)"),
@@ -580,12 +600,20 @@ def analyze(df):
     mc = monte_carlo(float(df["usd"].iloc[-1]), lnK, m["a"][-1], m["b"][-1], float(e[-1]), ou)
     bt = backtest(lnU, lnK, e, lo, hi, W, MIN_HIST_FOR_THRESH, BT_HORIZONS)
 
+    def ann(x):
+        k = np.searchsorted(dates.values, (dates[-1] - pd.Timedelta(days=365)).to_datetime64())
+        k = min(k, len(x) - 2)
+        days = (dates[-1] - dates[k]).days
+        return (x[-1] / x[k]) ** (365.0 / max(days, 1)) - 1
+    fund_ann, usd_ann = ann(df["fund"].values) * 100, ann(df["usd"].values) * 100
+    zscore = float((e[-1] - ou["mu"]) / ou["sigma_eq"])
     dev_oos_pct = (np.exp(e_oos) - 1) * 100
     status, color = status_from_percentile(pct_now)
     return dict(
         dates=dates, W=W, e=e, price_arr=df["usd"].values, fair_log=m["fair"],
         price=float(df["usd"].iloc[-1]), fair=float(np.exp(m["fair"][-1])),
         dev_pct=float((np.exp(e[-1]) - 1) * 100), pct=pct_now, status=status, status_color=color,
+        fund_ann=float(fund_ann), usd_ann=float(usd_ann), zscore=zscore, beta_arr=m["b"], r2_arr=m["r2"],
         b=float(m["b"][-1]), r2=float(m["r2"][-1]), adf=adf, ou=ou, mc=mc, bt=bt,
         q_lo_all=float(np.percentile(e_oos, LOWER_P)), q_hi_all=float(np.percentile(e_oos, UPPER_P)),
         p_lo=float(np.percentile(dev_oos_pct, LOWER_P)), p_hi=float(np.percentile(dev_oos_pct, UPPER_P)),
