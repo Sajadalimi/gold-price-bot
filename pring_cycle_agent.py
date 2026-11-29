@@ -79,8 +79,8 @@ TICKERS = {
 }
 
 LABEL_EN = {"bonds": "Bonds (TLT)", "stocks": "Stocks (S&P 500)",
-            "commodities": "Commodities", "gold": "Gold"}
-LABEL_FA = {"bonds": "اوراق قرضه", "stocks": "سهام", "commodities": "کالاها", "gold": "طلا"}
+            "commodities": "Commodities", "gold": "Gold Ounce (XAU/USD)"}
+LABEL_FA = {"bonds": "اوراق قرضه", "stocks": "سهام", "commodities": "کالاها", "gold": "انس طلا"}
 
 # (bonds, stocks, commodities) -> stage ; 1 = uptrend, 0 = downtrend
 STAGE_MAP = {
@@ -107,20 +107,13 @@ STAGE_COLORS = {1: "#4FC3F7", 2: "#66BB6A", 3: "#D4E157", 4: "#FFB74D",
 STAGE_EMOJI = {1: "🔵", 2: "🟢", 3: "🟡", 4: "🟠", 5: "🔴", 6: "🟤", 0: "⚪"}
 
 STAGE_FA = {
-    1: ("مرحله ۱", "کف اوراق: اوراق صعودی، سهام و کالاها هنوز نزولی",
-        "الگوی کلاسیک: هم‌زمان با رکود و کاهش نرخ بهره؛ اوراق قرضه پیشرو است."),
-    2: ("مرحله ۲", "سهام هم صعودی شده؛ کالاها هنوز نزولی",
-        "الگوی کلاسیک: سهام معمولاً پیش از بهبود اقتصاد بالا می‌رود؛ تورم هنوز پایین است."),
-    3: ("مرحله ۳", "هر سه بازار صعودی‌اند",
-        "الگوی کلاسیک: کالاها و دارایی‌های واقعی (از جمله طلا) جان می‌گیرند؛ تقاضا و تورم رو به افزایش است."),
-    4: ("مرحله ۴", "اوج اوراق: اوراق نزولی شده؛ سهام و کالاها هنوز صعودی",
-        "الگوی کلاسیک: افزایش تورم و نرخ بهره؛ کالاها و سهام منابع پیشرو هستند."),
-    5: ("مرحله ۵", "سهام هم نزولی شده؛ فقط کالاها صعودی",
-        "الگوی کلاسیک: تورم بالا و سهام ضعیف؛ دارایی‌های واقعی نسبتاً بهتر از اوراق و سهام."),
-    6: ("مرحله ۶", "هر سه بازار نزولی‌اند",
-        "الگوی کلاسیک: انتهای چرخه؛ رکود در راه یا جاری است و نقدینگی/اوراق کوتاه‌مدت مطلوب‌تر است."),
-    0: ("ترکیب غیرمعمول", "ترتیب بازارها خارج از توالی کلاسیک پرینگ است",
-        "چرخه در حالت انتقالی/مبهم است؛ اعتبار مدل در چنین دوره‌هایی کمتر است."),
+    1: ("مرحله ۱", "اوراق صعودی | سهام و کالاها نزولی"),
+    2: ("مرحله ۲", "اوراق و سهام صعودی | کالاها نزولی"),
+    3: ("مرحله ۳", "هر سه بازار صعودی"),
+    4: ("مرحله ۴", "اوراق نزولی | سهام و کالاها صعودی"),
+    5: ("مرحله ۵", "اوراق و سهام نزولی | کالاها صعودی"),
+    6: ("مرحله ۶", "هر سه بازار نزولی"),
+    0: ("ترکیب غیرمعمول", "خارج از توالی کلاسیک پرینگ"),
 }
 
 
@@ -258,11 +251,11 @@ def transition_order_share(runs):
 
 def analyse(price_m, total_m):
     trends, mas, raws = {}, {}, {}
-    for k in CORE:
-        st, ma, raw = trend_state(price_m[k])
+    for k in ALL_ASSETS:
+        st, ma, raw = trend_state(price_m[k].dropna())
         trends[k], mas[k], raws[k] = st, ma, raw
 
-    tdf = pd.DataFrame(trends).dropna()
+    tdf = pd.DataFrame({k: trends[k] for k in CORE}).dropna()
     if len(tdf) < 24:
         raise RuntimeError("Not enough aligned history to classify stages")
     stage = tdf.apply(classify, axis=1).astype(int)
@@ -283,14 +276,14 @@ def analyse(price_m, total_m):
     classic_share, n_trans = transition_order_share(runs)
 
     latest = {}
-    for k in CORE:
+    for k in ALL_ASSETS:
         price = float(price_m[k].dropna().iloc[-1])
         ma = float(mas[k].dropna().iloc[-1])
         latest[k] = {
             "price": price,
             "ma": ma,
             "dist_pct": (price / ma - 1) * 100,
-            "confirmed_up": bool(tdf[k].iloc[-1] == 1),
+            "confirmed_up": bool(trends[k].dropna().iloc[-1] == 1),
             "raw_up": bool(raws[k].dropna().iloc[-1] == 1),
         }
 
@@ -337,10 +330,12 @@ def make_chart(price_m, res, used, path=CHART_FILE):
     # 2) distance from 10M MA, last 6 years
     ax2 = fig.add_subplot(gs[1, 0])
     colors = {"bonds": "#1f77b4", "stocks": "#2ca02c", "commodities": "#d62728"}
-    for k in CORE:
+    colors["gold"] = "#FFC107"
+    for k in ALL_ASSETS:
         dist = (price_m[k] / res["mas"][k] - 1) * 100
         dist = dist.dropna().tail(72)
-        ax2.plot(dist.index, dist.values, label=LABEL_EN[k], color=colors[k], linewidth=1.8)
+        ax2.plot(dist.index, dist.values, label=LABEL_EN[k], color=colors[k], linewidth=1.8,
+                 linestyle="--" if k == "gold" else "-")
     ax2.axhline(0, color="black", linewidth=1)
     ax2.set_title(f"Distance from {MA_MONTHS}-month MA (%)  [above 0 = uptrend]", fontsize=12, fontweight="bold")
     ax2.legend(fontsize=9)
@@ -356,7 +351,11 @@ def make_chart(price_m, res, used, path=CHART_FILE):
         ax3.bar(np.arange(len(stages)) + (i - 1.5) * width, vals, width,
                 label=LABEL_EN[a], color=asset_colors[a])
     if cur in stages:
-        ax3.axvspan(stages.index(cur) - 0.5, stages.index(cur) + 0.5, color="grey", alpha=0.18)
+        ax3.axvspan(stages.index(cur) - 0.5, stages.index(cur) + 0.5, color="grey", alpha=0.22)
+        nxt = cur % 6 + 1
+        ax3.axvspan(stages.index(nxt) - 0.5, stages.index(nxt) + 0.5, color="#4FC3F7", alpha=0.2)
+        ax3.text(stages.index(cur), ax3.get_ylim()[1] * 0.92, "NOW", ha="center", fontsize=9, fontweight="bold")
+        ax3.text(stages.index(nxt), ax3.get_ylim()[1] * 0.92, "NEXT", ha="center", fontsize=9, fontweight="bold")
     ax3.axhline(0, color="black", linewidth=1)
     ax3.set_xticks(np.arange(len(stages)))
     ax3.set_xticklabels([f"S{s}\n(n={stats[s]['n']}m)" for s in stages])
@@ -385,43 +384,61 @@ def fmt_pct(x, d=1):
     return f"{x:+.{d}f}%"
 
 
-def next_step_lines(res):
+def perf_cell(stats, stage, asset):
+    e = stats.get(stage, {}).get(asset) if stage in stats else None
+    if not e or stats[stage]["n"] < 6:
+        return None
+    return e["ann"] * 100
+
+
+def perf_str(v):
+    if v is None:
+        return "—"
+    return f"{'🟢' if v >= 0 else '🔴'} {v:+.0f}٪"
+
+
+def next_trigger_line(res):
     cur = res["cur_stage"]
     L = res["latest"]
-    lines = []
-    if cur in NEXT_TRIGGER:
-        asset, direction = NEXT_TRIGGER[cur]
-        nxt = cur % 6 + 1
-        need = (L[asset]["ma"] / L[asset]["price"] - 1) * 100
-        verb = "صعودی" if direction == "up" else "نزولی"
-        lines.append(f"مرحله بعدی: <b>مرحله {nxt}</b> — با {verb} شدن <b>{LABEL_FA[asset]}</b> فعال می‌شود.")
-        if direction == "up":
-            if L[asset]["confirmed_up"]:
-                lines.append("این بازار همین الان بالای میانگین است و منتظر تأیید است.")
-            else:
-                lines.append(f"{LABEL_FA[asset]} برای عبور به بالای میانگین {MA_MONTHS} ماهه باید حدود {need:+.1f}٪ حرکت کند.")
-        else:
-            if not L[asset]["confirmed_up"]:
-                lines.append("این بازار همین الان زیر میانگین است و منتظر تأیید است.")
-            else:
-                lines.append(f"{LABEL_FA[asset]} برای شکست میانگین {MA_MONTHS} ماهه باید حدود {need:+.1f}٪ حرکت کند.")
+    if cur not in NEXT_TRIGGER:
+        return None
+    asset, direction = NEXT_TRIGGER[cur]
+    nxt = cur % 6 + 1
+    need = (L[asset]["ma"] / L[asset]["price"] - 1) * 100
+    verb = "صعودی" if direction == "up" else "نزولی"
+    already = L[asset]["confirmed_up"] if direction == "up" else (not L[asset]["confirmed_up"])
+    if already:
+        tail = "(شرط فعلاً برقرار است و منتظر تأیید است)"
     else:
-        lines.append("چون ترکیب فعلی خارج از توالی کلاسیک است، مرحله بعدی مشخصی تعریف نمی‌شود.")
-    return lines
+        tail = f"(فاصله تا میانگین: {need:+.1f}٪)"
+    return nxt, f"با {verb} شدن {LABEL_FA[asset]} {tail}"
+
+
+def best_worst(stats, stage):
+    vals = {a: perf_cell(stats, stage, a) for a in ALL_ASSETS}
+    vals = {a: v for a, v in vals.items() if v is not None}
+    if len(vals) < 2:
+        return None
+    best = max(vals, key=vals.get)
+    worst = min(vals, key=vals.get)
+    return best, worst
 
 
 def build_caption(res, now):
     cur = res["cur_stage"]
     L = res["latest"]
-    name, short, _ = STAGE_FA[cur]
-    asset_line = " | ".join(f"{LABEL_FA[k]}: {'↑' if L[k]['confirmed_up'] else '↓'}" for k in CORE)
+    name, short = STAGE_FA[cur]
     parts = [
         "🔄 <b>چرخه بین‌بازاری پرینگ</b>",
-        f"{STAGE_EMOJI[cur]} <b>{name}</b> — {short}",
-        asset_line,
+        f"{STAGE_EMOJI[cur]} <b>{name}</b> ({res['months_in_stage']} ماه) — {short}",
     ]
-    parts.extend(next_step_lines(res)[:1])
-    parts.append(f"⏱ مدت حضور در این مرحله: {res['months_in_stage']} ماه")
+    nt = next_trigger_line(res)
+    if nt:
+        nxt, why = nt
+        parts.append(f"➡️ مرحله بعد: <b>{nxt}</b> {why}")
+        bw = best_worst(res["stats"], nxt)
+        if bw:
+            parts.append(f"تاریخی در مرحله {nxt}: بهترین {LABEL_FA[bw[0]]} | ضعیف‌ترین {LABEL_FA[bw[1]]}")
     return "\n".join(parts)[:1000]
 
 
@@ -429,58 +446,43 @@ def build_details(res, used, now):
     cur = res["cur_stage"]
     L = res["latest"]
     stats = res["stats"]
-    name, short, classic = STAGE_FA[cur]
+    name, short = STAGE_FA[cur]
 
-    lines = [f"<b>🔄 جزئیات چرخه بین‌بازاری پرینگ</b>",
-             f"تاریخ گزارش: {now.strftime('%Y-%m-%d')}",
-             ""]
-    lines.append(f"{STAGE_EMOJI[cur]} <b>وضعیت فعلی: {name}</b>")
+    lines = [f"<b>🔄 چرخه بین‌بازاری پرینگ | {now.strftime('%Y-%m-%d')}</b>", ""]
+    lines.append(f"{STAGE_EMOJI[cur]} <b>مرحله فعلی: {name}</b> — {res['months_in_stage']} ماه است")
     lines.append(short)
-    lines.append(classic)
     if res["raw_stage"] != cur:
-        rn = STAGE_FA[res["raw_stage"]][0]
-        lines.append(f"⚠️ بدون فیلتر تأیید، قرائت لحظه‌ای ({rn}) متفاوت است؛ ممکن است تغییر مرحله در راه باشد.")
-    avg = res["avg_dur"].get(cur)
-    dur_line = f"مدت حضور در این مرحله: {res['months_in_stage']} ماه"
-    if avg:
-        dur_line += f" (میانگین تاریخی هر دوره این مرحله: {avg:.1f} ماه)"
-    lines.append(dur_line)
+        lines.append(f"⚠️ قرائت لحظه‌ای ({STAGE_FA[res['raw_stage']][0]}) متفاوت است؛ تغییر مرحله ممکن است در راه باشد.")
     lines.append("")
 
-    lines.append(f"<b>📊 روند هر بازار (قیمت نسبت به میانگین {MA_MONTHS} ماهه)</b>")
-    for k in CORE:
-        lines.append(f"• {LABEL_FA[k]} ({used[k]}): {trend_fa(L[k]['confirmed_up'])} | فاصله از میانگین: {fmt_pct(L[k]['dist_pct'])}")
+    lines.append(f"<b>روند بازارها</b> (نسبت به میانگین {MA_MONTHS} ماهه)")
+    for k in ALL_ASSETS:
+        extra = " (فقط اطلاعاتی)" if k == "gold" else ""
+        lines.append(f"• {LABEL_FA[k]}: {trend_fa(L[k]['confirmed_up'])} | {fmt_pct(L[k]['dist_pct'])}{extra}")
     lines.append("")
 
-    lines.append("<b>➡️ مرحله بعدی</b>")
-    lines.extend(next_step_lines(res))
-    lines.append("")
-
-    st = stats.get(cur)
-    if st and st["n"] >= 6:
-        lines.append(f"<b>📈 عملکرد تاریخی در {name}</b> (ماه بعد از مشاهده مرحله، n={st['n']} ماه)")
+    nt = next_trigger_line(res)
+    if nt:
+        nxt, why = nt
+        lines.append(f"<b>➡️ مرحله بعد: {STAGE_FA[nxt][0]}</b> — {STAGE_FA[nxt][1]}")
+        lines.append(f"شروع: {why}")
+        lines.append("")
+        lines.append(f"<b>عملکرد تاریخی دارایی‌ها</b> (میانگین سالانه‌شده، ماه بعد از مشاهده مرحله)")
+        lines.append(f"{'':<1}دارایی: مرحله فعلی ← مرحله بعد")
         for a in ALL_ASSETS:
-            e = st[a]
-            if e:
-                lines.append(f"• {LABEL_FA[a]}: میانگین سالانه‌شده {fmt_pct(e['ann'] * 100)} | ماه‌های مثبت {e['hit'] * 100:.0f}٪")
-        lines.append("(نمونه‌ها کم و همپوشان‌اند؛ فقط برای شناخت الگو، نه پیش‌بینی.)")
+            lines.append(f"• {LABEL_FA[a]}: {perf_str(perf_cell(stats, cur, a))} ← {perf_str(perf_cell(stats, nxt, a))}")
+        bw = best_worst(stats, nxt)
+        if bw:
+            lines.append(f"در مرحله {nxt} تاریخاً بهترین: <b>{LABEL_FA[bw[0]]}</b> | ضعیف‌ترین: <b>{LABEL_FA[bw[1]]}</b>")
     else:
-        lines.append("📈 نمونه تاریخی کافی برای آمار بازده این مرحله وجود ندارد.")
+        lines.append("ترکیب فعلی خارج از توالی کلاسیک است؛ مرحله بعدی مشخصی تعریف نمی‌شود.")
     lines.append("")
 
-    lines.append("<b>🧪 اعتبار الگو در داده‌های اخیر</b>")
     if res["classic_share"] is not None:
-        lines.append(f"از {res['n_trans']} گذار بین مراحل از {res['history_start'].strftime('%Y-%m')} تاکنون، "
-                     f"{res['classic_share'] * 100:.0f}٪ مطابق ترتیب کلاسیک پرینگ بوده است.")
-    lines.append("پس از ۲۰۰۸ و با سیاست‌های پولی غیرمتعارف، توالی بازارها گاهی به‌هم ریخته است.")
-    lines.append("")
-    lines.append(f"روش: داده ماهانه، روند = قیمت بالای میانگین {MA_MONTHS} ماهه با فیلتر تأیید {CONFIRM_MONTHS} ماهه. "
-                 f"بازارها: اوراق بلندمدت آمریکا، S&P 500 و شاخص کالا.")
+        lines.append(f"🧪 {res['classic_share'] * 100:.0f}٪ از {res['n_trans']} گذار تاریخی (از {res['history_start'].strftime('%Y-%m')}) مطابق ترتیب کلاسیک بوده است.")
     if res["partial"]:
-        lines.append("ℹ️ ماه جاری ناقص است و با قیمت لحظه‌ای در محاسبه روند وارد شده؛ ممکن است تا پایان ماه تغییر کند.")
-    lines.append("")
-    lines.append("⚠️ این گزارش صرفاً تحلیل آماری/چرخه‌ای است و توصیه سرمایه‌گذاری محسوب نمی‌شود. "
-                 "این مدل برای اقتصاد آمریکا طراحی شده و مستقیماً قابل تعمیم به بازار ایران نیست.")
+        lines.append("ℹ️ ماه جاری ناقص است و ممکن است تا پایان ماه تغییر کند.")
+    lines.append("⚠️ تحلیل آماری/چرخه‌ای است، نه توصیه سرمایه‌گذاری. مدل برای اقتصاد آمریکا طراحی شده است.")
     return "\n".join(lines)
 
 
