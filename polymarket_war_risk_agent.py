@@ -1,33 +1,36 @@
 """
-SAINVEST_ | Polymarket War-Risk Index -> USD agent
-==================================================
-1) Pulls every Iran / US war related market from Polymarket (public Gamma + CLOB
-   APIs, no key needed) and classifies each as ESCALATION (strike, invasion,
-   troops, Hormuz closure ...) or DE-ESCALATION (ceasefire, deal, talks, end of
-   operations ...).
-2) Builds the War-Risk Index (WRI, 0-100 = market-implied probability of
-   war-type outcomes):
-     - every market is converted to a "risk-oriented" probability
-       (ESC: p, DE: 1-p);
-     - chain-linked daily index: ΔWRI_t = weighted mean of Δrisk_i,t over the
-       markets alive on both days; weights = sqrt(volume) x information factor
-       4p(1-p). This removes the artificial drift of "by date X" contracts
-       (they decay to 0 as the deadline approaches) and the jumps caused by
-       markets entering/leaving the basket;
-     - the last value is anchored to today's volume-weighted market level.
-3) Tests the relation with the USD price (oxtapus / tgju):
-     daily + weekly cross-correlation of USD log-returns with ΔWRI at lags
-     -5..+5, Granger causality (index -> USD), then
-     direct h-day forecasting regressions (HAC / Newey-West) with a
-     walk-forward out-of-sample test vs a historical-mean benchmark
-     (OOS R2, hit-rate).
-4) The index-based forecast is used ONLY when the link passes the gate
-   (Granger + lead-correlation + positive OOS R2); otherwise the agent says so
-   and shows the baseline distribution. No forced forecast.
-5) One professional image (English text only) + short Persian caption -> Telegram.
+SAINVEST_ | Polymarket War-Risk Index (+ Brent oil) -> USD agent
+===============================================================
+1) Pulls every Iran / US war related market from Polymarket (public Gamma +
+   CLOB APIs, no key needed) and classifies each as ESCALATION (strike,
+   invasion, troops, Hormuz closure ...) or DE-ESCALATION (ceasefire, deal, ...).
+2) War-Risk Index (WRI, 0-100) = market-implied probability of a war-type event
+   within the next 30 days:
+     - every "by date T" contract is converted to a constant-horizon (30-day
+       equivalent) probability  p30 = 1-(1-p)^(30/T)  -> removes the artificial
+       time decay of contracts that approach their deadline;
+     - ESC markets: risk = p30 ; DE markets: risk = 1 - p30;
+     - chain-linked daily index, weights = sqrt(volume) x 4p(1-p) (information
+       weight); a contract's last EXPIRY_BUFFER_DAYS are ignored;
+     - the last value is anchored to today's volume-weighted market level;
+     - the index is only defined on days with >= MIN_MARKETS live contracts.
+3) Brent oil (yfinance BZ=F, fallback CL=F) is a control variable everywhere:
+     - Granger test WRI -> USD is conditional on oil;
+     - the forecasting regression contains oil and USD momentum, and the
+       agent reports how much out-of-sample R2 the WRI adds ON TOP of oil.
+4) Robust link tests: daily cross-correlation (lags -5..+5), joint test of the
+   five "index leads" lags (no cherry-picking of the best lag), correlation
+   after removing the 3 largest index-jump days, weekly correlation, Granger.
+5) Forecast: direct h-day regressions (HAC) with walk-forward OOS evaluation
+   against a historical-mean benchmark. Model chosen automatically:
+     FULL (WRI + oil)  only if Granger<0.05 & joint lead test<0.10 & OOS R2>0 &
+                        WRI adds OOS value over the oil model;
+     OIL model          if the oil/momentum model beats the benchmark OOS;
+     BASELINE           otherwise.
+6) One image (English text only) + short Persian caption -> Telegram.
 
 ENV: BOT_TOKEN, CHAT_ID
-Offline tests:  python polymarket_war_risk_agent.py --demo        (index leads USD)
+Offline tests:  python polymarket_war_risk_agent.py --demo        (WRI leads USD)
                 python polymarket_war_risk_agent.py --demo-null   (no relation)
 """
 
@@ -76,11 +79,13 @@ ESC_RE = re.compile(
     r"clos(?:e|ure) (?:of )?(?:the )?strait|nuclear (?:weapon|test|bomb)|assassinat|regime (?:change|fall)", re.I)
 
 SEARCH_QUERIES = ["Iran", "Iran war", "US strike Iran", "Iran ceasefire", "Iran invade", "Strait of Hormuz",
-                  "Iran nuclear", "Iran regime", "Israel Iran"]
-MIN_VOLUME = 10_000          # USD, drop illiquid markets
-MAX_MARKETS = 45
-EXPIRY_BUFFER_DAYS = 3       # ignore a contract's last days (price collapses mechanically)
-MIN_MARKETS = 2
+                  "Iran nuclear", "Iran regime", "Israel Iran", "Iran deal"]
+MIN_VOLUME = 3_000           # USD, drop illiquid markets
+MAX_LIVE = 45                # all live markets first ...
+MAX_HIST = 35                # ... then the biggest resolved ones (history only)
+HORIZON_DAYS = 30            # constant-horizon probability
+EXPIRY_BUFFER_DAYS = 7
+MIN_MARKETS = 3
 
 USD_ASSET = "دلار"
 LOOKBACK_YEARS = 2
@@ -162,8 +167,14 @@ def parse_any_date(v):
     return pd.Timestamp(y, m, d)
 
 
+def jalali_label(x, _pos=None):
+    d = mdates.num2date(x)
+    jy, jm, _ = g2j(d.year, d.month, d.day)
+    return f"{jy % 100:02d}/{jm:02d}"
+
+
 # ---------------------------------------------------------------------------
-# USD data (oxtapus / tgju)
+# USD (oxtapus / tgju) and Brent (yfinance)
 # ---------------------------------------------------------------------------
 DATE_CANDIDATES = ["trading_date", "date", "j_date", "jdate", "persian_date", "gregorian_date", "datetime"]
 CLOSE_CANDIDATES = ["close_price", "close", "final_price", "last_price", "adj_close", "price", "value"]
@@ -208,6 +219,30 @@ def fetch_usd():
     return s
 
 
+def fetch_oil():
+    try:
+        import yfinance as yf
+    except Exception as e:  # noqa: BLE001
+        print("yfinance not available; running without oil:", e)
+        return None, None
+    for sym in ("BZ=F", "CL=F"):
+        try:
+            h = yf.download(sym, period=f"{LOOKBACK_YEARS + 1}y", interval="1d", progress=False, auto_adjust=False)
+            if h is None or h.empty:
+                continue
+            c = h["Close"]
+            if isinstance(c, pd.DataFrame):
+                c = c.iloc[:, 0]
+            c = c.dropna().astype(float)
+            c.index = pd.to_datetime(c.index).tz_localize(None).normalize()
+            c = c[~c.index.duplicated(keep="last")]
+            print(f"oil series: {sym}, {len(c)} rows")
+            return c.rename("oil"), sym
+        except Exception as e:  # noqa: BLE001
+            print("oil fetch failed:", sym, e)
+    return None, None
+
+
 # ---------------------------------------------------------------------------
 # Polymarket
 # ---------------------------------------------------------------------------
@@ -234,12 +269,22 @@ def _js(x):
     return x
 
 
+def _ts(x):
+    if not x:
+        return pd.NaT
+    try:
+        t = pd.Timestamp(x)
+        if t.tzinfo is not None:
+            t = t.tz_convert(None)
+        return t.normalize()
+    except Exception:  # noqa: BLE001
+        return pd.NaT
+
+
 def discover_markets():
-    """Return list of dicts for Yes/No Iran-war markets (open + resolved)."""
     events = {}
-    # 1) tag listing (open and closed)
     for closed in ("false", "true"):
-        for off in range(0, 500, 100):
+        for off in range(0, 600, 100):
             try:
                 try:
                     data = _get(f"{GAMMA}/events", dict(tag_slug="iran", closed=closed, limit=100, offset=off,
@@ -255,7 +300,6 @@ def discover_markets():
                 events[ev.get("id") or ev.get("slug")] = ev
             if len(data) < 100:
                 break
-    # 2) text searches
     for q in SEARCH_QUERIES:
         for page in (1, 2):
             try:
@@ -270,18 +314,19 @@ def discover_markets():
                 break
     print(f"events collected: {len(events)}")
 
-    out, seen = [], set()
+    out, seen, skipped = [], set(), []
+    today = pd.Timestamp.today().normalize()
     for ev in events.values():
         etitle = ev.get("title") or ""
         for m in ev.get("markets") or []:
             q = m.get("question") or ""
             key = m.get("conditionId") or m.get("id")
-            if key in seen:
+            if key in seen or not TOPIC_RE.search(f"{etitle} {q}"):
                 continue
-            if not TOPIC_RE.search(f"{etitle} {q}"):
-                continue
+            seen.add(key)
             outcomes = _js(m.get("outcomes")) or []
             if [str(o).lower() for o in outcomes] != ["yes", "no"]:
+                skipped.append(("not Yes/No", q))
                 continue
             kind = None
             for text in (q, etitle):
@@ -292,6 +337,7 @@ def discover_markets():
                     kind = "ESC"
                     break
             if kind is None:
+                skipped.append(("unclassified", q))
                 continue
             vol = float(m.get("volumeNum") or m.get("volume") or 0)
             if vol < MIN_VOLUME:
@@ -300,15 +346,16 @@ def discover_markets():
             prices = _js(m.get("outcomePrices")) or []
             if not toks:
                 continue
-            seen.add(key)
-            end = m.get("endDate") or ev.get("endDate")
-            out.append(dict(q=q, kind=kind, vol=vol, token=toks[0],
-                            p_now=float(prices[0]) if prices else np.nan,
-                            end=pd.Timestamp(end).tz_localize(None).normalize() if end and pd.Timestamp(end).tzinfo is None
-                            else (pd.Timestamp(end).tz_convert(None).normalize() if end else pd.NaT),
-                            closed=bool(m.get("closed"))))
-    out.sort(key=lambda d: -d["vol"])
-    return out[:MAX_MARKETS]
+            end = _ts(m.get("endDate") or ev.get("endDate"))
+            closed = bool(m.get("closed")) or (pd.notna(end) and end <= today)
+            out.append(dict(q=q, kind=kind, vol=vol, token=toks[0], end=end, closed=closed,
+                            p_now=float(prices[0]) if prices else np.nan))
+    live = sorted([m for m in out if not m["closed"]], key=lambda d: -d["vol"])[:MAX_LIVE]
+    hist = sorted([m for m in out if m["closed"]], key=lambda d: -d["vol"])[:MAX_HIST]
+    print(f"classified: {len(out)} (live {len(live)}, resolved {len(hist)}); skipped Iran-topic markets: {len(skipped)}")
+    for why, q in skipped[:15]:
+        print(f"   skipped [{why}] {q}")
+    return live + hist
 
 
 def fetch_history(token):
@@ -319,8 +366,7 @@ def fetch_history(token):
             continue
         h = (data or {}).get("history") or []
         if len(h) >= 3:
-            s = pd.Series([x["p"] for x in h],
-                          index=pd.to_datetime([x["t"] for x in h], unit="s").normalize())
+            s = pd.Series([x["p"] for x in h], index=pd.to_datetime([x["t"] for x in h], unit="s").normalize())
             return s.groupby(level=0).last()
     return None
 
@@ -344,28 +390,32 @@ def build_panel(markets):
 # ---------------------------------------------------------------------------
 # War-Risk Index
 # ---------------------------------------------------------------------------
-def build_index(panel, meta, kinds=("ESC", "DE")):
-    ids = [m["id"] for m in meta if m["kind"] in kinds]
-    if not ids:
+def build_index(panel, meta, kinds=("ESC", "DE"), min_mk=MIN_MARKETS):
+    ms = [m for m in meta if m["kind"] in kinds]
+    if not ms:
         return None
-    P = panel[ids].clip(0.001, 0.999).copy()
-    P = P.ffill(limit=3)  # fill short gaps only
+    ids = [m["id"] for m in ms]
+    P = panel[ids].clip(0.001, 0.999).ffill(limit=3)
     R = pd.DataFrame(index=P.index, columns=ids, dtype=float)
-    Wv = {}
-    for m in meta:
-        if m["id"] not in ids:
-            continue
+    Pm = pd.DataFrame(index=P.index, columns=ids, dtype=float)
+    wv = {}
+    for m in ms:
         i = m["id"]
-        r = P[i] if m["kind"] == "ESC" else 1 - P[i]
-        # drop last days to expiry and anything after expiry
+        p = P[i].copy()
         if pd.notna(m["end"]):
-            r = r.where(r.index < m["end"] - pd.Timedelta(days=EXPIRY_BUFFER_DAYS))
+            T = np.asarray((m["end"] - p.index).days, dtype=float)
+            p = p.where(pd.Series(T > EXPIRY_BUFFER_DAYS, index=p.index))
+        else:
+            T = np.full(len(p), 180.0)
+        Tc = np.clip(T, 7, 365)
+        r30 = 1 - (1 - p.values) ** (HORIZON_DAYS / Tc)      # constant-horizon probability
+        r = r30 if m["kind"] == "ESC" else 1 - r30
         R[i] = r * 100.0
-        Wv[i] = math.sqrt(max(m["vol"], 1.0))
-    wv = pd.Series(Wv)
-    p_prev = (R / 100.0).shift(1)
-    info = (4 * p_prev * (1 - p_prev)).clip(lower=0.05)
-    W = info * wv
+        Pm[i] = p.values
+        wv[i] = math.sqrt(max(m["vol"], 1.0))
+    wv = pd.Series(wv)
+    ps = Pm.shift(1)
+    W = (4 * ps * (1 - ps)).clip(lower=0.05) * wv
     dR = R.diff()
     valid = dR.notna() & W.notna()
     num = (dR * W).where(valid).sum(axis=1)
@@ -373,21 +423,17 @@ def build_index(panel, meta, kinds=("ESC", "DE")):
     d = (num / den).where(valid.sum(axis=1) >= 1).clip(-20, 20)
     cnt = R.notna().sum(axis=1)
     lvl = (R * wv).sum(axis=1) / (R.notna() * wv).sum(axis=1).replace(0, np.nan)
-    ok = cnt >= MIN_MARKETS
-    d = d.where(ok)
-    cum = d.fillna(0).cumsum()
-    first = ok.idxmax() if ok.any() else None
-    if first is None:
+    ok = cnt >= min_mk
+    if not ok.any():
         return None
-    cum = cum[cum.index >= first]
-    last_level = lvl[ok].dropna().iloc[-1]
-    idx = cum - cum.iloc[-1] + last_level
+    cum = d.where(ok).fillna(0).cumsum()[ok]
+    idx = cum - cum.iloc[-1] + float(lvl[ok].iloc[-1])
     idx.name = "wri"
-    return dict(idx=idx, count=cnt, level=lvl, ok=ok)
+    return dict(idx=idx, count=cnt, level=lvl)
 
 
 # ---------------------------------------------------------------------------
-# Statistics (numpy only; no statsmodels needed)
+# Statistics (numpy / scipy only)
 # ---------------------------------------------------------------------------
 def ols_hac(X, y, L):
     n, k = X.shape
@@ -405,21 +451,24 @@ def ols_hac(X, y, L):
     return b, se, b / se, e
 
 
-def p_from_t(t, df=None):
+def p_from_t(t):
     t = abs(t)
     if sps is not None:
-        return float(2 * (sps.t.sf(t, df) if df else sps.norm.sf(t)))
+        return float(2 * sps.norm.sf(t))
     return float(math.erfc(t / math.sqrt(2)))
 
 
-def granger_x_to_y(y, x, p=GRANGER_P):
+def granger(y, x, controls=None, p=GRANGER_P):
+    """F-test: do lags of x add information to y given own lags (+ lags of controls)?"""
     n = len(y)
     rows = n - p
     Y = y[p:]
-    own = np.column_stack([y[p - k:n - k] for k in range(1, p + 1)])
-    ext = np.column_stack([x[p - k:n - k] for k in range(1, p + 1)])
-    X0 = np.column_stack([np.ones(rows), own])
-    X1 = np.column_stack([X0, ext])
+    lag = lambda a: np.column_stack([a[p - k:n - k] for k in range(1, p + 1)])  # noqa: E731
+    base = [np.ones(rows), lag(y)]
+    for c in controls or []:
+        base.append(lag(c))
+    X0 = np.column_stack(base)
+    X1 = np.column_stack([X0, lag(x)])
 
     def rss(X):
         b = np.linalg.lstsq(X, Y, rcond=None)[0]
@@ -429,61 +478,81 @@ def granger_x_to_y(y, x, p=GRANGER_P):
     r0, r1 = rss(X0), rss(X1)
     dfn, dfd = p, rows - X1.shape[1]
     F = ((r0 - r1) / dfn) / (r1 / dfd)
-    pval = float(sps.f.sf(F, dfn, dfd)) if sps is not None else float("nan")
-    return float(F), pval
+    return float(sps.f.sf(F, dfn, dfd)) if sps is not None else float("nan")
 
 
 def cross_corr(y, x, lags):
-    """corr(y_t, x_{t-k}); k>0 means the index leads USD."""
     out = []
     for k in lags:
-        xs = x.shift(k)
-        m = pd.concat([y, xs], axis=1).dropna()
+        m = pd.concat([y, x.shift(k)], axis=1).dropna()
         out.append(float(m.corr().iloc[0, 1]) if len(m) > 10 else np.nan)
     return np.array(out)
 
 
-def analyze_link(usd, wri):
-    cal = wri.reindex(pd.date_range(wri.index.min(), max(wri.index.max(), usd.index.max()))).ffill()
-    df = pd.DataFrame({"usd": usd, "wri": cal.reindex(usd.index)}).dropna()
-    df = df[df.index >= wri.index.min()]
-    res = dict(n=len(df), df=df)
+def joint_lead_p(xc, n):
+    """Chi-square test on the five 'index leads' lags together: n * sum(rho_k^2) ~ chi2(5)."""
+    r = np.array([xc[i] for i, k in enumerate(LAGS) if k >= 1])
+    if sps is None or np.isnan(r).any():
+        return float("nan")
+    return float(sps.chi2.sf(n * float((r ** 2).sum()), len(r)))
+
+
+def analyze_link(usd, wri, oil=None):
+    full_cal = pd.date_range(wri.index.min(), max(wri.index.max(), usd.index.max()))
+    df = pd.DataFrame({"usd": usd, "wri": wri.reindex(full_cal).ffill().reindex(usd.index)})
+    if oil is not None:
+        df["oil"] = oil.reindex(oil.index.union(full_cal)).ffill().reindex(usd.index)
+    df = df[(df.index >= wri.index.min()) & (df.index <= wri.index.max())].dropna()
+    res = dict(n=len(df), df=df, has_oil=oil is not None and "oil" in df.columns)
     if len(df) < MIN_OBS:
         res.update(ok=False)
         return res
-    y = np.log(df["usd"]).diff()
-    x = df["wri"].diff()
-    d = pd.concat([y.rename("y"), x.rename("x")], axis=1).dropna()
+    y = np.log(df["usd"]).diff().rename("y")
+    x = df["wri"].diff().rename("x")
+    parts = [y, x]
+    if res["has_oil"]:
+        parts.append(np.log(df["oil"]).diff().rename("o"))
+    d = pd.concat(parts, axis=1).dropna()
     xc = cross_corr(d["y"], d["x"], LAGS)
-    band = 1.96 / math.sqrt(len(d))
-    # weekly (non-overlapping) robustness
+    n = len(d)
+    band = 1.96 / math.sqrt(n)
+    lead_p = joint_lead_p(xc, n)
+    # robustness: remove the 3 largest index-jump days
+    ex = d["x"].abs().nlargest(3).index
+    y_ex, x_ex = d["y"].copy(), d["x"].copy()
+    y_ex[ex] = np.nan
+    x_ex[ex] = np.nan
+    xc_ex = cross_corr(y_ex, x_ex, LAGS)
+    c0_ex = float(xc_ex[LAGS.index(0)])
+    lead_p_ex = joint_lead_p(xc_ex, n - 3)
+    # weekly
     wk = df.resample("W").last().dropna()
     wy, wx = np.log(wk["usd"]).diff(), wk["wri"].diff()
     w = pd.concat([wy.rename("y"), wx.rename("x")], axis=1).dropna()
     w_c0 = float(w.corr().iloc[0, 1]) if len(w) > 12 else np.nan
     w_c1 = float(pd.concat([w["y"], w["x"].shift(1)], axis=1).dropna().corr().iloc[0, 1]) if len(w) > 12 else np.nan
-    w_band = 1.96 / math.sqrt(max(len(w), 1))
-    F, gp = granger_x_to_y(d["y"].values, d["x"].values)
-    lead_idx = [i for i, k in enumerate(LAGS) if k >= 1]
-    best_i = max(lead_idx, key=lambda i: abs(xc[i]) if not np.isnan(xc[i]) else -1)
-    c0 = xc[LAGS.index(0)]
-    lead_sig = abs(xc[best_i]) > band
-    wk_lead_sig = (not np.isnan(w_c1)) and abs(w_c1) > w_band
-    contemp_sig = abs(c0) > band
-    spear = float(d.corr(method="spearman").iloc[0, 1])
-    res.update(ok=True, d=d, xc=xc, band=band, best_lag=LAGS[best_i], best_corr=float(xc[best_i]),
-               c0=float(c0), w_c0=w_c0, w_c1=w_c1, w_n=len(w), w_band=w_band, granger_F=F, granger_p=gp,
-               lead_sig=bool(lead_sig), wk_lead_sig=bool(wk_lead_sig), contemp_sig=bool(contemp_sig), spearman0=spear)
+    # Granger (conditional on oil when available)
+    ctrl = [d["o"].values] if res["has_oil"] else None
+    g_p = granger(d["y"].values, d["x"].values, ctrl)
+    g_oil = granger(d["y"].values, d["o"].values, [d["x"].values]) if res["has_oil"] else float("nan")
+    best_i = max([i for i, k in enumerate(LAGS) if k >= 1], key=lambda i: abs(xc[i]) if not np.isnan(xc[i]) else -1)
+    c0 = float(xc[LAGS.index(0)])
+    res.update(ok=True, d=d, xc=xc, band=band, n_d=n, lead_p=lead_p, lead_p_ex=lead_p_ex, c0=c0, c0_ex=c0_ex,
+               best_lag=LAGS[best_i], best_corr=float(xc[best_i]), w_c0=w_c0, w_c1=w_c1,
+               granger_p=g_p, granger_oil_p=g_oil, contemp_sig=bool(abs(c0) > band))
+    if res["has_oil"]:
+        res.update(oil_wri_c0=float(d[["x", "o"]].corr().iloc[0, 1]), oil_usd_c0=float(d[["y", "o"]].corr().iloc[0, 1]))
     return res
 
 
+# feature columns: 0 dWRI(5)  1 WRI - MA20  2 USD 5d return  3 oil 5d return
 def make_features(df):
-    wri, lp = df["wri"].values, np.log(df["usd"].values)
-    s_w = pd.Series(wri)
-    f1 = (s_w - s_w.shift(MAIN_H)).values
-    f2 = (s_w - s_w.rolling(20).mean()).values
-    f3 = pd.Series(lp).diff(MAIN_H).values
-    return np.column_stack([f1, f2, f3]), lp
+    s_w = pd.Series(df["wri"].values)
+    cols = [(s_w - s_w.shift(MAIN_H)).values, (s_w - s_w.rolling(20).mean()).values,
+            pd.Series(np.log(df["usd"].values)).diff(MAIN_H).values]
+    if "oil" in df.columns:
+        cols.append(pd.Series(np.log(df["oil"].values)).diff(MAIN_H).values)
+    return np.column_stack(cols), np.log(df["usd"].values)
 
 
 def direct_targets(lp, h):
@@ -499,63 +568,65 @@ def walk_forward(F, lp, h=MAIN_H):
     if len(valid) < 60:
         return None
     start = valid[0] + int(0.5 * (n - valid[0]))
-    preds, bench, act = [], [], []
+    sets = {"full": list(range(F.shape[1])), "base": [2] + ([3] if F.shape[1] > 3 else [])}
+    pr = {k: [] for k in sets}
+    bench, act = [], []
     for i in range(start, n - h):
         tr = [j for j in valid if j <= i - h and not np.isnan(y[j])]
         if len(tr) < 30:
             continue
-        X = np.column_stack([np.ones(len(tr)), F[tr]])
-        b = np.linalg.lstsq(X, y[tr], rcond=None)[0]
-        preds.append(float(np.r_[1.0, F[i]] @ b))
+        for k, cols in sets.items():
+            X = np.column_stack([np.ones(len(tr)), F[tr][:, cols]])
+            b = np.linalg.lstsq(X, y[tr], rcond=None)[0]
+            pr[k].append(float(np.r_[1.0, F[i, cols]] @ b))
         bench.append(float(np.mean(y[tr])))
         act.append(float(y[i]))
     if len(act) < 20:
         return None
-    preds, bench, act = map(np.array, (preds, bench, act))
-    sse_m, sse_b = ((act - preds) ** 2).sum(), ((act - bench) ** 2).sum()
-    hit = float((np.sign(preds - bench) == np.sign(act - bench)).mean())
-    k = int((np.sign(preds - bench) == np.sign(act - bench)).sum())
+    full, base, bench, act = map(np.array, (pr["full"], pr["base"], bench, act))
+    sse = lambda p: float(((act - p) ** 2).sum())  # noqa: E731
+    hit_v = np.sign(full - bench) == np.sign(act - bench)
+    k = int(hit_v.sum())
     pv = float(sps.binomtest(k, len(act), 0.5, alternative="greater").pvalue) if sps is not None else float("nan")
-    return dict(r2=float(1 - sse_m / sse_b), hit=hit, hit_p=pv, n=len(act), rmse_m=float(math.sqrt(sse_m / len(act))),
-                rmse_b=float(math.sqrt(sse_b / len(act))))
+    return dict(r2=1 - sse(full) / sse(bench), r2_base=1 - sse(base) / sse(bench), r2_inc=1 - sse(full) / sse(base),
+                hit=float(hit_v.mean()), hit_p=pv, n=len(act), has_oil=F.shape[1] > 3)
 
 
-def forecast_models(df, use_index):
+def forecast_models(df, cols):
+    """cols = feature indices to use (empty list = baseline mean model)."""
     F, lp = make_features(df)
-    valid_rows = np.where(~np.isnan(F).any(axis=1))[0]
+    rows = np.where(~np.isnan(F).any(axis=1))[0]
     last = len(lp) - 1
     p0 = float(df["usd"].iloc[-1])
     mus, qs, coefs = {}, {}, {}
     for h in FC_HORIZONS:
         y = direct_targets(lp, h)
-        tr = [j for j in valid_rows if not np.isnan(y[j])]
-        if use_index:
-            X = np.column_stack([np.ones(len(tr)), F[tr]])
-        else:
-            X = np.ones((len(tr), 1))
+        tr = [j for j in rows if not np.isnan(y[j])]
+        X = np.column_stack([np.ones(len(tr))] + ([F[tr][:, cols]] if cols else []))
         b, se, t, e = ols_hac(X, y[tr], max(h, 1))
-        xl = np.r_[1.0, F[last]] if use_index else np.array([1.0])
+        xl = np.r_[1.0, F[last, cols]] if cols else np.array([1.0])
         mus[h] = float(xl @ b)
         qs[h] = {q: float(np.percentile(e, q)) for q in (5, 25, 50, 75, 95)}
         coefs[h] = (b, se, t)
     fan = {q: np.array([p0 * math.exp(mus[h] + qs[h][q]) for h in FC_HORIZONS]) for q in (5, 25, 50, 75, 95)}
-    # effect of +10pp WRI over last 5 observations on the MAIN_H-day forward return
-    eff = None
-    if use_index:
+
+    def eff(feature, scale):
+        if feature not in cols:
+            return None
+        pos = 1 + cols.index(feature)
         b, se, t = coefs[MAIN_H]
-        eff = dict(beta=float(b[1]), se=float(se[1]), t=float(t[1]), p=p_from_t(float(t[1])),
-                   pct=float((math.exp(10 * b[1]) - 1) * 100),
-                   lo=float((math.exp(10 * (b[1] - 1.96 * se[1])) - 1) * 100),
-                   hi=float((math.exp(10 * (b[1] + 1.96 * se[1])) - 1) * 100))
-    return dict(fan=fan, mus=mus, p0=p0, eff=eff)
+        f = lambda z: float((math.exp(scale * z) - 1) * 100)  # noqa: E731
+        return dict(pct=f(b[pos]), lo=f(b[pos] - 1.96 * se[pos]), hi=f(b[pos] + 1.96 * se[pos]), p=p_from_t(float(t[pos])))
+
+    return dict(fan=fan, mus=mus, p0=p0, eff_wri=eff(0, 10.0), eff_oil=eff(3, math.log(1.10)))
 
 
 # ---------------------------------------------------------------------------
-# Demo data
+# Demo data (offline tests)
 # ---------------------------------------------------------------------------
 def demo_markets(seed=3):
     rng = np.random.default_rng(seed)
-    n = 260
+    n = 300
     dates = pd.date_range(end=pd.Timestamp.today().normalize(), periods=n)
     F = np.zeros(n)
     for t in range(1, n):
@@ -564,41 +635,38 @@ def demo_markets(seed=3):
     names = [("Will the US strike Iran by {}?", "ESC"), ("Will the US invade Iran by {}?", "ESC"),
              ("US-Iran ceasefire by {}?", "DE"), ("Will Iran close the Strait of Hormuz by {}?", "ESC"),
              ("US troops in Iran by {}?", "ESC"), ("US-Iran deal by {}?", "DE"),
-             ("Will Israel attack Iran by {}?", "ESC"), ("Will the US end military operations against Iran by {}?", "DE")]
+             ("Will Israel attack Iran by {}?", "ESC"), ("Will the US end military operations against Iran by {}?", "DE"),
+             ("Will Iran test a nuclear weapon by {}?", "ESC")]
     for i, (nm, kind) in enumerate(names):
         sign = 1 if kind == "ESC" else -1
-        idio = np.cumsum(rng.normal(0, 0.12, n))
-        z = -0.8 + sign * 0.9 * F + 0.5 * idio
+        z = -0.8 + sign * 0.9 * F + 0.5 * np.cumsum(rng.normal(0, 0.12, n))
         p = 1 / (1 + np.exp(-z))
-        end = dates[-1] + pd.Timedelta(days=int(rng.integers(20, 200)))
+        end = dates[-1] - pd.Timedelta(days=int(rng.integers(15, 150))) if i % 4 == 0 else \
+            dates[-1] + pd.Timedelta(days=int(rng.integers(20, 200)))
         cols[i] = pd.Series(p, index=dates)
         meta.append(dict(q=nm.format(end.strftime("%b %d")), kind=kind, vol=float(rng.integers(50, 3000) * 1e3),
-                         token=str(i), p_now=p[-1], end=end, closed=False, id=i))
+                         token=str(i), p_now=p[-1], end=end, closed=bool(end <= dates[-1]), id=i))
     return pd.DataFrame(cols), meta
 
 
-def demo_usd(idx, linked, seed=5):
+def demo_series(idx, linked, seed=5):
     rng = np.random.default_rng(seed)
     x = idx.diff().fillna(0).values
     n = len(x)
-    y = 0.0007 + rng.normal(0, 0.0065, n)
+    o = 0.0002 * x + rng.normal(0, 0.016, n)           # oil: weak same-day link with WRI
+    y = 0.0007 + rng.normal(0, 0.0065, n) + 0.07 * np.r_[0, o[:-1]]
     if linked:
         y[1:] += 0.0011 * x[:-1] + 0.0006 * np.r_[0, x[:-2]]
-    p = 60000 * np.exp(np.cumsum(y))
     dates = idx.index
     keep = dates.dayofweek < 5
-    return pd.Series(p[keep], index=dates[keep], name="usd")
+    usd = pd.Series(60000 * np.exp(np.cumsum(y))[keep], index=dates[keep], name="usd")
+    oil = pd.Series(80 * np.exp(np.cumsum(o))[keep], index=dates[keep], name="oil")
+    return usd, oil
 
 
 # ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
-def jalali_label(x, _pos=None):
-    d = mdates.num2date(x)
-    jy, jm, _ = g2j(d.year, d.month, d.day)
-    return f"{jy % 100:02d}/{jm:02d}"
-
-
 def style_ax(ax):
     ax.set_facecolor(BG)
     for s in ax.spines.values():
@@ -610,11 +678,11 @@ def style_ax(ax):
 def card(ax, x, y, w, h, title, value, color=FG, sub=None):
     ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle="round,pad=0.004,rounding_size=0.018",
                                 fc=PANEL, ec=GRID, lw=1.2, transform=ax.transAxes))
-    ax.text(x + w / 2, y + h * 0.78, title, ha="center", va="center", color=MUTED, fontsize=10.5, transform=ax.transAxes)
-    ax.text(x + w / 2, y + h * 0.40, value, ha="center", va="center", color=color, fontsize=17, fontweight="bold",
-            transform=ax.transAxes)
+    ax.text(x + w / 2, y + h * 0.80, title, ha="center", va="center", color=MUTED, fontsize=10, transform=ax.transAxes)
+    ax.text(x + w / 2, y + h * 0.42, value, ha="center", va="center", color=color,
+            fontsize=17 if len(value) <= 14 else 12.5, fontweight="bold", transform=ax.transAxes)
     if sub:
-        ax.text(x + w / 2, y + h * 0.11, sub, ha="center", va="center", color=MUTED, fontsize=8.5, transform=ax.transAxes)
+        ax.text(x + w / 2, y + h * 0.11, sub, ha="center", va="center", color=MUTED, fontsize=8.2, transform=ax.transAxes)
 
 
 def regime(v):
@@ -627,63 +695,86 @@ def regime(v):
     return "LOW", GREEN
 
 
+def pfmt(p):
+    return "n/a" if p is None or (isinstance(p, float) and np.isnan(p)) else f"{p:.3f}"
+
+
+MODE_LABEL = {"full": "WRI + oil model", "oil": "oil/momentum model (WRI not predictive)", "baseline": "baseline (mean + noise)"}
+
+
 def render(ctx, path):
-    ix, link, fc, wf = ctx["ix"], ctx["link"], ctx["fc"], ctx["wf"]
+    ix, link, fc, wf, mode = ctx["ix"], ctx["link"], ctx["fc"], ctx["wf"], ctx["mode"]
     wri = ix["all"]["idx"]
-    usd = ctx["usd"]
+    usd, oil = ctx["usd"], ctx["oil"]
     cur = float(wri.iloc[-1])
     chg7 = float(cur - wri.iloc[-8]) if len(wri) > 8 else float("nan")
     reg, reg_col = regime(cur)
+    n_live = int(ix["all"]["count"].iloc[-1])
 
-    fig = plt.figure(figsize=(12, 22), dpi=150, facecolor=BG)
-    gs = GridSpec(6, 1, height_ratios=[3.3, 3.0, 2.4, 2.4, 3.1, 3.2], hspace=0.5, left=0.075, right=0.925,
-                  top=0.965, bottom=0.04, figure=fig)
-    # ----- header -----
+    fig = plt.figure(figsize=(12, 25), dpi=150, facecolor=BG)
+    gs = GridSpec(7, 1, height_ratios=[4.4, 3.0, 2.6, 2.3, 2.3, 3.2, 3.2], hspace=0.5, left=0.075, right=0.925,
+                  top=0.97, bottom=0.04, figure=fig)
+    # ----- header cards -----
     ax0 = fig.add_subplot(gs[0])
     ax0.axis("off")
-    ax0.text(1.0, 0.985, "Polymarket War-Risk Index vs USD", ha="right", va="top", color=CYAN, fontsize=19,
+    ax0.text(1.0, 0.985, "Polymarket War-Risk Index + Oil vs USD", ha="right", va="top", color=CYAN, fontsize=19,
              fontweight="bold", transform=ax0.transAxes)
     ax0.text(0.0, 0.985, "SAINVEST_", ha="left", va="top", color=FG, fontsize=15, fontweight="bold", transform=ax0.transAxes)
-    ax0.text(1.0, 0.875, f"{ctx['n_markets']} Iran/US markets | data to {wri.index[-1].date()} | "
-                         f"{link['n']} overlapping USD days", ha="right", va="top", color=MUTED, fontsize=10,
-             transform=ax0.transAxes)
-    cw, ch, gap = 0.232, 0.25, 0.022
+    ax0.text(1.0, 0.925, f"{ctx['n_markets']} Iran/US markets | WRI = 30-day-equivalent probability | data to "
+                         f"{wri.index[-1].date()} | {link['n']} overlapping USD days", ha="right", va="top",
+             color=MUTED, fontsize=9.5, transform=ax0.transAxes)
+    cw, ch, gap = 0.232, 0.19, 0.022
     xs = [0.008 + i * (cw + gap) for i in range(4)]
-    r1, r2, r3 = 0.56, 0.28, 0.0
-    card(ax0, xs[0], r1, cw, ch, "War-Risk Index (0-100)", f"{cur:.1f}", reg_col, sub="market-implied")
-    card(ax0, xs[1], r1, cw, ch, "7-day change", f"{chg7:+.1f} pp", RED if chg7 > 0 else GREEN)
-    card(ax0, xs[2], r1, cw, ch, "Regime", reg, reg_col)
-    card(ax0, xs[3], r1, cw, ch, "USD (Toman)", f"{float(usd.iloc[-1]):,.0f}", FG)
+    rows = [0.665, 0.445, 0.225, 0.005]
+    card(ax0, xs[0], rows[0], cw, ch, "War-Risk Index (0-100)", f"{cur:.1f}", reg_col, sub=f"{n_live} live markets today")
+    card(ax0, xs[1], rows[0], cw, ch, "7-day change", f"{chg7:+.1f} pp", RED if chg7 > 0 else GREEN)
+    card(ax0, xs[2], rows[0], cw, ch, "Regime", reg, reg_col)
+    card(ax0, xs[3], rows[0], cw, ch, "USD (Toman)", f"{float(usd.iloc[-1]):,.0f}", FG)
     if link["ok"]:
-        card(ax0, xs[0], r2, cw, ch, "Corr dUSD vs dWRI (lag 0)", f"{link['c0']:+.2f}", CYAN, sub=f"+/-{link['band']:.2f} = 95% noise band")
-        card(ax0, xs[1], r2, cw, ch, "Best lead corr (index leads)", f"{link['best_corr']:+.2f}",
-             GREEN if link["lead_sig"] else MUTED, sub=f"lag {link['best_lag']}d | {'significant' if link['lead_sig'] else 'not significant'}")
-        card(ax0, xs[2], r2, cw, ch, "Granger p (WRI -> USD)", f"{link['granger_p']:.3f}",
-             GREEN if link["granger_p"] < 0.10 else RED, sub="<0.10 = predictive info")
-        vcol = {"PREDICTIVE LINK": GREEN, "CONTEMPORANEOUS ONLY": AMBER, "FAILS OUT-OF-SAMPLE": AMBER}.get(ctx["verdict"], RED)
-        card(ax0, xs[3], r2, cw, ch, "Verdict", ctx["verdict"].title(), vcol, sub="gate: Granger + lead corr + OOS")
-    p5, p50, p95 = fc["fan"][5][MAIN_H - 1], fc["fan"][50][MAIN_H - 1], fc["fan"][95][MAIN_H - 1]
-    card(ax0, xs[0], r3, cw, ch, f"Median USD +{MAIN_H}d", f"{p50:,.0f}",
-         GREEN if p50 >= fc["p0"] else RED, sub=f"{(p50 / fc['p0'] - 1) * 100:+.1f}% | {'index model' if ctx['use_index'] else 'baseline'}")
-    card(ax0, xs[1], r3, cw, ch, f"P5 - P95 (+{MAIN_H}d)", f"{p5 / 1000:,.0f}k-{p95 / 1000:,.0f}k", BLUE)
-    if wf:
-        card(ax0, xs[2], r3, cw, ch, "OOS R2 vs mean benchmark", f"{wf['r2'] * 100:+.1f}%", GREEN if wf["r2"] > 0 else RED,
-             sub=f"walk-forward, n={wf['n']}")
-        card(ax0, xs[3], r3, cw, ch, "OOS direction hit-rate", f"{wf['hit'] * 100:.0f}%", GREEN if wf["hit"] > 0.55 else MUTED,
-             sub=f"p={wf['hit_p']:.2f}")
+        card(ax0, xs[0], rows[1], cw, ch, "Corr dUSD vs dWRI (lag 0)", f"{link['c0']:+.2f}", CYAN,
+             sub=f"ex top-3 jump days: {link['c0_ex']:+.2f} | noise +/-{link['band']:.2f}")
+        card(ax0, xs[1], rows[1], cw, ch, "Joint test: WRI leads USD", pfmt(link["lead_p"]),
+             GREEN if link["lead_p"] < 0.10 else RED, sub=f"lags 1-5 together | ex-jumps p={pfmt(link['lead_p_ex'])}")
+        card(ax0, xs[2], rows[1], cw, ch, "Granger p (WRI -> USD | oil)" if link["has_oil"] else "Granger p (WRI -> USD)",
+             pfmt(link["granger_p"]), GREEN if link["granger_p"] < 0.05 else RED, sub="< 0.05 needed for the gate")
+        vcol = {"PREDICTIVE LINK": GREEN, "WEAK PREDICTIVE LINK": GREEN, "CONTEMPORANEOUS ONLY": AMBER,
+                "FAILS OUT-OF-SAMPLE": AMBER}.get(ctx["verdict"], RED)
+        card(ax0, xs[3], rows[1], cw, ch, "Verdict", ctx["verdict"].title(), vcol, sub="Granger + lead test + OOS")
+    if oil is not None and link["ok"] and link["has_oil"]:
+        o5 = (float(oil.iloc[-1]) / float(oil.iloc[-6]) - 1) * 100 if len(oil) > 6 else float("nan")
+        card(ax0, xs[0], rows[2], cw, ch, f"Brent oil ({ctx['oil_sym']})", f"{float(oil.iloc[-1]):.1f}", AMBER, sub=f"last 5d: {o5:+.1f}%")
+        card(ax0, xs[1], rows[2], cw, ch, "Corr dWRI vs dOil (lag 0)", f"{link['oil_wri_c0']:+.2f}", CYAN,
+             sub=f"oil vs USD (lag 0): {link['oil_usd_c0']:+.2f}")
+        card(ax0, xs[2], rows[2], cw, ch, "Granger p (Oil -> USD | WRI)", pfmt(link["granger_oil_p"]),
+             GREEN if link["granger_oil_p"] < 0.05 else MUTED, sub="< 0.05 = oil leads USD")
+        e = fc["eff_oil"]
+        card(ax0, xs[3], rows[2], cw, ch, f"Oil +10% (5d) -> USD next {MAIN_H}d", f"{e['pct']:+.1f}%" if e else "n/a", AMBER,
+             sub=(f"95% CI {e['lo']:+.1f} .. {e['hi']:+.1f}" if e else "oil not in selected model"))
     else:
-        card(ax0, xs[2], r3, cw, ch, "OOS R2", "n/a", MUTED, sub="not enough history")
-        card(ax0, xs[3], r3, cw, ch, "OOS hit-rate", "n/a", MUTED)
+        for i in range(4):
+            card(ax0, xs[i], rows[2], cw, ch, "Oil", "n/a", MUTED, sub="oil series unavailable")
+    p5, p50, p95 = fc["fan"][5][MAIN_H - 1], fc["fan"][50][MAIN_H - 1], fc["fan"][95][MAIN_H - 1]
+    card(ax0, xs[0], rows[3], cw, ch, f"Median USD +{MAIN_H}d", f"{p50:,.0f}", GREEN if p50 >= fc["p0"] else RED,
+         sub=f"{(p50 / fc['p0'] - 1) * 100:+.1f}% | {mode}")
+    card(ax0, xs[1], rows[3], cw, ch, f"P5 - P95 (+{MAIN_H}d)", f"{p5 / 1000:,.0f}k-{p95 / 1000:,.0f}k", BLUE)
+    if wf:
+        card(ax0, xs[2], rows[3], cw, ch, "OOS R2 (full vs mean)", f"{wf['r2'] * 100:+.1f}%", GREEN if wf["r2"] > 0 else RED,
+             sub=f"hit-rate {wf['hit'] * 100:.0f}% (p={pfmt(wf['hit_p'])}) | n={wf['n']}")
+        card(ax0, xs[3], rows[3], cw, ch, "WRI added value (OOS R2)", f"{wf['r2_inc'] * 100:+.1f}%",
+             GREEN if wf["r2_inc"] > 0 else RED, sub="vs oil/momentum-only model")
+    else:
+        card(ax0, xs[2], rows[3], cw, ch, "OOS R2", "n/a", MUTED, sub="not enough history")
+        card(ax0, xs[3], rows[3], cw, ch, "WRI added value", "n/a", MUTED)
 
     # ----- panel 1: WRI vs USD -----
     ax1 = fig.add_subplot(gs[1])
     style_ax(ax1)
     ax1.plot(wri.index, wri.values, color=RED, lw=2, label="War-Risk Index (left)")
     ax1.fill_between(wri.index, 0, wri.values, color=RED, alpha=0.12, lw=0)
-    ax1.set_ylim(0, max(100, wri.max() * 1.05) if wri.max() > 60 else 100)
+    ax1.set_ylim(0, max(30, float(wri.max()) * 1.15))
     ax1.set_ylabel("WRI", color=RED)
     ax1b = ax1.twinx()
-    u = usd[usd.index >= wri.index.min()]
+    u = usd[(usd.index >= wri.index.min())]
     ax1b.plot(u.index, u.values, color=CYAN, lw=2, label="USD, Toman (right)")
     ax1b.tick_params(colors=MUTED, labelsize=9)
     ax1b.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
@@ -695,8 +786,29 @@ def render(ctx, path):
     h2, l2 = ax1b.get_legend_handles_labels()
     ax1.legend(h1 + h2, l1 + l2, facecolor=PANEL, edgecolor=GRID, labelcolor=FG, fontsize=9, loc="upper left")
 
-    # ----- panel 2: components -----
-    ax2 = fig.add_subplot(gs[2])
+    # ----- panel 2: WRI vs Brent -----
+    axo = fig.add_subplot(gs[2])
+    style_ax(axo)
+    if oil is not None:
+        axo.plot(wri.index, wri.values, color=RED, lw=1.8, label="War-Risk Index (left)")
+        axo.set_ylim(0, max(30, float(wri.max()) * 1.15))
+        axo.set_ylabel("WRI", color=RED)
+        axo2 = axo.twinx()
+        o_ = oil[oil.index >= wri.index.min()]
+        axo2.plot(o_.index, o_.values, color=AMBER, lw=2, label=f"Brent ({ctx['oil_sym']}), $ (right)")
+        axo2.tick_params(colors=MUTED, labelsize=9)
+        for sp in axo2.spines.values():
+            sp.set_color(GRID)
+        axo.xaxis.set_major_formatter(FuncFormatter(jalali_label))
+        a, b = axo.get_legend_handles_labels()
+        c, d_ = axo2.get_legend_handles_labels()
+        axo.legend(a + c, b + d_, facecolor=PANEL, edgecolor=GRID, labelcolor=FG, fontsize=9, loc="upper left")
+    else:
+        axo.text(0.5, 0.5, "Brent series unavailable (yfinance)", color=MUTED, ha="center", va="center", transform=axo.transAxes)
+    axo.set_title("War-Risk Index vs Brent oil", color=FG, fontsize=12.5, loc="right", pad=10)
+
+    # ----- panel 3: components -----
+    ax2 = fig.add_subplot(gs[3])
     style_ax(ax2)
     if ix.get("esc") is not None:
         e = ix["esc"]["idx"]
@@ -704,13 +816,13 @@ def render(ctx, path):
     if ix.get("de") is not None:
         d_ = ix["de"]["idx"]
         ax2.plot(d_.index, d_.values, color=BLUE, lw=1.8, label="De-escalation failure (1 - ceasefire / deal odds)")
-    ax2.set_ylim(0, 100)
+    ax2.set_ylim(0, max(30, float(wri.max()) * 1.3))
     ax2.xaxis.set_major_formatter(FuncFormatter(jalali_label))
-    ax2.set_title("Index components", color=FG, fontsize=12.5, loc="right", pad=10)
+    ax2.set_title("Index components (30-day-equivalent probability, %)", color=FG, fontsize=12.5, loc="right", pad=10)
     ax2.legend(facecolor=PANEL, edgecolor=GRID, labelcolor=FG, fontsize=9, loc="upper left")
 
-    # ----- panel 3: cross-correlation -----
-    ax3 = fig.add_subplot(gs[3])
+    # ----- panel 4: cross-correlation -----
+    ax3 = fig.add_subplot(gs[4])
     style_ax(ax3)
     if link["ok"]:
         cols = [GREEN if (k >= 1 and abs(c) > link["band"]) else (AMBER if abs(c) > link["band"] else BLUE)
@@ -720,19 +832,18 @@ def render(ctx, path):
         ax3.axhline(-link["band"], color=RED, ls="--", lw=1)
         ax3.axhline(0, color=MUTED, lw=0.8)
         ax3.set_xticks(LAGS)
-        ax3.set_xlabel("lag k (days):  k > 0 -> index change leads USD return  |  k < 0 -> USD leads index", color=MUTED, fontsize=9)
-        ax3.set_title(f"Cross-correlation: USD daily return vs WRI change  (weekly: lag0 {link['w_c0']:+.2f}, "
-                      f"index-leads-1w {link['w_c1']:+.2f})", color=FG, fontsize=12, loc="right", pad=10)
+        ax3.set_xlabel("lag k (days):  k > 0 -> WRI change leads USD return  |  k < 0 -> USD leads WRI", color=MUTED, fontsize=9)
+        ax3.set_title(f"Cross-correlation: USD daily return vs WRI change (weekly: lag0 {link['w_c0']:+.2f}, "
+                      f"WRI-leads-1w {link['w_c1']:+.2f})", color=FG, fontsize=11.5, loc="right", pad=10)
     else:
         ax3.text(0.5, 0.5, "Not enough overlapping history yet", color=MUTED, ha="center", va="center", transform=ax3.transAxes)
 
-    # ----- panel 4: forecast -----
-    ax4 = fig.add_subplot(gs[4])
+    # ----- panel 5: forecast -----
+    ax4 = fig.add_subplot(gs[5])
     style_ax(ax4)
     hist_n = 40
     hu = usd.iloc[-hist_n:]
-    hx = np.arange(-len(hu) + 1, 1)
-    ax4.plot(hx, hu.values, color=CYAN, lw=2.2, label="Actual USD")
+    ax4.plot(np.arange(-len(hu) + 1, 1), hu.values, color=CYAN, lw=2.2, label="Actual USD")
     fx = np.arange(0, len(FC_HORIZONS) + 1)
     f = {q: np.r_[fc["p0"], fc["fan"][q]] for q in (5, 25, 50, 75, 95)}
     ax4.fill_between(fx, f[5], f[95], color=AMBER, alpha=0.10, lw=0, label="P5-P95")
@@ -743,27 +854,29 @@ def render(ctx, path):
         ax4.annotate(f"{f[q][-1]:,.0f}", (fx[-1], f[q][-1]), color=col, fontsize=8.5, ha="right", va=va)
     ax4.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
     ax4.set_xlabel("trading days (0 = last close)", color=MUTED, fontsize=9)
-    tag = "WRI-based direct forecast" if ctx["use_index"] else "baseline (no reliable WRI link)"
-    ax4.set_title(f"USD forecast, next {len(FC_HORIZONS)} trading days - {tag}", color=FG, fontsize=12.5, loc="right", pad=10)
+    ax4.set_title(f"USD forecast, next {len(FC_HORIZONS)} trading days - {MODE_LABEL[mode]}", color=FG, fontsize=12.5,
+                  loc="right", pad=10)
     ax4.legend(facecolor=PANEL, edgecolor=GRID, labelcolor=FG, fontsize=9, loc="upper left", ncol=4)
-    if fc["eff"]:
-        e = fc["eff"]
-        ax4.text(0.99, 0.04, f"+10pp WRI over 5d  ->  USD {e['pct']:+.1f}% next {MAIN_H}d  "
-                             f"(95% CI {e['lo']:+.1f} .. {e['hi']:+.1f}%, p={e['p']:.2f})",
-                 transform=ax4.transAxes, ha="right", va="bottom", color=FG, fontsize=9.5,
+    notes = []
+    if fc["eff_wri"]:
+        e = fc["eff_wri"]
+        notes.append(f"+10pp WRI over 5d -> USD {e['pct']:+.1f}% next {MAIN_H}d (95% CI {e['lo']:+.1f} .. {e['hi']:+.1f}, p={e['p']:.2f})")
+    if wf:
+        notes.append(f"OOS R2 vs mean: full {wf['r2'] * 100:+.1f}% | oil/momentum only {wf['r2_base'] * 100:+.1f}% | "
+                     f"WRI added {wf['r2_inc'] * 100:+.1f}%")
+    if notes:
+        ax4.text(0.99, 0.04, "\n".join(notes), transform=ax4.transAxes, ha="right", va="bottom", color=FG, fontsize=9,
                  bbox=dict(boxstyle="round", fc=PANEL, ec=GRID))
 
-    # ----- panel 5: market table -----
-    ax5 = fig.add_subplot(gs[5])
+    # ----- panel 6: market table -----
+    ax5 = fig.add_subplot(gs[6])
     ax5.axis("off")
-    ax5.set_title("Largest live markets in the basket", color=FG, fontsize=12.5, loc="right", pad=6)
-    rows = ctx["table"]
-    header = ["Market", "Type", "YES %", "7d chg pp", "Volume $M"]
-    cells = [[r["q"][:62] + ("..." if len(r["q"]) > 62 else ""), "ESC" if r["kind"] == "ESC" else "DE",
-              f"{r['p'] * 100:.0f}", f"{r['d7']:+.0f}", f"{r['vol'] / 1e6:.2f}"] for r in rows]
+    ax5.set_title("Largest live markets in the basket (in the last 7 days)", color=FG, fontsize=12.5, loc="right", pad=6)
+    cells = [[r["q"][:62] + ("..." if len(r["q"]) > 62 else ""), r["kind"], f"{r['p'] * 100:.0f}", f"{r['d7']:+.0f}",
+              f"{r['vol'] / 1e6:.2f}", f"{r['T']}"] for r in ctx["table"]]
     if cells:
-        tbl = ax5.table(cellText=cells, colLabels=header, loc="upper center", cellLoc="center",
-                        colWidths=[0.58, 0.08, 0.1, 0.12, 0.12])
+        tbl = ax5.table(cellText=cells, colLabels=["Market", "Type", "YES %", "7d chg pp", "Volume $M", "Days left"],
+                        loc="upper center", cellLoc="center", colWidths=[0.52, 0.07, 0.09, 0.11, 0.11, 0.1])
         tbl.auto_set_font_size(False)
         tbl.set_fontsize(9)
         tbl.scale(1, 1.5)
@@ -779,12 +892,10 @@ def render(ctx, path):
                     color = AMBER if cells[row - 1][1] == "ESC" else BLUE
                 if col == 3:
                     v = float(cells[row - 1][3])
-                    color = RED if v > 0 and cells[row - 1][1] == "ESC" else GREEN if v < 0 and cells[row - 1][1] == "ESC" else \
-                        (GREEN if v > 0 else RED if v < 0 else FG)
+                    risk_up = (v > 0) == (cells[row - 1][1] == "ESC")
+                    color = FG if v == 0 else (RED if risk_up else GREEN)
                 cell.set_text_props(color=color)
-                if col == 0:
-                    cell.set_text_props(ha="left")
-    fig.text(0.5, 0.012, "Statistical analysis of prediction-market data; not investment advice  |  data: Polymarket, oxtapus (tgju)",
+    fig.text(0.5, 0.012, "Statistical analysis of prediction-market data; not investment advice  |  data: Polymarket, oxtapus (tgju), yfinance",
              ha="center", color=MUTED, fontsize=8.5)
     fig.savefig(path, dpi=150, facecolor=BG)
     plt.close(fig)
@@ -805,37 +916,33 @@ def live_table(panel, meta, k=10):
         p = float(s.iloc[-1])
         prev = s[s.index <= s.index[-1] - pd.Timedelta(days=7)]
         d7 = (p - float(prev.iloc[-1])) * 100 if len(prev) else 0.0
-        rows.append(dict(q=m["q"], kind=m["kind"], p=p, d7=d7, vol=m["vol"]))
+        T = int((m["end"] - last).days) if pd.notna(m["end"]) else -1
+        rows.append(dict(q=m["q"], kind=m["kind"], p=p, d7=d7, vol=m["vol"], T=T))
     rows.sort(key=lambda r: -r["vol"])
     return rows[:k]
 
 
-def analyze(panel, meta, usd):
-    ix = {"all": build_index(panel, meta), "esc": build_index(panel, meta, ("ESC",)),
-          "de": build_index(panel, meta, ("DE",))}
-    if ix["all"] is None:
-        raise RuntimeError("could not build the index (too few markets / too little history)")
-    return ix
-
-
-def decide(usd, ix):
+def decide(usd, oil, ix):
     wri = ix["all"]["idx"]
-    link = analyze_link(usd, wri)
-    wf, use_index, verdict = None, False, "INSUFFICIENT DATA"
+    link = analyze_link(usd, wri, oil)
+    wf, mode, verdict = None, "baseline", "INSUFFICIENT DATA"
     if link["ok"]:
         F, lp = make_features(link["df"])
         wf = walk_forward(F, lp)
-        pred = (link["granger_p"] < 0.10) and (link["lead_sig"] or link["wk_lead_sig"])
-        oos_ok = (wf is not None) and wf["r2"] > 0
+        lead_ok = (not np.isnan(link["lead_p"])) and link["lead_p"] < 0.10
+        pred = (link["granger_p"] < 0.05) and lead_ok
+        oos_ok = (wf is not None) and wf["r2"] > 0 and wf["r2_inc"] > 0
         if pred and oos_ok:
-            verdict, use_index = "PREDICTIVE LINK", True
+            verdict, mode = ("WEAK PREDICTIVE LINK" if wf["r2_inc"] < 0.02 else "PREDICTIVE LINK"), "full"
         elif pred:
             verdict = "FAILS OUT-OF-SAMPLE"
         elif link["contemp_sig"]:
             verdict = "CONTEMPORANEOUS ONLY"
         else:
             verdict = "NO RELIABLE LINK"
-    return link, wf, use_index, verdict
+        if mode != "full" and link["has_oil"] and wf is not None and wf["r2_base"] > 0:
+            mode = "oil"
+    return link, wf, mode, verdict
 
 
 def build_caption(ctx):
@@ -843,22 +950,26 @@ def build_caption(ctx):
     cur = float(wri.iloc[-1])
     chg7 = float(cur - wri.iloc[-8]) if len(wri) > 8 else 0.0
     reg = {"HIGH": "بالا", "ELEVATED": "افزایش‌یافته", "MODERATE": "متوسط", "LOW": "پایین"}[regime(cur)[0]]
-    link, fc = ctx["link"], ctx["fc"]
+    link, fc, wf = ctx["link"], ctx["fc"], ctx["wf"]
     verdict_fa = {"PREDICTIVE LINK": "رابطه‌ی پیش‌بینی‌کننده تأیید شد",
-                  "CONTEMPORANEOUS ONLY": "فقط همبستگی هم‌زمان (پیش‌بینی‌پذیر نیست)",
+                  "WEAK PREDICTIVE LINK": "رابطه‌ی پیش‌بینی‌کننده‌ی ضعیف (تأییدشده خارج‌نمونه)",
+                  "CONTEMPORANEOUS ONLY": "فقط همبستگی هم‌زمان؛ پیش‌بینی‌پذیر نیست",
                   "FAILS OUT-OF-SAMPLE": "نشانه‌ی ضعیف؛ در آزمون خارج‌نمونه تأیید نشد",
                   "NO RELIABLE LINK": "رابطه‌ی معنادار نیست",
                   "INSUFFICIENT DATA": "داده‌ی هم‌پوشان کافی نیست"}[ctx["verdict"]]
+    mode_fa = {"full": "مدل شاخص + نفت", "oil": "مدل نفت/مومنتوم", "baseline": "مبنا"}[ctx["mode"]]
     p5, p50, p95 = (fc["fan"][q][MAIN_H - 1] for q in (5, 50, 95))
     lines = [
-        "⚔️ <b>شاخص ریسک جنگ (Polymarket) و دلار</b>",
+        "⚔️ <b>شاخص ریسک جنگ (Polymarket)، نفت و دلار</b>",
         f"شاخص: <b>{cur:.0f}</b> از ۱۰۰ ({reg}) | تغییر هفتگی: <b>{chg7:+.1f}</b>",
         f"نتیجه: {verdict_fa}",
     ]
     if link["ok"]:
         lines.append(f"همبستگی همزمان: {link['c0']:+.2f} | Granger p: {link['granger_p']:.2f}")
-    lines.append(f"دلار {MAIN_H} روز آینده ({'مدل شاخص' if ctx['use_index'] else 'مبنا'}): "
-                 f"میانه {p50:,.0f} | بازه ۹۰٪: {p5:,.0f} تا {p95:,.0f}")
+    if ctx["oil"] is not None and len(ctx["oil"]) > 6:
+        o5 = (float(ctx["oil"].iloc[-1]) / float(ctx["oil"].iloc[-6]) - 1) * 100
+        lines.append(f"برنت: {float(ctx['oil'].iloc[-1]):.1f} ({o5:+.1f}٪ در ۵ روز)")
+    lines.append(f"دلار {MAIN_H} روز آینده ({mode_fa}): میانه {p50:,.0f} | بازه ۹۰٪: {p5:,.0f} تا {p95:,.0f}")
     lines.append("⚠️ تحلیل آماری، نه توصیه‌ی سرمایه‌گذاری")
     return "\n".join(lines)
 
@@ -880,30 +991,42 @@ def main():
     demo = "--demo" in sys.argv or "--demo-null" in sys.argv
     if demo:
         panel, meta = demo_markets()
-        ix = analyze(panel, meta, None)
-        usd = demo_usd(ix["all"]["idx"], linked="--demo-null" not in sys.argv)
+        oil_sym = "BZ=F (synthetic)"
     else:
         markets = discover_markets()
-        print(f"markets selected: {len(markets)}")
-        for m in markets[:10]:
-            print(f"  [{m['kind']}] ${m['vol']:,.0f}  {m['q']}")
-        if len(markets) < 2:
-            raise RuntimeError("fewer than 2 Iran/US war markets found; check keyword config / API response")
+        for m in markets[:12]:
+            print(f"  [{m['kind']}] {'closed' if m['closed'] else 'LIVE'} ${m['vol']:,.0f}  {m['q']}")
+        if len(markets) < 3:
+            raise RuntimeError("fewer than 3 Iran/US war markets found; check keyword config / API response")
         panel, meta = build_panel(markets)
-        ix = analyze(panel, meta, None)
+    ix = {"all": build_index(panel, meta), "esc": build_index(panel, meta, ("ESC",), 2),
+          "de": build_index(panel, meta, ("DE",), 2)}
+    if ix["all"] is None:
+        raise RuntimeError("could not build the index (too few markets alive at the same time)")
+    print(f"WRI defined on {len(ix['all']['idx'])} days: {ix['all']['idx'].index[0].date()} -> {ix['all']['idx'].index[-1].date()}")
+    if demo:
+        usd, oil = demo_series(ix["all"]["idx"], linked="--demo-null" not in sys.argv)
+    else:
         usd = fetch_usd()
+        oil, oil_sym = fetch_oil()
 
-    link, wf, use_index, verdict = decide(usd, ix)
-    fc = forecast_models(link["df"], use_index) if link["ok"] else forecast_models(
-        pd.DataFrame({"usd": usd, "wri": ix["all"]["idx"].reindex(usd.index).ffill().fillna(0)}), False)
-    ctx = dict(ix=ix, link=link, wf=wf, use_index=use_index, verdict=verdict, fc=fc, usd=usd,
+    link, wf, mode, verdict = decide(usd, oil, ix)
+    if link["ok"]:
+        cols_by_mode = {"full": list(range(4 if link["has_oil"] else 3)), "oil": [2, 3], "baseline": []}
+        fc = forecast_models(link["df"], cols_by_mode[mode])
+    else:
+        base = pd.DataFrame({"usd": usd, "wri": ix["all"]["idx"].reindex(usd.index).ffill().fillna(0)})
+        fc = forecast_models(base, [])
+    ctx = dict(ix=ix, link=link, wf=wf, mode=mode, verdict=verdict, fc=fc, usd=usd, oil=oil, oil_sym=oil_sym if oil is not None else None,
                table=live_table(panel, meta), n_markets=len(meta))
     render(ctx, OUT_PNG)
     caption = build_caption(ctx)
     print(caption)
     if link["ok"]:
-        print(f"verdict={verdict} granger_p={link['granger_p']:.3f} best_lead={link['best_lag']}d corr={link['best_corr']:+.3f} "
-              f"c0={link['c0']:+.3f} weekly_lead={link['w_c1']:+.3f} oos_r2={None if not wf else round(wf['r2'], 3)}")
+        print(f"verdict={verdict} mode={mode} granger_p={link['granger_p']:.3f} lead_joint_p={link['lead_p']:.3f} "
+              f"c0={link['c0']:+.3f} (ex-jumps {link['c0_ex']:+.3f}) weekly_lead={link['w_c1']:+.3f}")
+        if wf:
+            print(f"OOS: R2_full={wf['r2']:+.3f} R2_oilbase={wf['r2_base']:+.3f} WRI_added={wf['r2_inc']:+.3f} hit={wf['hit']:.2f}")
     print("Image:", OUT_PNG)
     if not demo:
         send_photo(OUT_PNG, caption)
