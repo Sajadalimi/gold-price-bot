@@ -1,32 +1,26 @@
 """
-SAINVEST_ | Polymarket War-Risk Index (+ Brent oil) -> USD agent
-===============================================================
-1) Pulls every Iran / US war related market from Polymarket (public Gamma +
-   CLOB APIs, no key needed) and classifies each as ESCALATION (strike,
-   invasion, troops, Hormuz closure ...) or DE-ESCALATION (ceasefire, deal, ...).
-2) War-Risk Index (WRI, 0-100) = market-implied probability of a war-type event
-   within the next 30 days:
-     - every "by date T" contract is converted to a constant-horizon (30-day
-       equivalent) probability  p30 = 1-(1-p)^(30/T)  -> removes the artificial
-       time decay of contracts that approach their deadline;
+SAINVEST_ | Polymarket War-Risk Index (+ Brent oil) -> USD agent      (v2: new Polymarket API layer)
+=====================================================================================================
+1) Pulls every Iran / US war related market from Polymarket (public Gamma + Data API, no key needed)
+   and classifies each as ESCALATION (strike, invasion, troops, Hormuz closure ...) or
+   DE-ESCALATION (ceasefire, deal, ...).
+   Data layer follows docs.polymarket.com:
+     - Gamma  /events/keyset (cursor pagination, version=v1&v2, closed=false/true)
+     - V1 (CTF) markets -> clobTokenIds ; V2 markets -> positionIds
+     - price history  -> data-api.polymarket.com/v2/prices-history (interval=max, 12h buckets, cursor paging)
+       (legacy CLOB /prices-history kept only as fallback)
+2) War-Risk Index (WRI, 0-100) = market-implied probability of a war-type event within the next 30 days:
+     - every "by date T" contract is converted to a constant-horizon (30-day equivalent) probability
+       p30 = 1-(1-p)^(30/T)  -> removes the artificial time decay of contracts approaching their deadline;
      - ESC markets: risk = p30 ; DE markets: risk = 1 - p30;
-     - chain-linked daily index, weights = sqrt(volume) x 4p(1-p) (information
-       weight); a contract's last EXPIRY_BUFFER_DAYS are ignored;
+     - chain-linked daily index, weights = sqrt(volume) x 4p(1-p); a contract's last EXPIRY_BUFFER_DAYS ignored;
      - the last value is anchored to today's volume-weighted market level;
      - the index is only defined on days with >= MIN_MARKETS live contracts.
-3) Brent oil (yfinance BZ=F, fallback CL=F) is a control variable everywhere:
-     - Granger test WRI -> USD is conditional on oil;
-     - the forecasting regression contains oil and USD momentum, and the
-       agent reports how much out-of-sample R2 the WRI adds ON TOP of oil.
-4) Robust link tests: daily cross-correlation (lags -5..+5), joint test of the
-   five "index leads" lags (no cherry-picking of the best lag), correlation
-   after removing the 3 largest index-jump days, weekly correlation, Granger.
-5) Forecast: direct h-day regressions (HAC) with walk-forward OOS evaluation
-   against a historical-mean benchmark. Model chosen automatically:
-     FULL (WRI + oil)  only if Granger<0.05 & joint lead test<0.10 & OOS R2>0 &
-                        WRI adds OOS value over the oil model;
-     OIL model          if the oil/momentum model beats the benchmark OOS;
-     BASELINE           otherwise.
+3) Brent oil (yfinance BZ=F, fallback CL=F) is a control variable everywhere.
+4) Robust link tests: cross-correlation (lags -5..+5), joint test of the five "index leads" lags,
+   correlation after removing the 3 largest jump days, weekly correlation, Granger (conditional on oil).
+5) Forecast: direct h-day regressions (HAC) with walk-forward OOS evaluation vs a historical-mean benchmark.
+   Model chosen automatically: FULL (WRI + oil) / OIL model / BASELINE.
 6) One image (English text only) + short Persian caption -> Telegram.
 
 ENV: BOT_TOKEN, CHAT_ID
@@ -67,6 +61,8 @@ warnings.filterwarnings("ignore")
 # ---------------------------------------------------------------------------
 GAMMA = "https://gamma-api.polymarket.com"
 CLOB = "https://clob.polymarket.com"
+DATA = "https://data-api.polymarket.com"
+BUCKET_SECONDS = 43200       # 12h buckets: the finest grain that covers a market's whole life
 
 TOPIC_RE = re.compile(r"\b(iran|iranian|tehran|hormuz|khamenei|irgc)\b", re.I)
 DE_RE = re.compile(
@@ -244,19 +240,38 @@ def fetch_oil():
 
 
 # ---------------------------------------------------------------------------
-# Polymarket
+# Polymarket  (new API layer)
 # ---------------------------------------------------------------------------
-def _get(url, params=None, tries=3):
+UA = {"User-Agent": "sainvest-agent/2.0"}
+
+
+class ApiError(RuntimeError):
+    def __init__(self, status, msg):
+        super().__init__(f"{status} {msg}")
+        self.status = status
+
+
+def _get(url, params=None, tries=4):
+    """GET with Retry-After handling (429/503). 4xx validation errors raise immediately."""
     last = None
     for i in range(tries):
         try:
-            r = requests.get(url, params=params, timeout=40, headers={"User-Agent": "sainvest-agent/1.0"})
-            if r.status_code == 200:
-                return r.json()
-            last = RuntimeError(f"{r.status_code} {r.text[:150]}")
+            r = requests.get(url, params=params, timeout=40, headers=UA)
         except Exception as e:  # noqa: BLE001
             last = e
-        time.sleep(1.5 * (i + 1))
+            time.sleep(1.5 * (i + 1))
+            continue
+        if r.status_code == 200:
+            return r.json()
+        if r.status_code in (429, 503):
+            try:
+                wait = float(r.headers.get("Retry-After", 2 * (i + 1)))
+            except ValueError:
+                wait = 2 * (i + 1)
+            last = ApiError(r.status_code, r.text[:150])
+            time.sleep(min(wait, 30))
+            continue
+        raise ApiError(r.status_code, r.text[:200])
     raise last
 
 
@@ -281,26 +296,57 @@ def _ts(x):
         return pd.NaT
 
 
+def _keyset_events(base_params, max_pages=8):
+    """Walk /events/keyset with after_cursor <- next_cursor; falls back if an optional param is rejected (422)."""
+    params = dict(base_params)
+    cursor, out = None, []
+    for _ in range(max_pages):
+        p = dict(params, limit=100)
+        if cursor:
+            p["after_cursor"] = cursor
+        try:
+            data = _get(f"{GAMMA}/events/keyset", p)
+        except ApiError as e:
+            if e.status == 422 and ("order" in params or "ascending" in params):
+                params.pop("order", None)
+                params.pop("ascending", None)
+                continue
+            if e.status == 422 and "version" in params:
+                params.pop("version", None)      # older deployment: CTF (v1) markets only
+                continue
+            raise
+        out += (data or {}).get("events") or []
+        cursor = (data or {}).get("next_cursor")
+        if not cursor:
+            break
+    return out
+
+
+def _outcome_ids(m):
+    """(yes_asset_id, version). V2 -> positionIds, V1/CTF -> clobTokenIds. YES located by outcome label."""
+    outcomes = [str(o).lower() for o in (_js(m.get("outcomes")) or [])]
+    if outcomes != ["yes", "no"]:
+        return None, None
+    ver = (m.get("version") or "v1").lower()
+    ids = m.get("positionIds") if ver == "v2" else None
+    ids = ids or _js(m.get("clobTokenIds")) or m.get("positionIds") or []
+    if len(ids) < 2:
+        return None, ver
+    return str(ids[outcomes.index("yes")]), ver
+
+
 def discover_markets():
     events = {}
     for closed in ("false", "true"):
-        for off in range(0, 600, 100):
-            try:
-                try:
-                    data = _get(f"{GAMMA}/events", dict(tag_slug="iran", closed=closed, limit=100, offset=off,
-                                                       order="volume", ascending="false"))
-                except Exception:  # noqa: BLE001
-                    data = _get(f"{GAMMA}/events", dict(tag_slug="iran", closed=closed, limit=100, offset=off))
-            except Exception as e:  # noqa: BLE001
-                print("events fetch failed:", e)
-                break
-            if not data:
-                break
-            for ev in data:
-                events[ev.get("id") or ev.get("slug")] = ev
-            if len(data) < 100:
-                break
-    for q in SEARCH_QUERIES:
+        try:
+            evs = _keyset_events(dict(tag_slug="iran", closed=closed, order="volume", ascending="false",
+                                      version=["v1", "v2"]))
+        except Exception as e:  # noqa: BLE001
+            print("events/keyset failed:", e)
+            continue
+        for ev in evs:
+            events[ev.get("id") or ev.get("slug")] = ev
+    for q in SEARCH_QUERIES:                     # extra recall: the 'iran' tag misses some markets
         for page in (1, 2):
             try:
                 data = _get(f"{GAMMA}/public-search", dict(q=q, limit_per_type=50, page=page, keep_closed_markets=1))
@@ -324,9 +370,9 @@ def discover_markets():
             if key in seen or not TOPIC_RE.search(f"{etitle} {q}"):
                 continue
             seen.add(key)
-            outcomes = _js(m.get("outcomes")) or []
-            if [str(o).lower() for o in outcomes] != ["yes", "no"]:
-                skipped.append(("not Yes/No", q))
+            asset, ver = _outcome_ids(m)
+            if asset is None:
+                skipped.append(("not Yes/No or no outcome id", q))
                 continue
             kind = None
             for text in (q, etitle):
@@ -342,13 +388,10 @@ def discover_markets():
             vol = float(m.get("volumeNum") or m.get("volume") or 0)
             if vol < MIN_VOLUME:
                 continue
-            toks = _js(m.get("clobTokenIds")) or []
             prices = _js(m.get("outcomePrices")) or []
-            if not toks:
-                continue
             end = _ts(m.get("endDate") or ev.get("endDate"))
             closed = bool(m.get("closed")) or (pd.notna(end) and end <= today)
-            out.append(dict(q=q, kind=kind, vol=vol, token=toks[0], end=end, closed=closed,
+            out.append(dict(q=q, kind=kind, vol=vol, token=asset, version=ver, end=end, closed=closed,
                             p_now=float(prices[0]) if prices else np.nan))
     live = sorted([m for m in out if not m["closed"]], key=lambda d: -d["vol"])[:MAX_LIVE]
     hist = sorted([m for m in out if m["closed"]], key=lambda d: -d["vol"])[:MAX_HIST]
@@ -358,23 +401,61 @@ def discover_markets():
     return live + hist
 
 
-def fetch_history(token):
-    for fid in (1440, 720, 60):
+def _history_v2(token, max_pages=20):
+    rows, cursor = [], None
+    for _ in range(max_pages):
+        p = dict(token_id=token, interval="max", bucket_seconds=BUCKET_SECONDS)
+        if cursor:
+            p = dict(token_id=token, cursor=cursor)      # the cursor carries window + page size
+        data = _get(f"{DATA}/v2/prices-history", p)
+        rows += (data or {}).get("data") or []
+        pg = (data or {}).get("pagination") or {}
+        cursor = pg.get("next_cursor")
+        if not (pg.get("has_more") and cursor):
+            break
+    return rows
+
+
+def _history_legacy(token):
+    for fid in (720, 60):
         try:
             data = _get(f"{CLOB}/prices-history", dict(market=token, interval="max", fidelity=fid))
         except Exception:  # noqa: BLE001
             continue
         h = (data or {}).get("history") or []
-        if len(h) >= 3:
-            s = pd.Series([x["p"] for x in h], index=pd.to_datetime([x["t"] for x in h], unit="s").normalize())
-            return s.groupby(level=0).last()
-    return None
+        if h:
+            return [dict(timestamp=x["t"], price=x["p"], resolution_seconds=fid * 60) for x in h]
+    return []
+
+
+def fetch_history(token, closed=False):
+    """Daily YES-price series (last observation of each UTC day), or None."""
+    try:
+        rows = _history_v2(token)
+    except Exception as e:  # noqa: BLE001
+        print("  v2 history failed, using legacy CLOB:", str(e)[:80])
+        rows = []
+    if not rows:
+        rows = _history_legacy(token)
+    if len(rows) < 3:
+        return None
+    df = pd.DataFrame(rows)
+    df["price"] = pd.to_numeric(df["price"], errors="coerce")
+    df = df.dropna(subset=["price"]).sort_values("timestamp")
+    # resolved markets end with an on-chain settlement tick (exactly 0/1, resolution_seconds == 0): drop it,
+    # otherwise it injects an artificial 0/100 jump into the index
+    if closed and len(df) and df.iloc[-1].get("resolution_seconds", 1) == 0 and df.iloc[-1]["price"] in (0.0, 1.0):
+        df = df.iloc[:-1]
+    if len(df) < 3:
+        return None
+    s = pd.Series(df["price"].values, index=pd.to_datetime(df["timestamp"], unit="s").dt.normalize())
+    return s.groupby(level=0).last()
 
 
 def build_panel(markets):
     cols, meta = {}, []
     for i, m in enumerate(markets):
-        s = fetch_history(m["token"])
+        s = fetch_history(m["token"], m["closed"])
         time.sleep(0.15)
         if s is None:
             continue
@@ -989,13 +1070,14 @@ def send_photo(path, caption):
 
 def main():
     demo = "--demo" in sys.argv or "--demo-null" in sys.argv
+    oil_sym = None
     if demo:
         panel, meta = demo_markets()
         oil_sym = "BZ=F (synthetic)"
     else:
         markets = discover_markets()
         for m in markets[:12]:
-            print(f"  [{m['kind']}] {'closed' if m['closed'] else 'LIVE'} ${m['vol']:,.0f}  {m['q']}")
+            print(f"  [{m['kind']}/{m.get('version', '?')}] {'closed' if m['closed'] else 'LIVE'} ${m['vol']:,.0f}  {m['q']}")
         if len(markets) < 3:
             raise RuntimeError("fewer than 3 Iran/US war markets found; check keyword config / API response")
         panel, meta = build_panel(markets)
@@ -1017,8 +1099,8 @@ def main():
     else:
         base = pd.DataFrame({"usd": usd, "wri": ix["all"]["idx"].reindex(usd.index).ffill().fillna(0)})
         fc = forecast_models(base, [])
-    ctx = dict(ix=ix, link=link, wf=wf, mode=mode, verdict=verdict, fc=fc, usd=usd, oil=oil, oil_sym=oil_sym if oil is not None else None,
-               table=live_table(panel, meta), n_markets=len(meta))
+    ctx = dict(ix=ix, link=link, wf=wf, mode=mode, verdict=verdict, fc=fc, usd=usd, oil=oil,
+               oil_sym=oil_sym if oil is not None else None, table=live_table(panel, meta), n_markets=len(meta))
     render(ctx, OUT_PNG)
     caption = build_caption(ctx)
     print(caption)
