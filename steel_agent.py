@@ -65,6 +65,13 @@ N_SIM = 4000
 HAC_LAGS = 6
 SCEN_LIQ = [0.20, 0.35, 0.50, 0.75]               # annual liquidity growth
 SCEN_PREM = [-0.10, 0.0, 0.15, 0.30, 0.50]        # dollar-premium shock over liquidity-implied USD
+SCENARIOS = [("Disinflation", 0.25, -0.10), ("Base", None, 0.0), ("USD rebound", None, 0.15),
+             ("High liquidity", 0.90, 0.15), ("Stress", 1.00, 0.50)]   # (name, liquidity growth | None=trailing-12M, USD-premium shock)
+PARITY_INPUTS = ["billet", "bloom", "sponge_iron"]
+PARITY_OUTPUTS = ["rebar", "beam"]
+PARITY_K = {}      # your own cost formula: {("bloom","beam"): 1.18, ("billet","rebar"): 1.12}  (output = input × k)
+PARITY_CAL = 24    # months used to calibrate the conversion ratio when no PARITY_K is given
+BT_H = 6           # backtest horizon (months)
 MONTHS = ["Far", "Ord", "Kho", "Tir", "Mor", "Sha", "Meh", "Aba", "Aza", "Dey", "Bah", "Esf"]
 
 # dark theme
@@ -117,6 +124,12 @@ def ar1(r, t=None):
     phi = min(max(phi, 0.0), 0.98)
     sig = float(np.std(a - phi * b, ddof=1))
     return phi, sig
+
+
+def fullidx(df):
+    """Reindex a frame with column t to every month so gaps show as breaks, not straight lines."""
+    d = df.set_index("t")
+    return d.reindex(np.arange(d.index.min(), d.index.max() + 1)).reset_index()
 
 
 def tfmt(ax, step=12, full=False):
@@ -347,6 +360,55 @@ def expected(R, st1, g, shock, H=HORIZON):
     return price, usd
 
 
+def _ols(X, y):
+    b = np.linalg.lstsq(X, y, rcond=None)[0]
+    return b, y - X @ b
+
+
+def fit_ecm(sub):
+    """ΔlnP_t = c + λ·e_{t-1} + θ·Δprem_t + φ·ΔlnP_{t-1}   (consecutive months only)."""
+    t = sub.t.values; y = np.log(sub.price.values); e = sub.e.values; pr = sub.prem.values
+    i = np.arange(2, len(y))
+    i = i[(t[i] - t[i - 1] == 1) & (t[i - 1] - t[i - 2] == 1)]
+    if len(i) < 20:
+        return None
+    X = np.c_[np.ones(len(i)), e[i - 1], pr[i] - pr[i - 1], y[i - 1] - y[i - 2]]
+    m = sm.OLS(y[i] - y[i - 1], X).fit(cov_type="HAC", cov_kwds={"maxlags": 3})
+    b = np.asarray(m.params, float)
+    se = np.sqrt(np.diag(np.asarray(m.cov_params(), float)))
+    lam = float(b[1])
+    return dict(lam=lam, t_lam=float(lam / se[1]), theta=float(b[2]), t_theta=float(b[2] / se[2]),
+                half=(np.log(.5) / np.log(1 + lam)) if -1 < lam < 0 else np.inf)
+
+
+def backtest(pr, macro, H=BT_H, min_train=36):
+    """Expanding-window H-month-ahead test (stage 1 + stage 2 refit each origin) on realised drivers,
+    versus a naive trend-extrapolation (random walk with trailing 12M drift)."""
+    d = pr.merge(macro, on="t").sort_values("t").reset_index(drop=True)
+    if len(d) < min_train + 12:
+        return None
+    t = d.t.values; y = np.log(d.price.values); ll = d.log_liq.values; lu = d.log_usd.values
+    pos = {tt: i for i, tt in enumerate(t)}
+    em, er = [], []
+    for o in range(min_train - 1, len(d)):
+        j = pos.get(t[o] + H)
+        if j is None:
+            continue
+        mk = macro.t.values <= t[o]
+        b1, _ = _ols(np.c_[np.ones(mk.sum()), macro.log_liq.values[mk]], macro.log_usd.values[mk])
+        prem = lu[: o + 1] - (b1[0] + b1[1] * ll[: o + 1])
+        b, res = _ols(np.c_[np.ones(o + 1), ll[: o + 1], prem], y[: o + 1])
+        phi, _ = ar1(res, t[: o + 1])
+        pj = lu[j] - (b1[0] + b1[1] * ll[j])
+        em.append(y[j] - (b[0] + b[1] * ll[j] + b[2] * pj + phi ** H * res[-1]))
+        drift = (y[o] - y[o - 12]) / max(t[o] - t[o - 12], 1)
+        er.append(y[j] - y[o] - drift * H)
+    if len(em) < 12:
+        return None
+    rm, rr = float(np.sqrt(np.mean(np.square(em)))), float(np.sqrt(np.mean(np.square(er))))
+    return dict(rmse=rm, rmse_rw=rr, skill=1 - rm / rr, n=len(em))
+
+
 def simulate(R, st1, g, shock=0.0, n=N_SIM, H=HORIZON, seed=7):
     rng = np.random.default_rng(seed)
     h = np.arange(1, H + 1)
@@ -371,9 +433,9 @@ class Meta:
     sample = ""
 
 
-def canvas(title, nr, nc, sub=None, size=(14, 8), ratios=None):
+def canvas(title, nr, nc, sub=None, size=(14, 8), ratios=None, left=.055):
     fig = plt.figure(figsize=size)
-    gs = fig.add_gridspec(nr, nc, hspace=.42, wspace=.24, left=.055, right=.975,
+    gs = fig.add_gridspec(nr, nc, hspace=.42, wspace=.24, left=left, right=.975,
                           top=.845, bottom=.085, width_ratios=ratios)
     fig.text(.055, .955, title, fontsize=21, fontweight="bold", color=FG, ha="left", va="top")
     if sub:
@@ -410,7 +472,7 @@ def draw_table(ax, header, rows, col_x, colors=None, fs=11.5):
 
 def last_label(ax, x, y, txt, color):
     ax.scatter([x], [y], s=46, color=color, zorder=5, edgecolor=BG)
-    ax.annotate(txt, (x, y), xytext=(6, 8), textcoords="offset points", color=color,
+    ax.annotate(txt, (x, y), xytext=(-8, 10), textcoords="offset points", ha="right", color=color,
                 fontsize=9.5, fontweight="bold")
 
 
@@ -458,6 +520,8 @@ def fig_zscores(R, macro, st1):
     items.append(("USD premium vs liquidity", macro.t.values, zp, AMBER))
     for i, (nm, t, z, c) in enumerate(items):
         ax = fig.add_subplot(gs[i // 3, i % 3])
+        ts = pd.Series(z, index=t).reindex(np.arange(t.min(), t.max() + 1))
+        t, z = ts.index.values, ts.values
         ax.axhspan(-1, 1, color=MUTED, alpha=.10)
         for v in (-2, 2):
             ax.axhline(v, color=RICH, lw=.8, ls=":")
@@ -477,7 +541,7 @@ def fig_zscores(R, macro, st1):
 def fig_equilibrium(R):
     fig, gs = canvas("ACTUAL vs EQUILIBRIUM", 2, 3, sub="Fitted fair value with ±1σ band · gap in % of equilibrium")
     for i, p in enumerate(R):
-        r = R[p]; s = r["sub"]
+        r = R[p]; s = fullidx(r["sub"])
         sc, u = unit(r["price"])
         ax = fig.add_subplot(gs[i // 3, i % 3])
         lo, hi = s.fair * np.exp(-r["sd"]), s.fair * np.exp(r["sd"])
@@ -536,7 +600,8 @@ def fig_macro(macro, st1):
 
 
 def fig_diagnostics(R):
-    fig, gs = canvas("MODEL DIAGNOSTICS", 2, 3, sub="OLS with Newey-West (HAC) errors · 95% confidence intervals", size=(14, 8.4))
+    fig, gs = canvas("MODEL DIAGNOSTICS & VALIDATION", 2, 3, size=(14, 8.4),
+                     sub="HAC errors · 95% CI · error-correction model (ECM) · 6M-ahead backtest on realised drivers vs naive trend")
     names = list(R)
     xs = np.arange(len(names))
     for k, (key, ci, ttl) in enumerate([("b_l", "ci_l", "β Liquidity (total effect)"),
@@ -550,27 +615,34 @@ def fig_diagnostics(R):
         ax.set_xticks(xs); ax.set_xticklabels([PRODUCTS[p] for p in names], fontsize=8.5, rotation=15)
         ax.set_title(ttl, fontsize=10.5)
     ax = fig.add_subplot(gs[0, 2])
-    hl = [min(R[p]["half"], 36) for p in names]
-    ax.bar(xs, hl, color=[COLORS[p] for p in names], width=.6)
-    for i, v in enumerate(hl):
-        ax.text(i, v, f"{R[names[i]]['half']:.1f}" if np.isfinite(R[names[i]]['half']) else "∞",
-                ha="center", va="bottom", fontsize=9.5, fontweight="bold")
+    w = .38
+    for i, p in enumerate(names):
+        bt = R[p].get("bt")
+        if not bt:
+            continue
+        ax.bar(i - w / 2, bt["rmse"] * 100, w, color=COLORS[p])
+        ax.bar(i + w / 2, bt["rmse_rw"] * 100, w, color=MUTED, alpha=.6)
+        ax.text(i - w / 2, bt["rmse"] * 100, f"{bt['rmse'] * 100:.0f}", ha="center", va="bottom", fontsize=8.5)
+        ax.text(i + w / 2, bt["rmse_rw"] * 100, f"{bt['rmse_rw'] * 100:.0f}", ha="center", va="bottom", fontsize=8.5, color=MUTED)
     ax.set_xticks(xs); ax.set_xticklabels([PRODUCTS[p] for p in names], fontsize=8.5, rotation=15)
-    ax.set_title("Mean-reversion half-life (months)")
+    ax.set_title(f"{BT_H}M-ahead RMSE %  (colour = model, grey = naive)", fontsize=10.5)
     ax = fig.add_subplot(gs[1, :])
-    hdr = ["Product", "N", "R²", "Adj R²", "Durbin-Watson", "Eng-Granger p", "Resid σ", "AR(1) φ", "Half-life (m)"]
-    cx = [.06, .17, .27, .38, .50, .63, .75, .86, .96]
+    hdr = ["Product", "N", "R²", "Durbin-Watson", "Eng-Granger p", "Resid σ", "ECM λ (t-stat)", "ECM half-life (m)", f"{BT_H}M skill vs naive"]
+    cx = [.055, .15, .24, .35, .47, .58, .71, .84, .95]
     rows, cols = [], []
     for p in names:
-        r = R[p]
-        eg = r["p_eg"]
-        rows.append([PRODUCTS[p], str(r["n"]), f"{r['r2']:.3f}", f"{r['adj']:.3f}", f"{r['dw']:.2f}",
+        r = R[p]; eg = r["p_eg"]; e = r.get("ecm"); bt = r.get("bt")
+        rows.append([PRODUCTS[p], str(r["n"]), f"{r['r2']:.3f}", f"{r['dw']:.2f}",
                      "n/a" if np.isnan(eg) else f"{eg:.3f}", f"{(np.exp(r['sd']) - 1):.1%}",
-                     f"{r['phi']:.2f}", f"{r['half']:.1f}" if np.isfinite(r["half"]) else "∞"])
-        cols.append([COLORS[p], None, None, None, None,
-                     None if np.isnan(eg) else (CHEAP if eg < .10 else AMBER), None, None, None])
+                     f"{e['lam']:.2f} ({e['t_lam']:.1f})" if e else "n/a",
+                     (f"{e['half']:.1f}" if np.isfinite(e["half"]) else "∞") if e else "n/a",
+                     f"{bt['skill']:+.0%}" if bt else "n/a"])
+        cols.append([COLORS[p], None, None, AMBER if r["dw"] < 1 else None,
+                     None if np.isnan(eg) else (CHEAP if eg < .10 else AMBER), None,
+                     (CHEAP if e["t_lam"] < -2 else AMBER) if e else None, None,
+                     (CHEAP if bt["skill"] > 0 else RICH) if bt else None])
     draw_table(ax, hdr, rows, cx, cols, fs=11)
-    return save(fig, "05_diagnostics.png")
+    return save(fig, "08_diagnostics.png")
 
 
 def fig_fan(R, st1):
@@ -611,43 +683,135 @@ def fig_fan(R, st1):
     ax.plot(x, q[2], color=CHEAP, lw=2.2, ls="--")
     ax.set_title(f"Implied USD  ·  P50 {q[2, -1] / q[2, 0] - 1:+.0%}", fontsize=10.5)
     ax.set_ylabel(u); tfmt(ax, 12, full=True)
-    return save(fig, "06_forecast_fan.png")
+    return save(fig, "07_forecast_fan.png")
 
 
-def fig_scenarios(R, st1):
-    fig, gs = canvas("SCENARIO MATRIX · 12M PRICE CHANGE", 2, 3,
-                     sub="Rows: USD premium shock over liquidity-implied level  ·  Columns: annual liquidity growth  ·  equilibrium convergence included")
-    cmap = LinearSegmentedColormap.from_list("div", ["#2e7bd6", "#162238", "#ff8a3d"])
+def draw_cells(ax, header, rows, col_x, fs=11.5, hl=None, label_colors=None):
+    """rows: list of lists; cell = str or (main, sub, color)."""
+    ax.set_xlim(0, 1); ax.set_ylim(0, 1); ax.axis("off"); ax.grid(False); ax.set_facecolor(BG)
+    n = len(rows) + 1
+    h = 1 / n
+    if hl is not None:
+        ax.axvspan(hl[0], hl[1], color=BLUE, alpha=.08)
+    for hd, x in zip(header, col_x):
+        ax.text(x, 1 - h / 2, hd, ha="center", va="center", color=MUTED, fontsize=fs - 1, fontweight="bold")
+    ax.plot([0, 1], [1 - h] * 2, color=GRID, lw=1.2)
+    for i, r in enumerate(rows):
+        y = 1 - h * (i + 1.5)
+        for j, (v, x) in enumerate(zip(r, col_x)):
+            if isinstance(v, tuple):
+                ax.text(x, y + h * .13, v[0], ha="center", va="center", color=FG, fontsize=fs, fontweight="bold")
+                ax.text(x, y - h * .2, v[1], ha="center", va="center", color=v[2] or MUTED, fontsize=fs - 1.5)
+            else:
+                lc = (label_colors[i] if label_colors and label_colors[i] else MUTED) if j == 0 else FG
+                ax.text(x, y, v, ha="center", va="center", color=lc, fontsize=fs - (1 if j == 0 else 0),
+                        fontweight="bold" if j == 0 else "normal")
+        ax.plot([0, 1], [y - h / 2] * 2, color=GRID, lw=.4)
 
-    def panel(ax, M, title, rowlab=True):
-        vmax = max(abs(M).max(), .05)
-        norm = TwoSlopeNorm(vcenter=0, vmin=-vmax, vmax=vmax)
-        ax.imshow(M, cmap=cmap, norm=norm, aspect="auto")
-        for i in range(M.shape[0]):
-            for j in range(M.shape[1]):
-                ax.text(j, i, f"{M[i, j]:+.0%}", ha="center", va="center", fontsize=10.5, fontweight="bold", color=FG)
-        ax.set_xticks(range(len(SCEN_LIQ))); ax.set_xticklabels([f"+{g:.0%}" for g in SCEN_LIQ])
-        ax.set_yticks(range(len(SCEN_PREM))); ax.set_yticklabels([f"{s:+.0%}" for s in SCEN_PREM])
-        ax.set_title(title); ax.grid(False)
-        ax.tick_params(length=0)
-        for sp in ax.spines.values():
-            sp.set_visible(False)
 
-    for i, p in enumerate(R):
-        r = R[p]
-        M = np.array([[expected(r, st1, g, s)[0] / r["price"] - 1 for g in SCEN_LIQ] for s in SCEN_PREM])
-        ax = fig.add_subplot(gs[i // 3, i % 3])
-        panel(ax, M, PRODUCTS[p])
-        if i % 3 == 0:
-            ax.set_ylabel("USD premium shock")
-        if i // 3 == 1:
-            ax.set_xlabel("Liquidity growth")
-    r0 = R[next(iter(R))]
+def fig_scen_table(R, st1, g_base):
+    fig, gs = canvas("NEXT-YEAR SCENARIO TABLE · 12M AHEAD", 1, 1, size=(14, 8.2),
+                     sub=f"Liquidity drives USD (stage 1); premium shock = USD beyond liquidity-implied · Base liquidity = trailing-12M pace (+{g_base:.0%})")
+    ax = fig.add_subplot(gs[0, 0])
+    names = list(R)
+    r0 = R[names[0]]
     base_usd = np.exp(st1["a"] + st1["b"] * r0["ll_T"] + r0["prem_T"])
-    M = np.array([[expected(r0, st1, g, s)[1] / base_usd - 1 for g in SCEN_LIQ] for s in SCEN_PREM])
-    ax = fig.add_subplot(gs[1, 2])
-    panel(ax, M, "Implied USD"); ax.set_xlabel("Liquidity growth")
-    return save(fig, "07_scenarios.png")
+    hdr = [""] + [sc[0] for sc in SCENARIOS] + ["Base P10–P90"]
+    cx = [.085, .225, .35, .475, .60, .725, .90]
+    gl = [(g if g is not None else g_base) for _, g, _ in SCENARIOS]
+    rows = [["Liquidity growth"] + [f"{g:+.0%}" for g in gl] + [""],
+            ["USD premium shock"] + [f"{sh:+.0%}" for _, _, sh in SCENARIOS] + [""]]
+    usd_cells = []
+    for g, (_, _, sh) in zip(gl, SCENARIOS):
+        u = expected(r0, st1, g, sh)[1]
+        usd_cells.append((fmt_price(u), f"{u / base_usd - 1:+.0%}", AMBER))
+    rows.append(["Implied USD"] + usd_cells + [""])
+    for p in names:
+        r = R[p]
+        cells = []
+        for g, (_, _, sh) in zip(gl, SCENARIOS):
+            pr = expected(r, st1, g, sh)[0]
+            ch = pr / r["price"] - 1
+            cells.append((fmt_price(pr), f"{ch:+.0%}", CHEAP if ch >= 0 else RICH))
+        q = np.percentile(r["sim"][0][:, -1], [10, 50, 90])
+        cells.append((fmt_price(q[1]), f"{q[0] / r['price'] - 1:+.0%} … {q[2] / r['price'] - 1:+.0%}", MUTED))
+        rows.append([PRODUCTS[p]] + cells)
+    draw_cells(ax, hdr, rows, cx, fs=12, hl=(.29, .41), label_colors=[None, None, None] + [COLORS[p] for p in names])
+    return save(fig, "06_scenario_table.png")
+
+
+def parity_calc(prices_w):
+    out = {}
+    for tgt in PARITY_OUTPUTS:
+        if tgt not in prices_w:
+            continue
+        o = prices_w[tgt]
+        legs, series = {}, {}
+        for inp in PARITY_INPUTS:
+            if inp not in prices_w:
+                continue
+            i = prices_w[inp]
+            idx = o.index.intersection(i.index)
+            if len(idx) < 18:
+                continue
+            r = o[idx] / i[idx]
+            k = (pd.Series(PARITY_K[(inp, tgt)], index=idx) if (inp, tgt) in PARITY_K
+                 else r.rolling(PARITY_CAL, min_periods=12).median().shift(1))
+            par = (i[idx] * k).dropna()
+            if par.empty or idx[-1] != o.index.max():
+                continue
+            lg = np.log(o[par.index] / par)
+            now = float(par.iloc[-1])
+            z = float((np.log(o.iloc[-1] / now) - lg.mean()) / lg.std(ddof=1)) if lg.std(ddof=1) > 0 else 0.0
+            legs[inp] = dict(par=now, gap=float(o.iloc[-1] / now - 1), z=z)
+            series[inp] = par
+        if not legs:
+            continue
+        D = pd.DataFrame(series)
+        blend = D.median(axis=1)
+        lg = np.log(o[blend.index] / blend).dropna()
+        bn = float(np.median([v["par"] for v in legs.values()]))
+        out[tgt] = dict(legs=legs, blend=blend, lo=D.min(axis=1), hi=D.max(axis=1), actual=float(o.iloc[-1]),
+                        par=bn, gap=float(o.iloc[-1] / bn - 1),
+                        z=float((np.log(o.iloc[-1] / bn) - lg.mean()) / lg.std(ddof=1)))
+    return out
+
+
+def fig_parity(P, prices_w):
+    fig, gs = canvas("COST PARITY · REBAR & BEAM FROM FEEDSTOCK", 2, 2, size=(14, 8.2),
+                     sub="Parity = feedstock price × conversion ratio (trailing-24M median unless PARITY_K is set) · blended = median of the three")
+    outs = list(P)
+    for k, tgt in enumerate(outs[:2]):
+        d = P[tgt]; o = prices_w[tgt]
+        ax = fig.add_subplot(gs[0, k])
+        full = np.arange(d["blend"].index.min(), o.index.max() + 1)
+        sc, u = unit(o.iloc[-1])
+        ax.fill_between(full, d["lo"].reindex(full) / sc, d["hi"].reindex(full) / sc, color=COLORS[tgt], alpha=.16, label="Range of 3 parities")
+        ax.plot(full, d["blend"].reindex(full) / sc, color=COLORS[tgt], lw=1.8, ls="--", label="Blended parity")
+        ax.plot(full, o.reindex(full) / sc, color=FG, lw=2, label="Actual")
+        c = signal(d["z"])[1] if abs(d["z"]) >= 1 else FG
+        last_label(ax, o.index.max(), d["actual"] / sc, f"{d['gap']:+.1%}", c)
+        ax.set_title(f"{PRODUCTS[tgt]}  ·  gap {d['gap']:+.1%}  ·  z {d['z']:+.1f}"); ax.set_ylabel(u)
+        tfmt(ax)
+        if k == 0:
+            ax.legend(loc="upper left", fontsize=8.5)
+    ax = fig.add_subplot(gs[1, :])
+    hdr = ["Product", "Actual", "From Billet", "From Bloom", "From Sponge Iron", "Blended parity", "Gap", "Gap z"]
+    cx = [.07, .19, .32, .46, .60, .73, .85, .95]
+    rows, cols = [], []
+    for tgt in outs:
+        d = P[tgt]
+        row, col = [PRODUCTS[tgt], fmt_price(d["actual"])], [COLORS[tgt], None]
+        for inp in PARITY_INPUTS:
+            L = d["legs"].get(inp)
+            row.append(f"{fmt_price(L['par'])}\n{L['gap']:+.1%}" if L else "n/a")
+            col.append((RICH if L["gap"] > 0 else CHEAP) if L else None)
+        sg = signal(d["z"])[1] if abs(d["z"]) >= 1 else None
+        row += [fmt_price(d["par"]), f"{d['gap']:+.1%}", f"{d['z']:+.2f}"]
+        col += [None, sg, sg]
+        rows.append(row); cols.append(col)
+    draw_table(ax, hdr, rows, cx, cols, fs=12)
+    return save(fig, "05_cost_parity.png")
 
 
 def fig_chain(R, prices_w):
@@ -662,14 +826,16 @@ def fig_chain(R, prices_w):
         ax = fig.add_subplot(gs[k // 2, k % 2]); k += 1
         ratio = (prices_w[a] / prices_w[b]).dropna()
         mu, sd = ratio.mean(), ratio.std(ddof=1)
+        z_last = (ratio.iloc[-1] - mu) / sd
+        last_v, last_t = ratio.iloc[-1], ratio.index[-1]
+        ratio = ratio.reindex(np.arange(ratio.index.min(), ratio.index.max() + 1))
         for m_, c_ in ((1, AMBER), (2, RICH)):
             ax.axhspan(mu + (m_ - 1) * sd, mu + m_ * sd, color=c_, alpha=.07)
             ax.axhspan(mu - m_ * sd, mu - (m_ - 1) * sd, color=c_, alpha=.07)
         ax.axhline(mu, color=FG, lw=.9)
         ax.plot(ratio.index, ratio.values, color=BLUE, lw=2)
-        z = (ratio.iloc[-1] - mu) / sd
-        last_label(ax, ratio.index[-1], ratio.iloc[-1], f"{ratio.iloc[-1]:.2f}  (z {z:+.1f})",
-                   signal(z)[1] if abs(z) >= 1 else FG)
+        last_label(ax, last_t, last_v, f"{last_v:.2f}  (z {z_last:+.1f})",
+                   signal(z_last)[1] if abs(z_last) >= 1 else FG)
         ax.set_title(nm); tfmt(ax)
     ax = fig.add_subplot(gs[1, 1])
     E = pd.DataFrame({p: R[p]["sub"].set_index("t")["e"] for p in R}).dropna()
@@ -682,7 +848,7 @@ def fig_chain(R, prices_w):
         for j in range(n):
             ax.text(j, i, f"{C[i, j]:.2f}", ha="center", va="center", fontsize=10, color="black" if abs(C[i, j]) < .6 else "white")
     ax.set_title("Residual correlation"); ax.grid(False)
-    return save(fig, "08_value_chain.png")
+    return save(fig, "09_value_chain.png")
 
 
 def fig_seasonality(prices_w):
@@ -702,7 +868,7 @@ def fig_seasonality(prices_w):
     if not rows:
         return None
     M = pd.DataFrame(rows).T
-    fig, gs = canvas("SEASONALITY", 1, 1, sub="Average monthly return minus that year's mean monthly return (%, by Jalali month)")
+    fig, gs = canvas("SEASONALITY", 1, 1, left=.105, sub="Average monthly return minus that year's mean monthly return (%, by Jalali month)")
     ax = fig.add_subplot(gs[0, 0])
     vmax = max(np.nanmax(np.abs(M.values)), .5)
     cmap = LinearSegmentedColormap.from_list("sea", ["#2ee59d", "#162238", "#ff5d73"])
@@ -717,7 +883,7 @@ def fig_seasonality(prices_w):
     ax.grid(False); ax.tick_params(length=0)
     for sp in ax.spines.values():
         sp.set_visible(False)
-    return save(fig, "09_seasonality.png")
+    return save(fig, "10_seasonality.png")
 
 
 def fetch_global():
@@ -767,11 +933,12 @@ def fig_global(prices_w, macro, g):
     ax.imshow(M, cmap="RdBu_r", vmin=-.6, vmax=.6, aspect="auto")
     for i in range(M.shape[0]):
         for j in range(M.shape[1]):
-            ax.text(j, i, f"{M[i, j]:.2f}", ha="center", va="center", fontsize=10.5)
+            ax.text(j, i, f"{M[i, j]:.2f}", ha="center", va="center", fontsize=10.5,
+                    color="black" if abs(M[i, j]) < .4 else "white")
     ax.set_xticks(range(len(lags))); ax.set_xticklabels([f"lag {k}m" for k in lags], fontsize=9)
     ax.set_yticks(range(len(dom))); ax.set_yticklabels([PRODUCTS[p] for p in dom], fontsize=9)
     ax.set_title("Global leads domestic by k months"); ax.grid(False)
-    return save(fig, "10_global_linkage.png")
+    return save(fig, "11_global_linkage.png")
 
 
 # ─────────────────────────── telegram ───────────────────────────
@@ -782,13 +949,15 @@ def tg_text(token, chat, text):
 
 def tg_album(token, chat, paths, caption):
     paths = [str(p) for p in paths if p]
-    for k in range(0, len(paths), 10):
-        chunk = paths[k:k + 10]
+    k = max(1, -(-len(paths) // 10))
+    size = -(-len(paths) // k)                      # balanced albums (≤10 photos each)
+    for c in range(0, len(paths), size):
+        chunk = paths[c:c + size]
         files, media = {}, []
         for i, p in enumerate(chunk):
             files[f"f{i}"] = open(p, "rb")
             m = {"type": "photo", "media": f"attach://f{i}"}
-            if k == 0 and i == 0:
+            if c == 0 and i == 0:
                 m["caption"] = caption
             media.append(m)
         for attempt in range(3):
@@ -822,6 +991,10 @@ def run(args):
     if not R:
         raise SystemExit("Not enough overlapping data (need ≥24 months per product)")
 
+    for p in R:
+        R[p]["ecm"] = fit_ecm(R[p]["sub"])
+        R[p]["bt"] = backtest(prices[prices["product"] == p][["t", "price"]], macro)
+
     tN = macro.t.iloc[-1]
     g_base = float(np.exp(liq_at(tN) - liq_at(tN - 12)) - 1)
     base = {}
@@ -835,10 +1008,11 @@ def run(args):
     Meta.footer = (f"Steel Equilibrium Monitor · sample {lab(t_first)}–{lab(t_last)} · OLS-HAC({HAC_LAGS}) · "
                    f"{N_SIM:,} sims · {dt.date.today().isoformat()}")
 
+    P = parity_calc(prices_w)
     paths = [
-        fig_dashboard(R, base), fig_zscores(R, macro, st1), fig_equilibrium(R),
-        fig_macro(macro, st1), fig_diagnostics(R), fig_fan(R, st1), fig_scenarios(R, st1),
-        fig_chain(R, prices_w), fig_seasonality(prices_w),
+        fig_dashboard(R, base), fig_zscores(R, macro, st1), fig_equilibrium(R), fig_macro(macro, st1),
+        fig_parity(P, prices_w) if P else None, fig_scen_table(R, st1, g_base), fig_fan(R, st1),
+        fig_diagnostics(R), fig_chain(R, prices_w), fig_seasonality(prices_w),
     ]
     if not args.no_global:
         paths.append(fig_global(prices_w, macro, fetch_global()))
