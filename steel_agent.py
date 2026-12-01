@@ -74,6 +74,10 @@ PARITY_CAL = 24    # months used to calibrate the conversion ratio when no PARIT
 BT_H = 6           # backtest horizon (months)
 MONTHS = ["Far", "Ord", "Kho", "Tir", "Mor", "Sha", "Meh", "Aba", "Aza", "Dey", "Bah", "Esf"]
 
+# branding
+BRAND_NAME = "SA Invest"
+LOGO_PATH = Path("assets/logo.png")     # put your logo here (PNG, transparent ok); text wordmark is used if missing
+
 # dark theme
 BG, PANEL, FG, MUTED, GRID = "#0b1220", "#111a2e", "#e6edf3", "#8b98b0", "#26324a"
 RICH, CHEAP, AMBER, BLUE = "#ff5d73", "#2ee59d", "#ffb454", "#4cc9f0"
@@ -433,6 +437,38 @@ class Meta:
     sample = ""
 
 
+def add_brand(fig, size):
+    """SA Invest logo + name, top-right of every image."""
+    from matplotlib.patches import FancyBboxPatch
+    fw, fh = size
+    h = .068                                    # logo height as fraction of figure height
+    x_right = .975
+    logo = None
+    if LOGO_PATH.exists():
+        try:
+            logo = plt.imread(str(LOGO_PATH))
+        except Exception as e:
+            print(f"logo unreadable ({e}); using text mark")
+    if logo is not None:
+        ar = logo.shape[1] / logo.shape[0]
+        w = min(h * fh / fw * ar, .16)
+        x0 = x_right - w - .006
+        fig.add_artist(FancyBboxPatch((x0 - .006, .915 - .004), w + .012, h + .008, boxstyle="round,pad=0,rounding_size=.006",
+                                      transform=fig.transFigure, fc="#f4f6fa", ec="none", alpha=.96))
+        ax = fig.add_axes([x0, .915, w, h]); ax.imshow(logo); ax.axis("off"); ax.set_zorder(10)
+        tx = x0 - .014
+    else:
+        w = h * fh / fw
+        x0 = x_right - w
+        fig.add_artist(FancyBboxPatch((x0, .915), w, h, boxstyle="round,pad=0,rounding_size=.008",
+                                      transform=fig.transFigure, fc=BLUE, ec="none"))
+        fig.text(x0 + w / 2, .915 + h / 2, "SA", ha="center", va="center", fontsize=17, fontweight="bold", color=BG)
+        tx = x0 - .014
+    fig.text(tx, .915 + h / 2 + .006, BRAND_NAME.upper(), ha="right", va="center", fontsize=15,
+             fontweight="bold", color=FG)
+    fig.text(tx, .915 + h / 2 - .022, "INVESTMENT RESEARCH", ha="right", va="center", fontsize=7.5, color=MUTED)
+
+
 def canvas(title, nr, nc, sub=None, size=(14, 8), ratios=None, left=.055):
     fig = plt.figure(figsize=size)
     gs = fig.add_gridspec(nr, nc, hspace=.42, wspace=.24, left=left, right=.975,
@@ -441,6 +477,7 @@ def canvas(title, nr, nc, sub=None, size=(14, 8), ratios=None, left=.055):
     if sub:
         fig.text(.055, .905, sub, fontsize=11.5, color=MUTED, ha="left", va="top")
     fig.add_artist(plt.Line2D([.055, .975], [.875, .875], color=BLUE, lw=1.6, alpha=.8))
+    add_brand(fig, size)
     return fig, gs
 
 
@@ -1005,7 +1042,7 @@ def run(args):
     prices_w = {p: prices[prices["product"] == p].set_index("t")["price"].sort_index() for p in R}
     t_last = max(r["t_T"] for r in R.values())
     t_first = min(R[p]["sub"].t.iloc[0] for p in R)
-    Meta.footer = (f"Steel Equilibrium Monitor · sample {lab(t_first)}–{lab(t_last)} · OLS-HAC({HAC_LAGS}) · "
+    Meta.footer = (f"{BRAND_NAME} · Steel Equilibrium Monitor · sample {lab(t_first)}–{lab(t_last)} · OLS-HAC({HAC_LAGS}) · "
                    f"{N_SIM:,} sims · {dt.date.today().isoformat()}")
 
     P = parity_calc(prices_w)
@@ -1023,7 +1060,7 @@ def run(args):
     if args.no_send or not (token and chat):
         print("Telegram skipped (no creds or --no-send)")
         return
-    tg_album(token, chat, paths, f"Steel Equilibrium Monitor · {lab(t_last)}")
+    tg_album(token, chat, paths, f"{BRAND_NAME} · Steel Equilibrium Monitor · {lab(t_last)}")
 
 
 def main():
