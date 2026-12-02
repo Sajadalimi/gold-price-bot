@@ -22,21 +22,26 @@ PALETTE = ["#4cc9f0", "#ffb454", "#2ee59d", "#ff5d73", "#b48ead", "#f7d070", "#6
 
 _footer = ""
 
-try:                                    # proper Persian shaping/direction in matplotlib
-    import arabic_reshaper
-    from bidi.algorithm import get_display
-
-    def fa(t):
-        t = str(t)
-        return get_display(arabic_reshaper.reshape(t)) if any("\u0600" <= c <= "\u06ff" for c in t) else t
-except Exception:                       # libraries missing -> plain text
-    def fa(t):
-        return str(t)
-
 
 def set_footer(text):
     global _footer
     _footer = text
+
+try:                                    # proper Persian shaping/direction in matplotlib
+    import arabic_reshaper
+    try:
+        from bidi import get_display            # python-bidi >= 0.5
+    except ImportError:
+        from bidi.algorithm import get_display  # older python-bidi
+
+    def fa(t):
+        t = str(t)
+        return get_display(arabic_reshaper.reshape(t)) if any("\u0600" <= c <= "\u06ff" for c in t) else t
+except Exception as _e:                 # libraries missing -> plain text
+    print(f"persian shaping disabled: {_e}")
+
+    def fa(t):
+        return str(t)
 
 
 def set_style():
