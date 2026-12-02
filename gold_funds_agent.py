@@ -35,9 +35,9 @@ START_DEFAULT = "1399/10/01"
 RIAL_TO_BT = 1e10          # rial -> billion toman
 FALLBACK = ["عیار", "مثقال", "طلا", "زر", "کهربا", "گوهر", "آلتون", "نفیس", "جواهر", "زرفام", "ناب", "لوتوس"]
 AYAR = "عیار"             # price reference for signal optimisation
-HIST_N = 500              # sessions shown on the history chart
+HIST_N = 300              # sessions shown on the history chart
 TEST_N = 250              # out-of-sample sessions
-COST = 0.002              # per-switch trading cost
+COST = 0.003              # per-switch trading cost
 FMAX, SMAX = 25, 150      # MA search grid (fast 2..FMAX, slow ..SMAX)
 VALUE_COLS = ("trade_value", "value", "trading_value", "total_trade_value", "transaction_value")
 
@@ -120,6 +120,10 @@ def discover_funds(ox):
     return sorted({norm(s) for s in mw.loc[hit, sym_col]})
 
 
+ID_KEYS = ("isin", "instrument_id", "ins_code", "provider_id", "id")
+FAILED = []
+
+
 def variants(sym):
     v = [sym]
     if " " in sym:
@@ -127,24 +131,59 @@ def variants(sym):
     return v
 
 
-def fetch(ox, symbols, start, end):
+def build_id_map(ox):
+    """symbol -> identifier from the market watch (more reliable than name search)."""
+    ids = {}
+    for kinds in (["etf"], ["etf", "equity"]):
+        try:
+            mw = pd.DataFrame(ox.tsetmc.market_watch(kinds).to_dicts())
+        except Exception as e:
+            print(f"market_watch{kinds} failed: {e}")
+            continue
+        if mw.empty:
+            continue
+        sym_col = "symbol" if "symbol" in mw else mw.columns[0]
+        keys = [k for k in ID_KEYS if k in mw.columns] or [c for c in mw.columns if "isin" in c.lower() or c.lower().endswith("id")]
+        for rec in mw.to_dict("records"):
+            for k in keys:
+                if rec.get(k) not in (None, ""):
+                    ids.setdefault(norm(rec[sym_col]), str(rec[k]))
+                    break
+        print(f"market_watch{kinds}: id columns {keys}, mapped {len(ids)} symbols")
+        if ids:
+            break
+    return ids
+
+
+def fetch(ox, symbols, start, end, ids=None):
+    ids = ids or {}
     frames = []
     for s in symbols:
-        err = None
-        for name in variants(s):
+        err, ok = None, False
+        for name in [ids.get(s)] + variants(s):
+            if not name:
+                continue
             try:
                 df = pd.DataFrame(ox.tsetmc.daily_prices([name], start=start, end=end).to_dicts())
                 if df.empty:
+                    err = "empty result"
                     continue
                 df["symbol"] = s
                 frames.append(normalize(df))
-                err = None
+                ok = True
                 break
             except Exception as e:
-                err = e
-        if err is not None:
-            print(f"  {s}: {type(err).__name__}: {str(err)[:120]}")
+                err = f"{type(e).__name__}: {str(e)[:100]}"
+        if not ok:
+            FAILED.append(s)
+            print(f"  FAILED {s}: {err}")
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=load_cache().columns)
+
+
+def read_funds():
+    if FUNDS_FILE.exists():
+        return [norm(x) for x in FUNDS_FILE.read_text(encoding="utf-8").splitlines() if x.strip()]
+    return []
 
 
 def refresh(cache, cache_only):
@@ -155,20 +194,22 @@ def refresh(cache, cache_only):
     except Exception as e:
         print(f"oxtapus unavailable ({e}); using cache")
         return cache
-    if FUNDS_FILE.exists():
-        funds = [norm(x) for x in FUNDS_FILE.read_text(encoding="utf-8").splitlines() if x.strip()]
-    else:
-        funds = discover_funds(ox) or (sorted(cache.symbol.unique()) if len(cache) else FALLBACK)
-    print("gold funds:", funds)
-    start = (to_jalali_str(cache.date.max() - pd.Timedelta(days=10)) if len(cache) else START_DEFAULT)
-    new = fetch(ox, funds, start, jtoday())
-    print(f"fetched {len(new)} rows since {start}")
+    funds = read_funds() or discover_funds(ox) or (sorted(cache.symbol.unique()) if len(cache) else FALLBACK)
+    print(f"gold funds requested: {len(funds)}")
+    ids = build_id_map(ox)
+    have = set(cache.symbol) if len(cache) else set()
+    known = [s for s in funds if s in have]
+    fresh = [s for s in funds if s not in have]
+    start = to_jalali_str(cache.date.max() - pd.Timedelta(days=10)) if len(cache) else START_DEFAULT
+    parts = []
+    if known:
+        parts.append(fetch(ox, known, start, jtoday(), ids))
+    if fresh:
+        parts.append(fetch(ox, fresh, START_DEFAULT, jtoday(), ids))
+    new = pd.concat([x for x in parts if len(x)], ignore_index=True) if any(len(x) for x in parts) else pd.DataFrame()
+    print(f"fetched {len(new)} rows; failed: {FAILED}")
     if new.empty:
         return cache
-    # symbols new to the cache need full history
-    fresh = [s for s in funds if s not in set(cache.symbol)] if len(cache) else []
-    if fresh:
-        new = pd.concat([new, fetch(ox, fresh, START_DEFAULT, jtoday())], ignore_index=True)
     merged = pd.concat([cache, new], ignore_index=True).drop_duplicates(["symbol", "date"], keep="last")
     merged["date"] = pd.to_datetime(merged["date"])
     for c in ("value", "volume", "close"):
@@ -211,7 +252,7 @@ def fig_dashboard(V, jx, colors):
     lt = np.log(total.rolling(5, min_periods=3).mean().replace(0, np.nan))
     z = ((lt - lt.rolling(120, min_periods=60).mean()) / lt.rolling(120, min_periods=60).std()).values
     fig, gs = sa.canvas("GOLD FUNDS · TRADING VALUE MONITOR", 2, 2, size=(14, 8.4), ratios=[1.9, 1], hratios=[.42, 1.6], hspace=.22,
-                        sub=f"All gold ETFs combined · daily trading value in billion Toman · as of {V.index[-1].date()}")
+                        sub=f"All gold ETFs combined · daily trading value in billion Toman · as of {to_jalali_str(V.index[-1])}")
     ax = fig.add_subplot(gs[0, :]); ax.axis("off"); ax.grid(False); ax.set_facecolor(sa.BG)
     cards = [("LAST DAY", fmt_bt(st["last"]), st["last"] / st["a20"] - 1, "vs 20D avg"),
              ("5D AVG", fmt_bt(st["a5"]), st["a5"] / st["a20"] - 1, "vs 20D avg"),
@@ -278,7 +319,7 @@ def fig_ranking(V, colors):
                         sub="B = billion Toman · T = trillion Toman · sorted by 20-day average")
     ax = fig.add_subplot(gs[0, 0])
     sa.draw_table(ax, hdr, rows, cx, cols, fs=11.5 if n < 14 else 10, bold_rows=(0,))
-    return sa.save(fig, "05_ranking.png")
+    return sa.save(fig, "03_ranking.png")
 
 
 def monthly(V, jym):
@@ -381,8 +422,28 @@ def perf(r, pos):
                 trades=int(((pos[1:] == 1) & (pos[:-1] == 0)).sum() + (pos[0] == 1)))
 
 
+def smooth(G, k=2):
+    out = np.full_like(G, np.nan)
+    for i in range(G.shape[0]):
+        for j in range(G.shape[1]):
+            w = G[max(0, i - k):i + k + 1, max(0, j - k):j + k + 1]
+            v = w[~np.isnan(w)]
+            if v.size >= .6 * w.size:
+                out[i, j] = v.mean()
+    return out
+
+
+def run_pair(mas, r, m, f, sl, split):
+    d = mas[f] - mas[sl]
+    sig = np.where(np.isnan(d), 0.0, (m * d > 0).astype(float))
+    pos = np.r_[0.0, sig[:-1]]
+    sr = pos * r - COST * np.abs(np.diff(np.r_[0.0, pos]))
+    return sig, pos, sr, perf(sr[SMAX:split], pos[SMAX:split]), perf(sr[split:], pos[split:])
+
+
 def optimize(total, price):
-    """Pick the (mode, fast, slow) MA pair on trading value that best times Ayar's price (train), report out-of-sample."""
+    """Choose (mode, fast, slow) on a *plateau* of the train-sample Sharpe surface (5x5 neighbourhood mean) so the
+    pick is not a lucky spike; validate on the last TEST_N sessions against buy & hold."""
     df = pd.concat([total.rename("v"), price.rename("p")], axis=1).dropna()
     n = len(df)
     if n < SMAX + 150:
@@ -395,36 +456,38 @@ def optimize(total, price):
     fs, ss = list(range(2, FMAX + 1)), list(range(5, SMAX + 1))
     tr = {m: np.full((len(fs), len(ss)), np.nan) for m in (1, -1)}
     te = {m: np.full((len(fs), len(ss)), np.nan) for m in (1, -1)}
-    best = None
     for m in (1, -1):
         for i, f in enumerate(fs):
             for j, sl in enumerate(ss):
                 if sl <= f + 2:
                     continue
-                d = mas[f] - mas[sl]
-                sig = np.where(np.isnan(d), 0.0, (m * d > 0).astype(float))
-                pos = np.r_[0.0, sig[:-1]]
-                sr = pos * r - COST * np.abs(np.diff(np.r_[0.0, pos]))
-                a, b = perf(sr[SMAX:split], pos[SMAX:split]), perf(sr[split:], pos[split:])
+                _, _, _, a, b = run_pair(mas, r, m, f, sl, split)
                 te[m][i, j] = b["sharpe"]
                 if a["trades"] >= 6:
                     tr[m][i, j] = a["sharpe"]
-                    if best is None or a["sharpe"] > best["train"]["sharpe"]:
-                        best = dict(mode=m, f=f, s=sl, train=a, test=b)
-    if best is None:
+    sm_ = {m: smooth(tr[m]) for m in (1, -1)}
+    cand = [(np.nanmax(sm_[m]) if not np.all(np.isnan(sm_[m])) else -np.inf, m) for m in (1, -1)]
+    _, m = max(cand)
+    if not np.isfinite(_):
         return None
-    m, f, sl = best["mode"], best["f"], best["s"]
-    d = mas[f] - mas[sl]
-    sig = np.where(np.isnan(d), 0.0, (m * d > 0).astype(float))
-    pos = np.r_[0.0, sig[:-1]]
-    sr = pos * r - COST * np.abs(np.diff(np.r_[0.0, pos]))
+    i, j = np.unravel_index(np.nanargmax(sm_[m]), sm_[m].shape)
+    f, sl = fs[i], ss[j]
+    sig, pos, sr, a, b = run_pair(mas, r, m, f, sl, split)
     bh = perf(r[split:], np.ones(n - split))
+    bh["tim"] = 1.0
+    b["tim"] = float(pos[split:].mean())
+    if b["sharpe"] >= bh["sharpe"]:
+        verdict = "GOOD"
+    elif b["sharpe"] >= .6 * bh["sharpe"] and b["dd"] > .5 * bh["dd"]:
+        verdict = "MODERATE"
+    else:
+        verdict = "LOW"
     k = n - 1
     while k > 0 and sig[k - 1] == sig[-1]:
         k -= 1
-    best.update(bh=bh, df=df, r=r, sr=sr, pos=pos, sig=sig, split=split, since=df.index[k], sessions=n - k,
-                fast=mas[f], slow=mas[sl], grids=(tr[m], te[m]), fs=fs, ss=ss, long=bool(sig[-1]))
-    return best
+    return dict(mode=m, f=f, s=sl, train=a, test=b, bh=bh, df=df, r=r, sr=sr, pos=pos, sig=sig, split=split,
+                since=df.index[k], sessions=n - k, fast=mas[f], slow=mas[sl], grids=(tr[m], te[m]), fs=fs, ss=ss,
+                long=bool(sig[-1]), verdict=verdict)
 
 
 def ma_state(total):
@@ -448,17 +511,17 @@ def cards(ax, items):
         ax.text(x0 + w / 2, .15, sub, ha="center", va="center", color=sa.MUTED, fontsize=9.5)
 
 
-def fig_signal(V, jx, O):
+def fig_signal(V, jx, O, expected=None):
     total = V.fillna(0).sum(axis=1)
     jser = pd.Series(jx, index=V.index)
     s5, s15, s60 = (total.rolling(w).mean() for w in (5, 15, 60))
     st_a, st_b, st_c = ma_state(total)
     fig, gs = sa.canvas("GOLD FUNDS · TRADING VALUE SIGNAL", 2, 1, size=(14, 8.4), hratios=[.34, 1.7], hspace=.12,
-                        sub=f"Total trading value of {len(V.columns)} gold funds (B Toman) · MA 5 / 15 / 60 and optimised pair · as of {to_jalali_str(V.index[-1])}")
+                        sub=f"Total trading value of {len(V.columns)}{f' of {expected}' if expected else ''} gold funds (B Toman) · MA 5 / 15 / 60 and optimised pair · as of {to_jalali_str(V.index[-1])}")
     if O:
         buy = O["long"]
         mode = "Momentum" if O["mode"] == 1 else "Contrarian"
-        items = [("SIGNAL", "BUY" if buy else "SELL", sa.CHEAP if buy else sa.RICH, "long Ayar" if buy else "exit to cash"),
+        items = [("SIGNAL", "BUY" if buy else "SELL", sa.CHEAP if buy else sa.RICH, ("long Ayar" if buy else "exit to cash") + {"GOOD": " · validated", "MODERATE": " · moderate", "LOW": " · low confidence"}[O["verdict"]]),
                  ("SINCE", to_jalali_str(O["since"]), sa.FG, f"{O['sessions']} sessions"),
                  ("BEST MA PAIR", f"{O['f']} / {O['s']}", sa.BLUE, mode),
                  ("MA 5 / 15 / 60", st_b, st_c, st_a),
@@ -484,7 +547,7 @@ def fig_signal(V, jx, O):
         for d_ in ch.index[ch != 0]:
             if d_ in jser.index and d_ in idx:
                 up = ch[d_] > 0
-                ax.scatter([jser[d_]], [fa_.get(d_, np.nan)], marker="^" if up else "v", s=120,
+                ax.scatter([jser[d_]], [fa_.get(d_, np.nan)], marker="^" if up else "v", s=70,
                            color=sa.CHEAP if up else sa.RICH, edgecolor=sa.BG, zorder=6)
     ax.set_ylabel("B Toman"); ax.legend(loc="upper left", ncol=3, fontsize=9); tfmt(ax, 1 if HIST_N < 900 else 2)
     ax.set_xlim(x.min() - .02, x.max() + .02)
@@ -498,35 +561,40 @@ def fig_price_equity(V, jx, O):
     df = O["df"]
     x = jser.reindex(df.index).values
     st = SMAX
-    fig, gs = sa.canvas("AYAR PRICE · SIGNAL BACKTEST", 2, 2, size=(14, 8.4), ratios=[2.2, 1], hspace=.28,
-                        sub=f"Signal from trading value MA {O['f']}/{O['s']} ({'momentum' if O['mode'] == 1 else 'contrarian'}) applied to Ayar price · cost {COST:.1%} per switch")
+    fig, gs = sa.canvas("AYAR PRICE · SIGNAL VALIDATION", 2, 2, size=(14, 8.4), ratios=[2.2, 1], hspace=.3,
+                        sub=f"Rule on trading-value MA {O['f']}/{O['s']} ({'momentum' if O['mode'] == 1 else 'contrarian'}) applied to Ayar · cost {COST:.1%} per switch · tested on last {len(df) - O['split']} sessions")
     ax = fig.add_subplot(gs[0, 0])
     p = df.p.values
-    ax.plot(x[st:], p[st:] / 1e3, color=sa.FG, lw=1.6)
-    lo, hi = np.nanmin(p[st:] / 1e3), np.nanmax(p[st:] / 1e3)
-    ax.fill_between(x[st:], lo, hi, where=O["pos"][st:] == 1, color=sa.CHEAP, alpha=.14, step="post")
-    ax.axvline(x[O["split"]], color=sa.AMBER, ls=":", lw=1.2)
-    ax.text(x[O["split"]], hi, " out-of-sample", color=sa.AMBER, fontsize=9, va="top")
-    ax.set_ylabel("Ayar price (K IRR)"); ax.set_title("Ayar price · green = long"); tfmt(ax)
+    k0 = O["split"]
+    ax.plot(x[k0:], p[k0:] / 1e3, color=sa.FG, lw=1.8)
+    lo, hi = np.nanmin(p[k0:] / 1e3), np.nanmax(p[k0:] / 1e3)
+    ax.fill_between(x[k0:], lo, hi, where=O["pos"][k0:] == 1, color=sa.CHEAP, alpha=.16, step="post")
+    ax.set_ylabel("Ayar price (K IRR)"); ax.set_title("Ayar price · green = long position (out-of-sample)"); tfmt(ax, 1)
+    ax.set_xlim(x[k0] - .01, x[-1] + .01)
     ax = fig.add_subplot(gs[1, 0])
-    eq = np.cumprod(1 + O["sr"][st:]) * 100
-    bh = np.cumprod(1 + O["r"][st:]) * 100
-    ax.plot(x[st:], eq, color=sa.CHEAP, lw=2, label="Signal strategy")
-    ax.plot(x[st:], bh, color=sa.MUTED, lw=1.5, label="Buy & hold")
-    ax.axvline(x[O["split"]], color=sa.AMBER, ls=":", lw=1.2)
-    ax.set_yscale("log"); ax.set_ylabel("Equity (start = 100, log)"); ax.legend(loc="upper left"); tfmt(ax)
-    ax = fig.add_subplot(gs[:, 1])
-    a, b, h = O["train"], O["test"], O["bh"]
-    hdr = ["", "Train", "Test (OOS)", "Buy&Hold OOS"]
-    cx = [.12, .38, .62, .88]
-    rows = [["Return", f"{a['ret']:+.0%}", f"{b['ret']:+.0%}", f"{h['ret']:+.0%}"],
-            ["Sharpe", f"{a['sharpe']:+.2f}", f"{b['sharpe']:+.2f}", f"{h['sharpe']:+.2f}"],
-            ["Max DD", f"{a['dd']:.0%}", f"{b['dd']:.0%}", f"{h['dd']:.0%}"],
-            ["Entries", str(a["trades"]), str(b["trades"]), "–"]]
-    cols = [[None] * 4, [None, None, sa.CHEAP if b["sharpe"] > h["sharpe"] else sa.AMBER, None], [None] * 4, [None] * 4]
+    eq = np.cumprod(1 + O["sr"][k0:]) * 100
+    bh = np.cumprod(1 + O["r"][k0:]) * 100
+    ax.plot(x[k0:], eq, color=sa.CHEAP, lw=2.2, label="Signal strategy")
+    ax.plot(x[k0:], bh, color=sa.MUTED, lw=1.6, label="Buy & hold")
+    ax.set_ylabel("Equity (start = 100)"); ax.legend(loc="upper left"); tfmt(ax, 1); ax.set_xlim(x[k0] - .01, x[-1] + .01)
+    ax = fig.add_subplot(gs[0, 1])
+    b, h = O["test"], O["bh"]
+    hdr = ["Out-of-sample", "Signal", "Buy&Hold"]
+    cx = [.20, .58, .88]
+    rows = [["Return", f"{b['ret']:+.0%}", f"{h['ret']:+.0%}"],
+            ["Sharpe", f"{b['sharpe']:+.2f}", f"{h['sharpe']:+.2f}"],
+            ["Max drawdown", f"{b['dd']:.0%}", f"{h['dd']:.0%}"],
+            ["Time in market", f"{b['tim']:.0%}", "100%"]]
+    cols = [[None, sa.CHEAP if b["ret"] > h["ret"] else sa.AMBER, None], [None, sa.CHEAP if b["sharpe"] > h["sharpe"] else sa.AMBER, None],
+            [None, sa.CHEAP if b["dd"] > h["dd"] else sa.AMBER, None], [None, None, None]]
     sa.draw_table(ax, hdr, rows, cx, cols, fs=11)
-    ax.set_ylim(.45, 1)
-    return sa.save(fig, "02_price_equity.png")
+    ax = fig.add_subplot(gs[1, 1]); ax.axis("off"); ax.grid(False); ax.set_facecolor(sa.BG)
+    vc = {"GOOD": sa.CHEAP, "MODERATE": sa.AMBER, "LOW": sa.RICH}[O["verdict"]]
+    ax.add_patch(plt.Rectangle((0, .15), 1, .7, fc=sa.PANEL, ec=sa.GRID, lw=1, transform=ax.transAxes))
+    ax.text(.5, .68, "SIGNAL RELIABILITY", ha="center", color=sa.MUTED, fontsize=10, fontweight="bold", transform=ax.transAxes)
+    ax.text(.5, .45, O["verdict"], ha="center", color=vc, fontsize=26, fontweight="bold", transform=ax.transAxes)
+    ax.text(.5, .27, f"OOS Sharpe {b['sharpe']:+.2f} vs {h['sharpe']:+.2f}", ha="center", color=sa.MUTED, fontsize=10, transform=ax.transAxes)
+    return sa.save(fig, "02_signal_validation.png")
 
 
 def fig_optimization(O):
@@ -541,6 +609,49 @@ def fig_optimization(O):
         ax.set_xlabel("Slow MA (sessions)"); ax.set_ylabel("Fast MA (sessions)"); ax.set_title(ttl); ax.grid(False)
         cb = fig.colorbar(im, ax=ax, fraction=.04, pad=.02); cb.ax.tick_params(colors=sa.MUTED, labelsize=8)
     return sa.save(fig, "03_optimization.png")
+
+
+# ─────────────────────────── Telegram caption (Persian) ───────────────────────────
+_FA = str.maketrans("0123456789.", "۰۱۲۳۴۵۶۷۸۹٫")
+
+
+def pn(x):
+    return str(x).translate(_FA)
+
+
+def fa_val(v):
+    return f"{pn(f'{v / 1000:.1f}')} همت" if v >= 1000 else f"{pn(f'{v:,.0f}')} میلیارد تومان"
+
+
+def build_caption(V, O, expected, nfunds):
+    total = V.fillna(0).sum(axis=1)
+    last = total.iloc[-1]
+    a5, a15, a60 = (total.tail(w).mean() for w in (5, 15, 60))
+    stt = ma_state(total)[1]
+    state_fa = {"EXPANDING": "افزایشی (۵ > ۱۵ > ۶۰)", "CONTRACTING": "کاهشی (۵ < ۱۵ < ۶۰)", "NEUTRAL": "مختلط"}[stt]
+    L = [f"📊 SA Invest | سیگنال ارزش معاملات صندوق‌های طلا", f"📅 {pn(to_jalali_str(V.index[-1]))}", ""]
+    if O:
+        buy = O["long"]
+        L.append(("🟢 وضعیت: خرید (نگهداری عیار)" if buy else "🔴 وضعیت: فروش (خروج به نقد)") +
+                 f" — از {pn(to_jalali_str(O['since']))} ({pn(O['sessions'])} جلسه)")
+    else:
+        L.append("⚪ وضعیت سیگنال: نامشخص (تاریخچه‌ی قیمت عیار کافی نیست)")
+    L += ["", f"💰 ارزش معاملات کل امروز: {fa_val(last)}",
+          f"میانگین ۵ روزه: {fa_val(a5)} | ۱۵ روزه: {fa_val(a15)} | ۶۰ روزه: {fa_val(a60)}",
+          f"روند میانگین‌ها: {state_fa}"]
+    if O:
+        hot = O["fast"][-1] > O["slow"][-1]
+        rel = "بالاتر از" if hot else "پایین‌تر از"
+        rule = ("ارزش معاملات داغ‌تر از حالت عادی است → فروش" if (hot and O["mode"] == -1) else
+                "ارزش معاملات آرام‌تر از حالت عادی است → خرید" if (not hot and O["mode"] == -1) else
+                "جریان معاملات رو به افزایش است → خرید" if hot else "جریان معاملات رو به کاهش است → فروش")
+        L += ["", f"🧭 میانگین {pn(O['f'])} روزه ارزش معاملات {rel} میانگین {pn(O['s'])} روزه است؛ {rule}.",
+              f"آزمون روی {pn(len(O['df']) - O['split'])} جلسه‌ی اخیر: شارپ سیگنال {pn(f'{O['test']['sharpe']:+.2f}')} در برابر نگهداری {pn(f'{O['bh']['sharpe']:+.2f}')} — اعتبار " +
+              {"GOOD": "خوب ✅", "MODERATE": "متوسط ⚠️", "LOW": "کم ⚠️ (به‌عنوان شاخص کمکی ببینید، نه دستور معامله)"}[O["verdict"]]]
+    if expected and nfunds < expected:
+        L += ["", f"⚠️ داده‌ی {pn(nfunds)} از {pn(expected)} صندوق در دسترس است؛ ارزش کل ناقص است."]
+    L += ["", "این گزارش توصیه‌ی سرمایه‌گذاری نیست."]
+    return "\n".join(L)[:1020]
 
 
 # ─────────────────────────── main ───────────────────────────
@@ -561,22 +672,29 @@ def run(args):
     pr = data[data.symbol == norm(AYAR)].drop_duplicates("date").set_index("date")["close"].astype(float).sort_index()
     O = optimize(total, pr[pr > 0]) if len(pr) else None
     if O:
-        print(f"best: mode={O['mode']} fast={O['f']} slow={O['s']} train={O['train']['sharpe']:.2f} test={O['test']['sharpe']:.2f} long={O['long']}")
+        print(f"best: mode={O['mode']} fast={O['f']} slow={O['s']} train={O['train']['sharpe']:.2f} test={O['test']['sharpe']:.2f} bh={O['bh']['sharpe']:.2f} verdict={O['verdict']} long={O['long']}")
     else:
         print("optimisation skipped (Ayar price history missing/short)")
-    paths = [fig_signal(V, jx, O)]
+    expected = len(read_funds()) or len(V.columns)
+    if FAILED or len(V.columns) < expected:
+        missing = sorted(set(read_funds()) - set(V.columns))
+        sa.OUT.mkdir(exist_ok=True)
+        (sa.OUT / "missing_funds.txt").write_text("\n".join(missing), encoding="utf-8")
+        print(f"MISSING {len(missing)} funds: {missing}")
+    paths = [fig_signal(V, jx, O, expected)]
     if O:
-        paths += [fig_price_equity(V, jx, O), fig_optimization(O)]
-    paths += [fig_dashboard(V, jx, colors), fig_ranking(V, colors)]
+        paths.append(fig_price_equity(V, jx, O))
+    paths.append(fig_ranking(V, colors))
     if args.full:
-        paths += [fig_share(V, jym, colors), fig_heat(V, jym)] + fig_funds(V, jx, colors)
+        paths += [fig_dashboard(V, jx, colors), fig_share(V, jym, colors), fig_heat(V, jym)] + fig_funds(V, jx, colors)
+        if O:
+            paths.append(fig_optimization(O))
     print("figures:", [str(p) for p in paths])
     token, chat = os.getenv("BOT_TOKEN"), os.getenv("CHAT_ID")
     if args.no_send or not (token and chat):
         print("Telegram skipped")
         return
-    tag = "" if not O else (" · BUY" if O["long"] else " · SELL")
-    sa.tg_album(token, chat, paths, f"{sa.BRAND_NAME} · Gold Funds Trading Value{tag} · {to_jalali_str(last)}")
+    sa.tg_album(token, chat, paths, build_caption(V, O, expected, len(V.columns)))
 
 
 def main():
