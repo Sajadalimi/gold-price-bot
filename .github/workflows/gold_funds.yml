@@ -4,11 +4,6 @@ on:
   schedule:
     - cron: "0 10 * * 6,0,1,2,3"   # every trading day (Sat-Wed) 10:00 UTC = 13:30 Tehran, after close
   workflow_dispatch:
-    inputs:
-      full:
-        description: "Send the full pack (share, heatmap, per-fund pages)"
-        type: boolean
-        default: false
 
 permissions:
   contents: write
@@ -32,12 +27,7 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-          FULL_INPUT: ${{ inputs.full }}
-        run: |
-          FLAG=""
-          # full pack every Wednesday (weekly close) or when requested manually
-          if [ "$(date -u +%u)" = "3" ] || [ "$FULL_INPUT" = "true" ]; then FLAG="--full"; fi
-          python gold_funds_agent.py $FLAG
+        run: python gold_funds_agent.py
       - name: Commit data cache
         continue-on-error: true
         run: |
@@ -55,4 +45,6 @@ jobs:
         if: always()
         with:
           name: charts
-          path: out/*.png
+          path: |
+            out/*.png
+            out/missing_funds.txt
