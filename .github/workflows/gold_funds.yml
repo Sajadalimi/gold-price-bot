@@ -2,8 +2,13 @@ name: gold-funds-monitor
 
 on:
   schedule:
-    - cron: "0 6 * * 4"        # weekly, Thursday 06:00 UTC (09:30 Tehran) - after Wednesday close
+    - cron: "0 10 * * 6,0,1,2,3"   # every trading day (Sat-Wed) 10:00 UTC = 13:30 Tehran, after close
   workflow_dispatch:
+    inputs:
+      full:
+        description: "Send the full pack (share, heatmap, per-fund pages)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -15,7 +20,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -27,7 +32,12 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-        run: python gold_funds_agent.py
+          FULL_INPUT: ${{ inputs.full }}
+        run: |
+          FLAG=""
+          # full pack every Wednesday (weekly close) or when requested manually
+          if [ "$(date -u +%u)" = "3" ] || [ "$FULL_INPUT" = "true" ]; then FLAG="--full"; fi
+          python gold_funds_agent.py $FLAG
       - name: Commit data cache
         continue-on-error: true
         run: |
