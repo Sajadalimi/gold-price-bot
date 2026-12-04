@@ -43,14 +43,23 @@ def fetch_ayar_daily() -> pd.DataFrame:
     if os.getenv("AYAR_CSV"):                       # local testing only
         return pd.read_csv(os.environ["AYAR_CSV"], parse_dates=["date"])
     import oxtapus as ox
-    if not hasattr(ox, "daily_prices"):
-        raise RuntimeError(f"oxtapus {getattr(ox, '__version__', '?')} is too old; need >=1.1 (Python >=3.11)")
+    # oxtapus >= 1.2 groups shortcuts by source (ox.tsetmc.daily_prices); 1.0/1.1 export ox.daily_prices
+    fn = getattr(getattr(ox, "tsetmc", None), "daily_prices", None) or getattr(ox, "daily_prices", None)
+    if fn is None:
+        raise RuntimeError(f"oxtapus {getattr(ox, '__version__', '?')}: daily_prices not found; "
+                           f"public names: {[n for n in dir(ox) if not n.startswith('_')]}")
     end = pd.Timestamp.today().strftime("%Y-%m-%d")
     last_err = None
     for _ in range(3):
         try:
-            raw = ox.daily_prices(symbols=[SYMBOL], start=START, end=end, progress=False)
+            raw = fn(symbols=[SYMBOL], start=START, end=end, progress=False)
             break
+        except TypeError:                           # signature differs (e.g. no progress / symbols kw)
+            try:
+                raw = fn([SYMBOL], start=START, end=end)
+                break
+            except Exception as e:
+                last_err = e
         except Exception as e:                      # transient network errors
             last_err = e
     else:
