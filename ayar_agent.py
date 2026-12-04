@@ -64,7 +64,7 @@ def fetch_ayar_daily() -> pd.DataFrame:
             last_err = e
     else:
         raise last_err
-    pdf = raw.to_pandas()
+    pdf = pd.DataFrame(raw.to_dict(as_series=False))
     out = {}
     for k, cands in COLS.items():
         col = next((c for c in cands if c in pdf.columns), None)
