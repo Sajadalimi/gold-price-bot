@@ -67,3 +67,10 @@ python-bidi>=0.4.2
 matplotlib
 matplotlib
 oxtapus
+oxtapus>=1.1
+pandas
+numpy
+matplotlib
+requests
+arabic-reshaper
+python-bidi
