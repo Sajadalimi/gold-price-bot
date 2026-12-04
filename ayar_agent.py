@@ -15,17 +15,7 @@ LOGO = "assets/sa_invest_logo.png"      # put the logo here (optional; text bran
 HORIZON = 13                            # weeks ahead for scenarios
 UP, DOWN = "#2a9d8f", "#d62828"
 
-for f in ("Vazirmatn", "IRANSans", "Tahoma"):
-    if any(f.lower() in x.name.lower() for x in font_manager.fontManager.ttflist):
-        plt.rcParams["font.family"] = f
-        break
-
-try:
-    import arabic_reshaper
-    from bidi.algorithm import get_display
-    fa = lambda s: get_display(arabic_reshaper.reshape(s))
-except Exception:
-    fa = lambda s: s
+fa = lambda s: s   # English-only output, no Persian font needed
 
 
 # ---------- data ----------
@@ -64,7 +54,7 @@ def fetch_ayar_daily() -> pd.DataFrame:
             last_err = e
     else:
         raise last_err
-    pdf = pd.DataFrame(raw.to_dict(as_series=False))
+    pdf = pd.DataFrame(raw.to_dict(as_series=False))   # no pyarrow needed
     out = {}
     for k, cands in COLS.items():
         col = next((c for c in cands if c in pdf.columns), None)
@@ -75,7 +65,11 @@ def fetch_ayar_daily() -> pd.DataFrame:
     df["date"] = pd.to_datetime(df["date"])
     for c in ("open", "high", "low", "close"):
         df[c] = pd.to_numeric(df[c], errors="coerce")
-    return df.dropna().query("close > 0")
+    df = df.dropna()
+    df = df[(df[["open", "high", "low", "close"]] > 0).all(axis=1)]      # drop zero / invalid rows
+    df["high"] = df[["open", "high", "low", "close"]].max(axis=1)
+    df["low"] = df[["open", "high", "low", "close"]].min(axis=1)
+    return df
 
 
 def weekly(df):
@@ -150,10 +144,10 @@ def scenarios(w, a, b, sig, t, z):
     ret = (w["close"].shift(-HORIZON) / w["close"] - 1)[m]
     t_fut = t[-1] + HORIZON * 7 / 365.25
     tf = trend_at(a, b, t_fut)
-    defs = [("بازگشت به روند (زیر 0σ)", f < 0, 0),
-            ("تثبیت بین 0 تا +1σ", (f >= 0) & (f < 1), 0.5),
-            ("ادامه روند بین +1σ تا +2σ", (f >= 1) & (f < 2), 1.5),
-            ("شکست رو به بالا (بالای +2σ)", f >= 2, 2.2)]
+    defs = [("Revert to trend (below 0σ)", f < 0, 0),
+            ("Consolidate 0σ to +1σ", (f >= 0) & (f < 1), 0.5),
+            ("Uptrend continues +1σ to +2σ", (f >= 1) & (f < 2), 1.5),
+            ("Breakout (above +2σ)", f >= 2, 2.2)]
     rows = []
     for name, mask, k in defs:
         p = mask.mean() * 100
@@ -165,18 +159,20 @@ def scenarios(w, a, b, sig, t, z):
 
 def make_card(z0, n, rows, tf, last):
     fig, ax = plt.subplots(figsize=(10, 6.2), dpi=160); ax.axis("off")
-    ax.text(0.5, 0.95, fa(f"صندوق عیار | سناریوهای انحراف از روند ({HORIZON} هفته آینده)"), ha="center",
+    ax.text(0.5, 0.95, f"Ayar Gold Fund | Deviation-from-Trend Scenarios (next {HORIZON} weeks)", ha="center",
             fontsize=15, fontweight="bold", transform=ax.transAxes)
-    ax.text(0.5, 0.86, fa(f"قیمت: {last:,.0f}   |   z-score فعلی: {z0:+.2f}σ   |   روند: {tf:,.0f}   |   نمونه مشابه: {n} هفته"),
+    ax.text(0.5, 0.86, f"Price: {last:,.0f}   |   Current z-score: {z0:+.2f}σ   |   Trend in {HORIZON}w: {tf:,.0f}   |   Similar weeks: {n}",
             ha="center", fontsize=10.5, color="#444", transform=ax.transAxes)
-    cell = [[fa(r[0]), f"{r[1]:.0f}%", f"{r[2]:,.0f}", "-" if np.isnan(r[3]) else f"{r[3]:+.0f}%"] for r in rows]
-    tb = ax.table(cellText=cell, colLabels=[fa("سناریو"), fa("احتمال تاریخی"), fa("سطح مرجع"), fa("میانه بازده")],
+    cell = [[r[0], f"{r[1]:.0f}%", f"{r[2]:,.0f}", "-" if np.isnan(r[3]) else f"{r[3]:+.0f}%"] for r in rows]
+    tb = ax.table(cellText=cell, colLabels=["Scenario", "Probability", "Reference level", "Median return"],
                   loc="center", cellLoc="center", bbox=[0.03, 0.12, 0.94, 0.65])
     tb.auto_set_font_size(False); tb.set_fontsize(11)
+    widths = [0.40, 0.20, 0.20, 0.20]
     for (r, c), cl in tb.get_celld().items():
+        cl.set_width(widths[c] * 0.94)
         cl.set_edgecolor("#ddd")
         if r == 0: cl.set_facecolor("#0b2545"); cl.get_text().set_color("white")
-    ax.text(0.5, 0.04, fa("مبنا: رفتار تاریخی هفته‌هایی با z-score مشابه؛ توصیه سرمایه‌گذاری نیست"),
+    ax.text(0.5, 0.04, "Basis: historical behavior of weeks with similar z-score. Not investment advice.",
             ha="center", fontsize=8.5, color="#777", transform=ax.transAxes)
     brand(fig)
     return fig
