@@ -1,7 +1,7 @@
 name: ayar-agent
 on:
   schedule:
-    - cron: "30 5 * * 4"      # weekly, Thursday 05:30 UTC
+      - cron: "30 14 * * 0-3,6"      # weekly, Thursday 05:30 UTC
   workflow_dispatch:
 jobs:
   run:
