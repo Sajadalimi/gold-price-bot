@@ -43,6 +43,8 @@ def fetch_ayar_daily() -> pd.DataFrame:
     if os.getenv("AYAR_CSV"):                       # local testing only
         return pd.read_csv(os.environ["AYAR_CSV"], parse_dates=["date"])
     import oxtapus as ox
+    if not hasattr(ox, "daily_prices"):
+        raise RuntimeError(f"oxtapus {getattr(ox, '__version__', '?')} is too old; need >=1.1 (Python >=3.11)")
     end = pd.Timestamp.today().strftime("%Y-%m-%d")
     last_err = None
     for _ in range(3):
