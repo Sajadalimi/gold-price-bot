@@ -222,7 +222,10 @@ def render(close, res):
 
 # ---------------------------------------------------------------- telegram
 def send_telegram(png):
-    tok, chat = os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"]
+    tok = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not tok or not chat:
+        raise SystemExit("Missing TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID (check GitHub secrets mapping)")
     r = requests.post(f"https://api.telegram.org/bot{tok}/sendPhoto",
                       data={"chat_id": chat},  # image only, no caption
                       files={"photo": ("btc_circles.png", png)}, timeout=60)
