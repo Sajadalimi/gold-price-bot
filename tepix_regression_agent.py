@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-SAINVEST_ | TEPIX Long-Term Log-Linear Regression Agent (TGJU edition)
+SAINVEST_ | TEPIX Long-Term Log-Linear Regression Agent (oxtapus + TGJU edition)
 =======================================================================
 File     : tepix_regression_agent.py  (repo root)
 Workflow : .github/workflows/tepix_regression_agent.yml
 
-Data     : TGJU (api.tgju.org summary-table-data = the same table shown on
-           tgju.org/profile/<slug>/history). Fallback: algotik_tse.get_currency.
+Data     : oxtapus (TSETMC) first, TGJU (api.tgju.org summary-table-data = the same
+           table shown on tgju.org/profile/<slug>/history), then algotik_tse.get_currency.
+           The source with the NEWEST last date wins.
 Model    : ln(Close_monthly) = a + b * t   (t = months, closure/war gaps removed)
 Bands    : Trend * exp(k * sigma),  k = -3..+3
 Output   : ONE chart image (PNG: chart + Z-score + SD targets) + short Persian caption with signal
@@ -21,6 +22,7 @@ ENV:
 import os
 import re
 import sys
+import time
 import warnings
 from datetime import datetime, timedelta, timezone
 
@@ -43,6 +45,10 @@ TGJU_SLUG = os.environ.get("TGJU_SLUG", "").strip()
 # Slug of the "شاخص کل بورس" page on tgju.org/profile/<slug>. Verify once from the
 # page URL in your browser; set it as repo variable TGJU_SLUG to skip guessing.
 SLUG_CANDIDATES = ["tse_index", "tepix", "tedpix", "bourse", "tse"]
+
+# oxtapus: names tried for the total index (add the exact name if the log shows it)
+OXTAPUS_NAMES = ["شاخص کل", "شاخص کل بورس", "TEPIX"]
+OXTAPUS_START = "1385/01/01"    # Jalali start date; try "2007-01-01" if it errors
 
 MIN_DAILY_ROWS = 500            # a candidate slug must return at least this many rows
 FORECAST_MONTHS = 12
@@ -68,7 +74,7 @@ UP, DOWN = "#1f9d8a", "#d9534f"
 C1, C2, C3 = "#2e8b57", "#c9a227", "#c0392b"
 
 
-# ============================== DATA (TGJU) =================================
+# ============================== DATA (oxtapus / TGJU) =======================
 _TAG = re.compile(r"<[^>]+>")
 _AD_DATE = re.compile(r"^(19|20)\d\d/\d\d/\d\d$")
 
@@ -105,13 +111,44 @@ def _rows_to_df(rows):
     return df[["Open", "High", "Low", "Close"]]
 
 
+def fetch_oxtapus_index(_slug=None):
+    """Total index via oxtapus (TSETMC). Prints a symbol search to the log on failure."""
+    import oxtapus as ox
+    last_err = None
+    for name in OXTAPUS_NAMES:
+        try:
+            p = ox.tsetmc.daily_prices([name], start=OXTAPUS_START)
+            if p is not None and p.height > 0:
+                pdf = p.to_pandas()
+                pdf["Date"] = pd.to_datetime(pdf["trading_date"]).dt.normalize()
+                df = pdf.set_index("Date").sort_index()
+                out = pd.DataFrame(index=df.index)
+                out["Close"] = pd.to_numeric(df["close_price"], errors="coerce")
+                for c, src in (("Open", "first_price"), ("High", "max_price"), ("Low", "min_price")):
+                    out[c] = pd.to_numeric(df[src], errors="coerce") if src in df.columns else out["Close"]
+                out = out.replace(0, np.nan).dropna(subset=["Close"])
+                for c in ("Open", "High", "Low"):
+                    out[c] = out[c].fillna(out["Close"])
+                out = out[~out.index.duplicated(keep="last")]
+                return out[["Open", "High", "Low", "Close"]]
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+    try:  # diagnostics: shows how the index is named on TSETMC
+        print("oxtapus search:", ox.tsetmc.instrument_search("شاخص کل"))
+    except Exception as e:  # noqa: BLE001
+        print("oxtapus search failed:", e)
+    raise RuntimeError(f"oxtapus index failed: {last_err}")
+
+
 def fetch_tgju_slug(slug, page=2000):
     url = f"https://api.tgju.org/v1/market/indicator/summary-table-data/{slug}"
+    hdr = {**HEADERS, "Cache-Control": "no-cache", "Pragma": "no-cache"}
     rows, start = [], 0
     while True:
         params = {"lang": "fa", "order_dir": "asc", "start": start, "length": page,
-                  "from": "", "to": "", "convert_to_ad": 1}
-        r = requests.get(url, params=params, headers=HEADERS, timeout=30)
+                  "from": "", "to": "", "convert_to_ad": 1,
+                  "_": int(time.time() * 1000)}          # cache-buster
+        r = requests.get(url, params=params, headers=hdr, timeout=30)
         r.raise_for_status()
         js = r.json()
         data = js.get("data") or []
@@ -135,21 +172,35 @@ def fetch_algotik_fallback(slug):
     return out.dropna(subset=["Close"])[["Open", "High", "Low", "Close"]]
 
 
+SOURCES = (("oxtapus", fetch_oxtapus_index),
+           ("tgju-api", fetch_tgju_slug),
+           ("algotik", fetch_algotik_fallback))
+
+
 def fetch_index():
     slugs = [TGJU_SLUG] if TGJU_SLUG else SLUG_CANDIDATES
-    errors = []
+    cands, errors, ox_done = [], [], False
     for slug in slugs:
-        for name, fn in (("tgju-api", fetch_tgju_slug), ("algotik", fetch_algotik_fallback)):
+        for name, fn in SOURCES:
+            if name == "oxtapus":          # slug-independent: run only once
+                if ox_done:
+                    continue
+                ox_done = True
             try:
                 df = fn(slug)
                 if len(df) >= MIN_DAILY_ROWS:
-                    print(f"Data OK: slug={slug} via {name} ({len(df)} rows, "
-                          f"{df.index[0]:%Y-%m-%d} -> {df.index[-1]:%Y-%m-%d})")
-                    return df, slug
-                errors.append(f"{slug}/{name}: only {len(df)} rows")
+                    cands.append((df.index[-1], len(df), slug, name, df))
+                    print(f"cand: {slug}/{name} last={df.index[-1]:%Y-%m-%d} rows={len(df)}")
+                else:
+                    errors.append(f"{slug}/{name}: only {len(df)} rows")
             except Exception as e:  # noqa: BLE001
                 errors.append(f"{slug}/{name}: {type(e).__name__}: {str(e)[:120]}")
-    raise RuntimeError("TGJU data could not be fetched for TEPIX.\n" + "\n".join(errors))
+    if not cands:
+        raise RuntimeError("TGJU data could not be fetched for TEPIX.\n" + "\n".join(errors))
+    cands.sort(key=lambda t: (t[0], t[1]), reverse=True)   # newest date first
+    last, n, slug, name, df = cands[0]
+    print(f"Data OK: slug={slug} via {name} (last={last:%Y-%m-%d}, {n} rows)")
+    return df, slug
 
 
 # ============================== MODEL =======================================
