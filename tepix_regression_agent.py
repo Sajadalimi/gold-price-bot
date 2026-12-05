@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-SAINVEST_ | TEPIX Long-Term Log-Linear Regression Agent (oxtapus + TGJU edition)
+SAINVEST_ | TEPIX Long-Term Log-Linear Regression Agent (TSETMC edition)
 =======================================================================
 File     : tepix_regression_agent.py  (repo root)
 Workflow : .github/workflows/tepix_regression_agent.yml
 
-Data     : oxtapus (TSETMC) first, TGJU (api.tgju.org summary-table-data = the same
-           table shown on tgju.org/profile/<slug>/history), then algotik_tse.get_currency.
-           The source with the NEWEST last date wins.
+Data     : TSETMC index API (cdn.tsetmc.com GetIndexB2History, same as the year-end
+           Monte Carlo agent) merged with a local cache (data/tepix_history.csv);
+           fallbacks: TGJU (api.tgju.org) and algotik_tse. Newest last date wins.
 Model    : ln(Close_monthly) = a + b * t   (t = months, closure/war gaps removed)
 Bands    : Trend * exp(k * sigma),  k = -3..+3
 Output   : ONE chart image (PNG: chart + Z-score + SD targets) + short Persian caption with signal
@@ -46,9 +46,10 @@ TGJU_SLUG = os.environ.get("TGJU_SLUG", "").strip()
 # page URL in your browser; set it as repo variable TGJU_SLUG to skip guessing.
 SLUG_CANDIDATES = ["tse_index", "tepix", "tedpix", "bourse", "tse"]
 
-# oxtapus: names tried for the total index (add the exact name if the log shows it)
-OXTAPUS_NAMES = ["شاخص کل", "شاخص کل بورس", "TEPIX"]
-OXTAPUS_START = "1385/01/01"    # Jalali start date; try "2007-01-01" if it errors
+TSETMC_INDEX_CODE = "32097828799138957"   # شاخص کل
+DATA_DIR = os.environ.get("DATA_DIR", "data")
+CACHE_FILE = os.path.join(DATA_DIR, "tepix_history.csv")
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"
 
 MIN_DAILY_ROWS = 500            # a candidate slug must return at least this many rows
 FORECAST_MONTHS = 12
@@ -74,7 +75,7 @@ UP, DOWN = "#1f9d8a", "#d9534f"
 C1, C2, C3 = "#2e8b57", "#c9a227", "#c0392b"
 
 
-# ============================== DATA (oxtapus / TGJU) =======================
+# ============================== DATA (TSETMC / TGJU) ========================
 _TAG = re.compile(r"<[^>]+>")
 _AD_DATE = re.compile(r"^(19|20)\d\d/\d\d/\d\d$")
 
@@ -111,33 +112,61 @@ def _rows_to_df(rows):
     return df[["Open", "High", "Low", "Close"]]
 
 
-def fetch_oxtapus_index(_slug=None):
-    """Total index via oxtapus (TSETMC). Prints a symbol search to the log on failure."""
-    import oxtapus as ox
-    last_err = None
-    for name in OXTAPUS_NAMES:
+def _read_cache():
+    if not os.path.exists(CACHE_FILE):
+        return None
+    try:
+        c = pd.read_csv(CACHE_FILE, parse_dates=["Date"]).set_index("Date").sort_index()
+        c = c[["Open", "High", "Low", "Close"]].dropna(subset=["Close"])
+        print(f"[data] cache loaded: {CACHE_FILE} ({len(c)} rows)")
+        return c
+    except Exception as e:  # noqa: BLE001
+        print(f"[data] could not read cache: {e}")
+        return None
+
+
+def fetch_tsetmc_index(_slug=None):
+    """Total index straight from TSETMC (same endpoint as the Monte Carlo agent) + local cache."""
+    url = f"https://cdn.tsetmc.com/api/Index/GetIndexB2History/{TSETMC_INDEX_CODE}"
+    cache = _read_cache()
+    live, last_err = None, None
+    for attempt in range(3):
         try:
-            p = ox.tsetmc.daily_prices([name], start=OXTAPUS_START)
-            if p is not None and p.height > 0:
-                pdf = p.to_pandas()
-                pdf["Date"] = pd.to_datetime(pdf["trading_date"]).dt.normalize()
-                df = pdf.set_index("Date").sort_index()
-                out = pd.DataFrame(index=df.index)
-                out["Close"] = pd.to_numeric(df["close_price"], errors="coerce")
-                for c, src in (("Open", "first_price"), ("High", "max_price"), ("Low", "min_price")):
-                    out[c] = pd.to_numeric(df[src], errors="coerce") if src in df.columns else out["Close"]
-                out = out.replace(0, np.nan).dropna(subset=["Close"])
-                for c in ("Open", "High", "Low"):
-                    out[c] = out[c].fillna(out["Close"])
-                out = out[~out.index.duplicated(keep="last")]
-                return out[["Open", "High", "Low", "Close"]]
+            r = requests.get(url, headers={"User-Agent": UA, "Accept": "application/json"}, timeout=40)
+            r.raise_for_status()
+            raw = pd.DataFrame(r.json()["indexB2"])
+            out = pd.DataFrame({"Date": pd.to_datetime(raw["dEven"].astype(str), format="%Y%m%d"),
+                                "Close": pd.to_numeric(raw["xNivInuClMresIbs"], errors="coerce")})
+            # optional OHLC columns (used only if the API returns them; otherwise Close)
+            for col, src in (("Open", "xNivInuPrMresIbs"), ("High", "xNivInuPhMresIbs"),
+                             ("Low", "xNivInuPbMresIbs")):
+                out[col] = pd.to_numeric(raw[src], errors="coerce") if src in raw.columns else np.nan
+            out = out.dropna(subset=["Close"]).set_index("Date").sort_index()
+            out = out[out["Close"] > 0]
+            for col in ("Open", "High", "Low"):
+                out[col] = out[col].where(out[col] > 0).fillna(out["Close"])
+            if len(out) < 500:
+                raise ValueError(f"too few rows from TSETMC: {len(out)}")
+            live = out[["Open", "High", "Low", "Close"]]
+            print("[data] live TSETMC OK")
+            break
         except Exception as e:  # noqa: BLE001
             last_err = e
-    try:  # diagnostics: shows how the index is named on TSETMC
-        print("oxtapus search:", ox.tsetmc.instrument_search("شاخص کل"))
+            time.sleep(3 * (attempt + 1))
+    if live is None:
+        if cache is None:
+            raise RuntimeError(f"TSETMC live fetch failed: {last_err}")
+        print(f"[data] WARNING live fetch failed -> cache only ({last_err})")
+        return cache
+    df = pd.concat([cache, live]) if cache is not None else live
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        df.to_csv(CACHE_FILE, index_label="Date")
+        print(f"[data] cache updated: {CACHE_FILE} ({len(df)} rows)")
     except Exception as e:  # noqa: BLE001
-        print("oxtapus search failed:", e)
-    raise RuntimeError(f"oxtapus index failed: {last_err}")
+        print(f"[data] cache not written: {e}")
+    return df
 
 
 def fetch_tgju_slug(slug, page=2000):
@@ -172,20 +201,20 @@ def fetch_algotik_fallback(slug):
     return out.dropna(subset=["Close"])[["Open", "High", "Low", "Close"]]
 
 
-SOURCES = (("oxtapus", fetch_oxtapus_index),
+SOURCES = (("tsetmc", fetch_tsetmc_index),
            ("tgju-api", fetch_tgju_slug),
            ("algotik", fetch_algotik_fallback))
 
 
 def fetch_index():
     slugs = [TGJU_SLUG] if TGJU_SLUG else SLUG_CANDIDATES
-    cands, errors, ox_done = [], [], False
+    cands, errors, ts_done = [], [], False
     for slug in slugs:
         for name, fn in SOURCES:
-            if name == "oxtapus":          # slug-independent: run only once
-                if ox_done:
+            if name == "tsetmc":           # slug-independent: run only once
+                if ts_done:
                     continue
-                ox_done = True
+                ts_done = True
             try:
                 df = fn(slug)
                 if len(df) >= MIN_DAILY_ROWS:
