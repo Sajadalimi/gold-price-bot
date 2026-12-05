@@ -98,7 +98,7 @@ def chart(s, path="gold_lease.png"):
     return path
 
 def send(path):
-    tok, chat = os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"]
+    tok, chat = os.environ["BOT_TOKEN"], os.environ["CHAT_ID"]
     with open(path, "rb") as f:
         r = requests.post(f"https://api.telegram.org/bot{tok}/sendPhoto",
                           data={"chat_id": chat}, files={"photo": f}, timeout=60)
