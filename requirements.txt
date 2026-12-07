@@ -74,3 +74,4 @@ matplotlib
 requests
 arabic-reshaper
 python-bidi
+arch
