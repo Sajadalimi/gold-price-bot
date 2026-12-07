@@ -152,6 +152,31 @@ def brand(fig):
         fig.text(0.02, 0.965, "SA", color="#0b1220", fontsize=13, fontweight="bold", ha="left", va="top",
                  bbox=dict(boxstyle="round,pad=.35", fc="#d4af37", ec="none"))
 
+def fa(t):
+    """Persian text: matplotlib >= 3.11 lays out RTL/joining itself; older versions need reshaper + bidi."""
+    try:
+        if tuple(int(x) for x in matplotlib.__version__.split(".")[:2]) >= (3, 11): return t
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+        return get_display(arabic_reshaper.reshape(t))
+    except Exception:
+        return t
+
+REG_FA = {"VOL RICH": "نوسان گران", "VOL CHEAP": "نوسان ارزان", "NEUTRAL": "خنثی (بدون لبه)",
+          "HIGH-VOL REGIME": "رژیم نوسان بالا", "LOW-VOL REGIME": "رژیم نوسان پایین", "NORMAL": "عادی"}
+
+def outlook(d, px, vfc, rv_pct, tag, size, sd5, unit):
+    """3 short lines: status / suggested position / likely direction. Direction = trend context + 68% 5d range, NOT a forecast."""
+    c = d["Close"]; ma50 = c.rolling(50).mean().iloc[-1]; r20 = c.iloc[-1]/c.iloc[-21]-1
+    if px > ma50 and r20 > 0: tr = "صعودی"
+    elif px < ma50 and r20 < 0: tr = "نزولی"
+    else: tr = "خنثی / رنج"
+    lo, hi = px - sd5, px + sd5
+    st = f"وضعیت: {REG_FA.get(tag, tag)} | نوسان پیش‌بینی ۲۱ روزه {vfc*100:.0f}٪ | RV20 در صدک {rv_pct:.0f}"
+    ps = f"پوزیشن: حجم {size:.2f} برابر هدف‌نوسان | حد ضرر ۲σ ({2*sd5:,.0f} {unit})"
+    dr = f"جهت: روند {tr} (قیمت نسبت به MA50، ۲۰ روز {r20*100:+.1f}٪) | بازه ۵ روزه ۶۸٪: {lo:,.0f} تا {hi:,.0f}"
+    return [st, ps, dr]
+
 def render(key, a, d, td):
     vy = yang_zhang(d, 20, td); vfc, vnow, vlr = forecast_vol(d, td); cn = cone(d, td)
     prem = premium_stats(d, td); rv_pct = cn.loc[cn.n == 20, "pct"].iloc[0]
@@ -159,8 +184,8 @@ def render(key, a, d, td):
     size = position_size(vfc, scale)
     px = float(d["Close"].iloc[-1]); sd1 = px*vfc*np.sqrt(1/td); sd5 = px*vfc*np.sqrt(5/td); sd21 = px*vfc*np.sqrt(21/td)
 
-    fig = plt.figure(figsize=(10, 12.5), facecolor=BG)
-    gs = GridSpec(4, 2, figure=fig, height_ratios=[.55, 2.2, 2, 2], hspace=.42, wspace=.22, left=.07, right=.97, top=.9, bottom=.05)
+    fig = plt.figure(figsize=(10, 13.6), facecolor=BG)
+    gs = GridSpec(5, 2, figure=fig, height_ratios=[.55, 2.2, 2, 2, .62], hspace=.42, wspace=.22, left=.07, right=.97, top=.91, bottom=.04)
     brand(fig)
     fig.text(0.5, 0.965, f"{a['name']}  |  Volatility Dashboard", color=FG, fontsize=15, ha="center", va="top")
     fig.text(0.5, 0.935, f"{d.index[-1]:%Y-%m-%d}   Last {px:,.2f} {a['unit']}", color="#9aa5b1", fontsize=9, ha="center", va="top")
@@ -218,6 +243,10 @@ def render(key, a, d, td):
     for t, c, s in lines:
         for w in (textwrap.wrap(t, 38) or [""]):
             ax.text(0, y, w, color=c, fontsize=s, transform=ax.transAxes, va="top"); y -= .09
+    ax = fig.add_subplot(gs[4, :]); ax.axis("off")
+    ax.add_patch(plt.Rectangle((0, 0), 1, 1, transform=ax.transAxes, fc="#111b2e", ec="#d4af37", lw=.8))
+    for i, ln in enumerate(outlook(d, px, vfc, rv_pct, tag, size, sd5, a["unit"])):
+        ax.text(.985, .80 - i*.30, fa(ln), color=FG, fontsize=10, ha="right", va="center", transform=ax.transAxes)
     fig.text(0.5, 0.012, f"{BRAND}  |  Method: Sinclair, Volatility Trading  |  Not investment advice", color="#5b6b82", fontsize=7, ha="center")
     os.makedirs(OUT, exist_ok=True); path = os.path.join(OUT, f"{key}_{d.index[-1]:%Y%m%d}.png")
     fig.savefig(path, dpi=170, facecolor=BG); plt.close(fig); return path, dict(tag=tag, vfc=vfc, size=size)
