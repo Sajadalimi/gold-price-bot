@@ -12,7 +12,7 @@ Book -> code mapping
 Env: BOT_TOKEN, CHAT_ID. Optional: logo at assets/logo.png
 Usage: python vol_agent.py [--demo] [--no-send]
 """
-import os, sys, argparse, warnings
+import os, sys, argparse, warnings, traceback
 import numpy as np, pandas as pd
 import matplotlib
 matplotlib.use("Agg")
@@ -44,13 +44,14 @@ def load_yf(px, iv):
     if iv:
         v = yf.download(iv, period="5y", progress=False)
         v.columns = [c[0] if isinstance(c, tuple) else c for c in v.columns]
-        d["IV"] = v["Close"] / 100.0
+        d["IV"] = (v["Close"] / 100.0).reindex(d.index).ffill()     # align dates, no trailing NaN
+        if d["IV"].notna().sum() < 300: d = d.drop(columns="IV")
     return d.dropna(subset=["Close"])
 
 def load_oxtapus(symbol, start="2023-01-01"):
     """Daily OHLC of the Ayar gold fund (18k gold proxy) from TSETMC via oxtapus (github.com/yghaderi/oxtapus)."""
     from oxtapus import tsetmc
-    f = tsetmc.daily_prices([symbol], start).to_pandas()
+    f = pd.DataFrame(tsetmc.daily_prices([symbol], start).to_dict(as_series=False))   # no pyarrow needed
     f = f[(f["close_price"] > 0) & (f["open_price"] > 0)]
     f = f.rename(columns={"open_price": "Open", "high_price": "High", "low_price": "Low", "close_price": "Close"})
     f.index = pd.to_datetime(f["trading_date"])
@@ -108,7 +109,8 @@ def cone(d, td=TD, lookback=2*TD):
 
 # ------------------------------------------------------------------ Ch.5/11 variance premium
 def premium_stats(d, td=TD):
-    if "IV" not in d: return None
+    if "IV" not in d or d["IV"].dropna().empty: return None
+    d = d.assign(IV=d["IV"].ffill())
     rv_fwd = yang_zhang(d, HORIZON, td).shift(-HORIZON)           # realized over the NEXT 21d
     prem = (d["IV"] - rv_fwd).dropna()
     ivp = (d["IV"].iloc[-2*TD:] < d["IV"].iloc[-1]).mean()*100
@@ -221,16 +223,21 @@ def render(key, a, d, td):
     fig.savefig(path, dpi=170, facecolor=BG); plt.close(fig); return path, dict(tag=tag, vfc=vfc, size=size)
 
 # ------------------------------------------------------------------ telegram (image only, no caption)
-def send(path):
-    import requests
+def send(path, tries=4):
+    import requests, time
     tok, chat = os.environ["BOT_TOKEN"], os.environ["CHAT_ID"]
-    with open(path, "rb") as f:
-        r = requests.post(f"https://api.telegram.org/bot{tok}/sendPhoto", data={"chat_id": chat}, files={"photo": f}, timeout=60)
-    r.raise_for_status()
+    for k in range(tries):
+        try:
+            with open(path, "rb") as f:
+                r = requests.post(f"https://api.telegram.org/bot{tok}/sendPhoto", data={"chat_id": chat}, files={"photo": f}, timeout=90)
+            r.raise_for_status(); return
+        except Exception as e:                      # transient resets happen on shared runners
+            if k == tries-1: raise
+            print(f"[retry] telegram send {k+1}/{tries}: {e}", file=sys.stderr); time.sleep(5*(k+1))
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--demo", action="store_true"); ap.add_argument("--no-send", action="store_true")
-    ap.add_argument("--only", nargs="*"); args = ap.parse_args()
+    ap.add_argument("--only", nargs="*"); args = ap.parse_args(); failed = []
     for i, (key, a) in enumerate(ASSETS.items()):
         if args.only and key not in args.only: continue
         try:
@@ -239,14 +246,15 @@ def main():
                 try: d = load_oxtapus(a["oxtapus"])
                 except Exception as e:
                     print(f"[warn] {key}: oxtapus failed ({e}); trying CSV", file=sys.stderr)
-                    if not os.path.exists(a["csv"]): continue
+                    if not os.path.exists(a["csv"]): raise RuntimeError(f"oxtapus failed and {a['csv']} missing") from e
                     d = load_csv(a["csv"])
             else: d = load_yf(a["px"], a.get("iv"))
-            if len(d) < 300: print(f"[skip] {key}: not enough data"); continue
+            if len(d) < 300: failed.append(key); print(f"[error] {key}: not enough data ({len(d)} rows)", file=sys.stderr); continue
             path, info = render(key, a, d, a.get("td", TD)); print(key, info, path)
             if not args.no_send and not args.demo: send(path)
         except Exception as e:
-            print(f"[error] {key}: {e}", file=sys.stderr)
+            failed.append(key); print(f"[error] {key}: {e}", file=sys.stderr); traceback.print_exc()
+    if failed: sys.exit(f"FAILED assets: {failed}")
 
 if __name__ == "__main__":
     main()
