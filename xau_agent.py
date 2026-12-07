@@ -3,6 +3,7 @@ SA Invest - XAUUSD Risk Agent  (only the models that carry information)
   1) GARCH(1,1)        : conditional volatility, persistence, next-day vol
   2) Rolling 63d       : annualized volatility vs return
   3) Tail risk         : historical VaR/ES 95% + today's GARCH-based VaR
+  4) Options view      : implied vol (GVZ) vs our 30-day GARCH forecast
 (ARIMA dropped: no edge vs zero-return baseline.)
 Output: one dashboard image + short caption -> Telegram.
 Env: BOT_TOKEN, CHAT_ID | optional logo.png next to the script
@@ -43,14 +44,41 @@ def model_garch(ret):
     res = arch_model(ret, mean="Constant", vol="GARCH", p=1, q=1, dist="t").fit(disp="off")
     p = res.params
     cv = res.conditional_volatility * np.sqrt(252)
-    nxt_d = float(np.sqrt(res.forecast(horizon=1).variance.iloc[-1, 0]))
+    fv = res.forecast(horizon=21).variance.iloc[-1].values       # next 21 trading days
+    nxt_d = float(np.sqrt(fv[0]))
+    vol30 = float(np.sqrt(fv.mean()) * np.sqrt(252))
     z = res.std_resid.dropna()
     q = np.percentile(z, 5)
     nxt_a = nxt_d * np.sqrt(252)
-    return dict(pers=float(p["alpha[1]"] + p["beta[1]"]), cv=cv, next_vol=nxt_a,
+    return dict(pers=float(p["alpha[1]"] + p["beta[1]"]), cv=cv, next_vol=nxt_a, vol30=vol30,
                 var_garch=float(-nxt_d * q), es_garch=float(-nxt_d * z[z <= q].mean()),
                 med_vol=float(cv.median()), pct=float((cv.iloc[-1] >= cv).mean() * 100),
                 scale=float(np.clip(cv.median() / nxt_a, 0.4, 1.0)))
+
+
+def load_gvz(demo, cv):
+    """CBOE Gold Volatility Index = 30-day implied vol of GLD options (annualized %)."""
+    if demo:
+        rng = np.random.default_rng(3)
+        return (cv.shift(1) * np.exp(rng.normal(0.08, 0.08, len(cv)))).dropna()
+    try:
+        import yfinance as yf
+        g = yf.download("^GVZ", period=f"{YEARS}y", interval="1d", progress=False)["Close"]
+        if isinstance(g, pd.DataFrame):
+            g = g.iloc[:, 0]
+        return g.dropna()
+    except Exception:
+        return None
+
+
+def model_options(G, gvz):
+    """IV/RV ratio. Implied vol normally trades above forecast (variance risk premium),
+    so the bands are asymmetric: >1.20 rich, <0.90 cheap."""
+    if gvz is None or len(gvz) < 100:
+        return None
+    iv = float(gvz.iloc[-1]); ratio = iv / G["vol30"]
+    state = "sell" if ratio > 1.20 else "buy" if ratio < 0.90 else "fair"
+    return dict(gvz=gvz, iv=iv, ratio=ratio, state=state, pct=float((iv >= gvz).mean() * 100))
 
 
 def model_rolling(ret):
@@ -87,7 +115,7 @@ def brand(fig):
              color=GREY, fontsize=9, ha="center")
 
 
-def draw(ret, G, R, T):
+def draw(ret, G, R, T, O):
     fig = plt.figure(figsize=(14, 10), facecolor=BG); brand(fig)
     gs = fig.add_gridspec(2, 2, left=.06, right=.97, top=.86, bottom=.07, hspace=.35, wspace=.18)
 
@@ -95,8 +123,13 @@ def draw(ret, G, R, T):
     ax.plot(G["cv"].index, G["cv"], color=GOLD, lw=1.2)
     ax.fill_between(G["cv"].index, G["cv"], color=GOLD, alpha=.15)
     ax.axhline(G["cv"].median(), color=GREY, ls=":", lw=1)
+    if O:
+        ax.plot(O["gvz"].index, O["gvz"], color="white", lw=1, alpha=.8, ls="--", label="GVZ (implied)")
+        ax.plot([], [], color=GOLD, lw=1.2, label="GARCH (model)")
+        ax.legend(facecolor=PANEL, edgecolor=GRID, labelcolor="white", fontsize=9, loc="upper right")
     ax.set_ylabel("Annualized vol (%)", color=GREY)
-    ax.text(.01, .9, f"Next-day forecast {G['next_vol']:.1f}%   |   Now above {G['pct']:.0f}% of history",
+    iv_txt = f"   |   GVZ {O['iv']:.1f}% vs GARCH-30d {G['vol30']:.1f}%  (x{O['ratio']:.2f})" if O else ""
+    ax.text(.01, .9, f"Next-day forecast {G['next_vol']:.1f}%   |   Now above {G['pct']:.0f}% of history{iv_txt}",
             transform=ax.transAxes, color="white", fontsize=10.5)
 
     ax = fig.add_subplot(gs[1, 0]); style(ax, f"2 | Risk vs Return  -  {WIN}d Rolling (annualized)")
@@ -122,15 +155,23 @@ def draw(ret, G, R, T):
     fig.savefig(OUT, dpi=170, facecolor=BG); plt.close(fig)
 
 
-def caption(G, R, T):
+def caption(G, R, T, O):
     p = G["pct"]
     level = "بالا" if p > 80 else "کمی بالا" if p > 60 else "پایین" if p < 30 else "متوسط"
+    opt = ""
+    if O:
+        msg = {"sell": "آپشن گران است: فروش نوسان با ساختار ریسک‌محدود (مثل آیرون کاندور)",
+               "buy": "آپشن ارزان است: خرید نوسان (استرادل یا استرنگل)",
+               "fair": "آپشن منصفانه قیمت‌گذاری شده؛ معامله‌ی نوسانی ندارد"}[O["state"]]
+        opt = (f"نوسان ضمنی (GVZ): {O['iv']:.0f}٪ در برابر پیش‌بینی ۳۰ روزه‌ی مدل {G['vol30']:.0f}٪ (نسبت {O['ratio']:.2f})\n"
+               f"{msg}\n")
     return (
         f"سطح نوسان امروز: {level} ({G['next_vol']:.0f}٪ سالانه؛ میانه ۱۰ ساله {G['med_vol']:.0f}٪)\n"
         f"زیان روزانه: در ۹۵٪ روزها زیان از {G['var_garch']:.2f}٪ بیشتر نمی‌شود؛ "
         f"اگر بشود، میانگین زیان حدود {G['es_garch']:.2f}٪ است.\n"
         f"اندازه پوزیشن پیشنهادی: {G['scale'] * 100:.0f}٪ حالت عادی (هدف‌گذاری نوسان)\n"
         f"بازده ۳ ماهه: {R['q']:+.1f}٪\n"
+        f"{opt}"
         f"#XAUUSD #SA_Invest"
     )
 
@@ -148,7 +189,8 @@ def main():
     demo = "--demo" in sys.argv
     ret = np.log(load_prices(demo)).diff().dropna() * 100
     G, R, T = model_garch(ret), model_rolling(ret), model_tail(ret)
-    draw(ret, G, R, T); cap = caption(G, R, T); print(cap)
+    O = model_options(G, load_gvz(demo, G["cv"]))
+    draw(ret, G, R, T, O); cap = caption(G, R, T, O); print(cap)
     if not demo: send(OUT, cap)
 
 
