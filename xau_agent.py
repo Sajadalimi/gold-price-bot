@@ -3,6 +3,7 @@ SA Invest - XAUUSD Risk Agent  (only the models that carry information)
   1) GARCH(1,1)        : conditional volatility, persistence, next-day vol
   2) Rolling 63d       : annualized volatility vs return
   3) Tail risk         : historical VaR/ES 95% + today's GARCH-based VaR
+(ARIMA dropped: no edge vs zero-return baseline.)
 Output: one dashboard image + short caption -> Telegram.
 Env: BOT_TOKEN, CHAT_ID | optional logo.png next to the script
 Run: python xau_agent.py  |  python xau_agent.py --demo (no Telegram)
@@ -44,9 +45,12 @@ def model_garch(ret):
     cv = res.conditional_volatility * np.sqrt(252)
     nxt_d = float(np.sqrt(res.forecast(horizon=1).variance.iloc[-1, 0]))
     z = res.std_resid.dropna()
-    return dict(pers=float(p["alpha[1]"] + p["beta[1]"]), cv=cv, next_vol=nxt_d * np.sqrt(252),
-                var_garch=float(-nxt_d * np.percentile(z, 5)),
-                pct=float((cv.iloc[-1] >= cv).mean() * 100))
+    q = np.percentile(z, 5)
+    nxt_a = nxt_d * np.sqrt(252)
+    return dict(pers=float(p["alpha[1]"] + p["beta[1]"]), cv=cv, next_vol=nxt_a,
+                var_garch=float(-nxt_d * q), es_garch=float(-nxt_d * z[z <= q].mean()),
+                med_vol=float(cv.median()), pct=float((cv.iloc[-1] >= cv).mean() * 100),
+                scale=float(np.clip(cv.median() / nxt_a, 0.4, 1.0)))
 
 
 def model_rolling(ret):
@@ -109,7 +113,7 @@ def draw(ret, G, R, T):
     xs = np.linspace(*lim, 300)
     ax.plot(xs, stats.norm.pdf(xs, ret.mean(), ret.std()), color=GOLD, lw=1.6, label="Normal")
     ax.axvline(-T["var"], color=RED, lw=1.8, ls="--", label=f"Hist. VaR  {T['var']:.2f}%")
-    ax.axvline(-T["es"], color="#FF8A5B", lw=1.8, ls="--", label=f"ES  {T['es']:.2f}%")
+    ax.axvline(-T["es"], color="#FF8A5B", lw=1.8, ls="--", label=f"Hist. ES  {T['es']:.2f}%")
     ax.axvline(-G["var_garch"], color="white", lw=1.4, ls=":", label=f"GARCH VaR today  {G['var_garch']:.2f}%")
     ax.legend(facecolor=PANEL, edgecolor=GRID, labelcolor="white", fontsize=9, loc="center left")
     ax.set_xlabel("Daily return (%)", color=GREY)
@@ -119,10 +123,16 @@ def draw(ret, G, R, T):
 
 
 def caption(G, R, T):
-    regime = "بالا" if G["pct"] > 66 else "پایین" if G["pct"] < 33 else "متوسط"
-    return (f"نوسان شرطی طلا {regime} است (پیش‌بینی فردا {G['next_vol']:.1f}٪ سالانه) و ماندگاری {G['pers']:.3f} یعنی شوک‌ها دیر محو می‌شوند.\n"
-            f"روند فصلی {R['q']:+.1f}٪؛ حداکثر زیان روزانه با ۹۵٪ اطمینان حدود {G['var_garch']:.2f}٪ و در روزهای بحرانی تا {T['es']:.2f}٪.\n"
-            f"دنباله توزیع پهن است؛ حجم پوزیشن را با نوسان روز تنظیم کنید.\n#XAUUSD #SA_Invest")
+    p = G["pct"]
+    level = "بالا" if p > 80 else "کمی بالا" if p > 60 else "پایین" if p < 30 else "متوسط"
+    return (
+        f"سطح نوسان امروز: {level} ({G['next_vol']:.0f}٪ سالانه؛ میانه ۱۰ ساله {G['med_vol']:.0f}٪)\n"
+        f"زیان روزانه: در ۹۵٪ روزها زیان از {G['var_garch']:.2f}٪ بیشتر نمی‌شود؛ "
+        f"اگر بشود، میانگین زیان حدود {G['es_garch']:.2f}٪ است.\n"
+        f"اندازه پوزیشن پیشنهادی: {G['scale'] * 100:.0f}٪ حالت عادی (هدف‌گذاری نوسان)\n"
+        f"بازده ۳ ماهه: {R['q']:+.1f}٪\n"
+        f"#XAUUSD #SA_Invest"
+    )
 
 
 def send(path, cap):
