@@ -13,8 +13,8 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python xau_vb_chan_agent.py
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
