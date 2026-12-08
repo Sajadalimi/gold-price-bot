@@ -32,7 +32,7 @@ warnings.filterwarnings("ignore")
 # choices the books leave open (kept simple on purpose: VB warns against fitting).
 # ----------------------------------------------------------------------------
 CFG = dict(
-    gold="XAUUSD=X",                               # spot gold (no futures-roll jumps, VB 5.2 roll warning)
+    gold="XAUUSD",                                 # spot gold via Stooq (Yahoo dropped XAUUSD=X)
     gold_fallback="GC=F",                          # used only if spot history is too short
     factors={"USD": "DX-Y.NYB", "Miners": "GDX", "Infl": "TIP"},  # VB 7.5 analog: FX, producers' equity, inflation
     gvz="^GVZ",                                    # CBOE gold implied vol index
@@ -73,17 +73,30 @@ def load_data(synthetic=False):
         r = np.log(pd.Series(gold)).diff().abs().ewm(alpha=.06).mean() * np.sqrt(252) * 1.25
         gvz = (r.bfill() * 100).values
         return pd.DataFrame({"gold": gold, "USD": usd, "Miners": gdx, "Infl": tip, "gvz": gvz}, index=idx)
+    import io
     import yfinance as yf
-    tick = [CFG["gold"], CFG["gvz"]] + list(CFG["factors"].values())
+    tick = [CFG["gvz"]] + list(CFG["factors"].values())
     raw = yf.download(tick, start=CFG["start"], auto_adjust=True, progress=False)["Close"]
-    g = raw[CFG["gold"]].dropna() if CFG["gold"] in raw else pd.Series(dtype=float)
-    if len(g) < 1500:
-        print("WARNING: spot gold history short -> using", CFG["gold_fallback"], "(roll jumps possible)")
+
+    g, src = None, None
+    try:   # spot gold from Stooq (no futures-roll jumps; VB 5.2 roll warning)
+        r = requests.get("https://stooq.com/q/d/l/?s=xauusd&i=d", timeout=30)
+        d = pd.read_csv(io.StringIO(r.text), parse_dates=["Date"], index_col="Date")
+        c = d["Close"].dropna()
+        c = c[c.index >= CFG["start"]]
+        if len(c) > 1500 and c.index[-1] >= pd.Timestamp.today() - pd.Timedelta(days=7):
+            g, src = c, "Stooq XAUUSD spot"
+    except Exception:
+        pass
+    if g is None:
         r2 = yf.download(CFG["gold_fallback"], start=CFG["start"], auto_adjust=True, progress=False)["Close"]
         g = (r2.iloc[:, 0] if isinstance(r2, pd.DataFrame) else r2).dropna()
+        src = "Yahoo GC=F (continuous futures, small roll jumps possible)"
+    print("gold source:", src)
     raw = raw.copy()
-    raw[CFG["gold"]] = g
-    df = pd.DataFrame({"gold": raw[CFG["gold"]], "gvz": raw[CFG["gvz"]],
+    raw.index = pd.to_datetime(raw.index).tz_localize(None)
+    g.index = pd.to_datetime(g.index).tz_localize(None)
+    df = pd.DataFrame({"gold": g.reindex(raw.index.union(g.index)), "gvz": raw[CFG["gvz"]],
                        **{k: raw[v] for k, v in CFG["factors"].items()}})
     df = df.dropna(subset=["gold"]).ffill().dropna()
     return df
