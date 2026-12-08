@@ -461,7 +461,8 @@ def summary_card(df, A, out):
 
 
 def send_telegram(paths):
-    tok, chat = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
+    tok = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
+    chat = os.getenv("CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID")
     if not tok or not chat:
         print("Telegram secrets missing; images saved only."); return
     for p in paths:  # images only, no caption
