@@ -5,9 +5,8 @@ File: portfolio_optimizer_agent.py   (workflow: .github/workflows/portfolio_opti
 
 What changed in v2
 ------------------
- 1) NO weight limits: every asset (including the 4x leveraged ones) can take 0..100%.
-    Only long-only + fully-invested remain.  Leverage is still simulated path-by-path
-    (financing, fees, margin-call liquidation) so concentration risk shows up in VaR/CVaR.
+ 1) NO weight limits: every asset can take 0..100% (long-only, fully invested).
+    Assets (4): TEPIX, Gold 18k, USD, fixed-income fund.  Leveraged positions were removed.
  2) Exponential-growth aware valuation (inflation / liquidity growth):
         exp   : ln P = a + b t         (constant exponential growth, full history)
         bic   : ln P = poly(t), degree 1..3 chosen by BIC   (growth rate may change over time)
@@ -31,7 +30,7 @@ What changed in v2
 Data sources (first with enough history wins): TGJU direct / algotik_tse / oxtapus / Navasan.
 Offline test:  python portfolio_optimizer_agent.py --demo     (synthetic data, no Telegram)
 
-NOTE: FI_MONTHLY and all leverage parameters are USER ASSUMPTIONS, not market data.
+NOTE: FI_MONTHLY is a USER ASSUMPTION, not market data.
 """
 
 import os
@@ -95,23 +94,14 @@ LOGO_PATH = os.getenv("LOGO_PATH", "assets/sainvest_logo.png")
 FI_MONTHLY = 0.03            # fixed-income fund (assumption)
 FI_VOL = 0.002
 
-# ---- leveraged positions (futures-style margin account) ----
-LEVERAGE = 4.0
-LEV_FINANCING_MONTHLY = FI_MONTHLY
-LEV_FEE_NOTIONAL = 0.002
-MAINT_RATIO = 0.10
-LIQ_FEE_NOTIONAL = 0.01
-
-ASSETS = ["TEPIX", "Gold18", "USD", "FixedIncome", "TEPIX_4x", "Gold18_4x"]
+ASSETS = ["TEPIX", "Gold18", "USD", "FixedIncome"]
 ASSET_EN = {"TEPIX": "TEPIX (Stock Index)", "Gold18": "Gold 18k (gram)", "USD": "USD (Free Market)",
-            "FixedIncome": "Fixed-Income Fund", "TEPIX_4x": "TEPIX x4 Leveraged", "Gold18_4x": "Gold 18k x4 Leveraged"}
-COLORS = {"TEPIX": "#38B6FF", "Gold18": "#F5C242", "USD": "#34D399", "FixedIncome": "#A78BFA",
-          "TEPIX_4x": "#0EA5E9", "Gold18_4x": "#F97316"}
+            "FixedIncome": "Fixed-Income Fund"}
+COLORS = {"TEPIX": "#38B6FF", "Gold18": "#F5C242", "USD": "#34D399", "FixedIncome": "#A78BFA"}
 N = len(ASSETS)
 IDX = {a: i for i, a in enumerate(ASSETS)}
-LEV_IDX = [IDX["TEPIX_4x"], IDX["Gold18_4x"]]
 MARKET = ["TEPIX", "Gold18", "USD"]
-# NO per-asset caps, NO cap on total leveraged weight (long-only, fully invested)
+# NO per-asset caps (long-only, fully invested)
 CAPS = np.ones(N)
 
 # ---- data-source candidates ----
@@ -700,7 +690,7 @@ def relative_value(px):
 
 
 # ============================================================
-# C. SCENARIO ENGINE (FHS + block bootstrap, path-aware leverage)
+# C. SCENARIO ENGINE (FHS + block bootstrap)
 # ============================================================
 def ewma_sigma(r, lam=0.94):
     v = np.empty(len(r))
@@ -708,25 +698,6 @@ def ewma_sigma(r, lam=0.94):
     for i in range(1, len(r)):
         v[i] = lam * v[i - 1] + (1 - lam) * r[i - 1] ** 2
     return np.sqrt(v)
-
-
-def leveraged_return(cum_log, L=LEVERAGE):
-    """cum_log: (S,H) cumulative log-returns of the underlying.
-    Equity per 1 unit of capital; position notional = L.  Liquidated when equity/notional <= MAINT_RATIO."""
-    S, T = cum_log.shape
-    ratio = np.exp(cum_log)
-    steps = np.arange(1, T + 1) / T
-    fin = (L - 1) * LEV_FINANCING_MONTHLY * steps[None, :]
-    equity = 1 + L * (ratio - 1) - fin - LEV_FEE_NOTIONAL * L
-    notional = L * ratio
-    liq = equity / notional <= MAINT_RATIO
-    hit = liq.any(axis=1)
-    first = np.argmax(liq, axis=1)
-    rows = np.arange(S)
-    eq_liq = equity[rows, first] - LIQ_FEE_NOTIONAL * notional[rows, first]
-    final = np.where(hit, np.maximum(eq_liq, 0.0) - 1.0, equity[:, -1] - 1.0)
-    final = np.maximum(final, -1.0)
-    return final, hit
 
 
 def simulate(px, mu_log, mu_sd):
@@ -749,20 +720,16 @@ def simulate(px, mu_log, mu_sd):
     spot = np.exp(cum[:, -1, :]) - 1
 
     fi = FI_MONTHLY + FI_VOL * rng.standard_normal(N_SIMS)
-    lev_t, hit_t = leveraged_return(cum[:, :, 0])
-    lev_g, hit_g = leveraged_return(cum[:, :, 1])
-    out = np.column_stack([spot[:, 0], spot[:, 1], spot[:, 2], fi, lev_t, lev_g])
-    return out, sigma_now, {"TEPIX_4x": float(hit_t.mean()), "Gold18_4x": float(hit_g.mean())}
+    out = np.column_stack([spot[:, 0], spot[:, 1], spot[:, 2], fi])
+    return out, sigma_now, {}
 
 
 # ============================================================
-# D. ALLOCATION MODELS  (long-only, fully invested, NO per-asset / leverage caps)
+# D. ALLOCATION MODELS  (long-only, fully invested, NO per-asset caps)
 # ============================================================
 BOUNDS = [(0.0, 1.0)] * N
 CONS = ({"type": "eq", "fun": lambda w: np.sum(w) - 1},)
-nonlev = np.array([i for i in range(N) if i not in LEV_IDX])
-W0 = np.zeros(N)
-W0[nonlev] = 1.0 / len(nonlev)
+W0 = np.full(N, 1.0 / N)
 
 
 def project(w):
@@ -908,16 +875,13 @@ def mv_skew(sims, rf, lam_sk=0.5, S=6000, seed=25):
 
 def valuation_tilt(vals, mv, sims, rf):
     """Tilt toward assets that are CHEAP on the composite valuation score (trend Z + 200d-MA Z) and whose
-    model consensus is positive (risk-scaled).  Leveraged twins get a small share only when clearly cheap
-    (score < -1) with a positive consensus.  Fixed income takes the residual."""
+    model consensus is positive (risk-scaled).  Fixed income takes the residual."""
     sd = sims.std(0) + 1e-9
     raw = np.zeros(N)
-    for a, la in (("TEPIX", "TEPIX_4x"), ("Gold18", "Gold18_4x"), ("USD", None)):
+    for a in MARKET:
         cheap = max(-vals[a]["score"], 0.0)
         tilt = cheap * (1.0 + max(mv[a]["mu"], 0.0) / max(mv[a]["sigma_H"], 1e-6))
         raw[IDX[a]] = tilt / sd[IDX[a]]
-        if la and mv[a]["mu"] > 0 and vals[a]["score"] < -1:
-            raw[IDX[la]] = 0.3 * tilt / sd[IDX[la]]
     tot = raw.sum()
     if tot <= 1e-12:
         out = np.zeros(N)
@@ -1040,7 +1004,7 @@ def chart_portfolio(w, fs, mu_assets, liq, path):
 
     axc = fig.add_axes([0.50, 0.40, 0.47, 0.48])
     axc.axis("off")
-    cw, ch, gx, gy = 0.485, 0.46, 0.03, 0.08
+    cw, ch, gx, gy = 0.47, 0.46, 0.03, 0.08
     card(axc, 0.0, ch + gy, cw, ch, "EXPECTED RETURN (1M)", pct(fs["mean"]), GREEN if fs["mean"] >= 0 else RED,
          sub=f"vs fixed income {pct(FI_MONTHLY, 0)}")
     card(axc, cw + gx, ch + gy, cw, ch, "MEDIAN OUTCOME (1M)", pct(fs["q50"]), ACCENT, sub="50th percentile")
@@ -1055,11 +1019,10 @@ def chart_portfolio(w, fs, mu_assets, liq, path):
     for a, x in keep:
         c = x * mu_assets[IDX[a]]
         tot += c
-        lq = f"{liq[a] * 100:.1f}%" if a in liq else "-"
-        rows.append([ASSET_EN[a], f"{x * 100:.1f}%", pct(mu_assets[IDX[a]]), pct(c, 2), lq])
-    rows.append(["PORTFOLIO", "100%", pct(fs["mean"]), pct(fs["mean"], 2), ""])
-    tb = axt.table(cellText=rows, colLabels=["Asset", "Weight", "Expected 1M return", "Contribution", "Liquidation prob."],
-                   loc="center", cellLoc="center", colWidths=[0.30, 0.13, 0.20, 0.17, 0.17])
+        rows.append([ASSET_EN[a], f"{x * 100:.1f}%", pct(mu_assets[IDX[a]]), pct(c, 2)])
+    rows.append(["PORTFOLIO", "100%", pct(fs["mean"]), pct(fs["mean"], 2)])
+    tb = axt.table(cellText=rows, colLabels=["Asset", "Weight", "Expected 1M return", "Contribution"],
+                   loc="center", cellLoc="center", colWidths=[0.34, 0.18, 0.26, 0.22])
     tb.auto_set_font_size(False)
     tb.set_fontsize(10.5)
     tb.scale(1, 1.55)
@@ -1076,7 +1039,7 @@ def chart_portfolio(w, fs, mu_assets, liq, path):
             if r == len(rows):
                 cell.set_facecolor(PANEL)
                 cell.set_text_props(color=GREEN if fs["mean"] >= 0 else RED, fontweight="bold")
-    fig.text(0.5, 0.012, "Model-based statistical output, not investment advice. Fixed-income return and leverage terms are input assumptions.",
+    fig.text(0.5, 0.012, "Model-based statistical output, not investment advice. Fixed-income return is an input assumption.",
              ha="center", fontsize=8, color=MUTED)
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -1276,7 +1239,7 @@ def main():
     w_erc = erc(cov)
     conf = {}
     for a in ASSETS:
-        base = a.replace("_4x", "")
+        base = a
         conf[a] = 0.9 if a == "FixedIncome" else float(np.clip(0.15 + 0.65 * mv[base]["agree"], 0.2, 0.8))
     w_bl, mu_bl, pi_prior = black_litterman(sims, mu, conf, rel, w_erc, FI_MONTHLY)
 
