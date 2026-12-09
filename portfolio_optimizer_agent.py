@@ -1,51 +1,42 @@
 """
-SAINVEST_ | Regression-Driven Probabilistic Portfolio Optimizer (1-month horizon)
-=================================================================================
+SA Invest | Regression-Driven Probabilistic Portfolio Optimizer (1-month horizon)  -- v2
+=======================================================================================
 File: portfolio_optimizer_agent.py   (workflow: .github/workflows/portfolio_optimizer.yml)
 
-Assets (6)
-----------
-  1) شاخص کل بورس (TEPIX)
-  2) طلای ۱۸ عیار (هر گرم)
-  3) دلار آزاد
-  4) صندوق درآمد ثابت            -> assumption: FI_MONTHLY / month (tiny noise)
-  5) موقعیت اهرمی ×4 روی شاخص کل -> path-dependent simulation (financing, fees, liquidation)
-  6) موقعیت اهرمی ×4 روی طلا     -> path-dependent simulation (financing, fees, liquidation)
+What changed in v2
+------------------
+ 1) NO weight limits: every asset (including the 4x leveraged ones) can take 0..100%.
+    Only long-only + fully-invested remain.  Leverage is still simulated path-by-path
+    (financing, fees, margin-call liquidation) so concentration risk shows up in VaR/CVaR.
+ 2) Exponential-growth aware valuation (inflation / liquidity growth):
+        exp   : ln P = a + b t         (constant exponential growth, full history)
+        bic   : ln P = poly(t), degree 1..3 chosen by BIC   (growth rate may change over time)
+        roll  : ln P = a + b t on the last ROLL_TREND rows  (adapts to the current inflation regime)
+    Composite Z = mean of the three.  The analog (similar-Z) backtest now counts *independent
+    episodes* (n_eff) instead of raw overlapping days.
+ 3) Distance from the 200-day moving average = new valuation yardstick (distance %, Z of the
+    distance, percentile, 60-day rolling Z) AND a 6th return model ("ma200": mean-reversion of the
+    log-distance, AR(1)); it is calibrated walk-forward like the other 5 models.
+ 4) More allocation models (ensemble of 12): Resampled MSR, Black-Litterman, Mean-CVaR, Half-Kelly,
+    ERC, HRP, Max-Diversification, Min-Variance  +  Mean-Variance-Skew (downside-risk), Sortino-max,
+    Omega-max, Valuation-tilt (cheapness score).  Blend weights are fixed in ENSEMBLE.
+ 5) Telegram = IMAGES ONLY (no extra text):
+        1. pf_portfolio.png  - ONLY the recommended portfolio + expected return
+        2. pf_valuation.png  - trends (3 exponential specs) + 200-day-MA distance
+        3. pf_models.png     - multi-model forecasts, skill, regime, relative value
+        4. pf_frontier.png   - efficient frontier + weights by model
+    Every image carries the SA Invest logo + name (put your logo at assets/sainvest_logo.png or set
+    LOGO_PATH; otherwise a vector logo mark is drawn).
 
-Data sources (tried in this order, first one with enough history wins)
-----------------------------------------------------------------------
-  A) env override  TEPIX_SLUG / GOLD18_SLUG / USD_SLUG   (TGJU slug via algotik_tse)
-  B) algotik_tse   static slug candidates + AUTO-DISCOVERY from att.list_tgju_assets()
-  C) oxtapus       (TSETMC daily_prices) – symbol candidates / env OX_TEPIX_SYMBOLS, OX_GOLD18_SYMBOLS
-  D) Navasan API   (gold18 / usd only, if NAVASAN_API_KEY is set)
-Whichever source/slug is used is printed in the log.  If an asset can't be loaded the error
-lists the matching TGJU asset names so you can set the *_SLUG env var.
-
-Pipeline
---------
-  A. Regression layer (per market asset): degree-2 log-trend + residual sigma bands
-     -> Z-score, percentile, AR(1) half-life of the residual.
-  B. Expected 1M return: 5 models -> Regression+Analog, Kalman local-linear-trend (state space),
-     2-state Gaussian regime-switching HMM (Baum-Welch), vol-scaled time-series momentum, EWMA drift.
-     Walk-forward (expanding, out-of-sample) calibration gives every model a shrink factor and a
-     skill-based weight; cross-model dispersion becomes parameter uncertainty inside the simulation.
-     Relative value (asset/USD log-ratio regression) feeds Black-Litterman as relative views.
-  C. Scenario engine: Filtered Historical Simulation (EWMA vol) + joint block bootstrap
-     (keeps cross-asset correlation & vol clustering); PATHS are kept so leveraged positions
-     are simulated day by day (financing cost, fees, margin-call liquidation).
-  D. Allocation models (long-only, per-asset caps + a cap on total leveraged weight):
-        Resampled Efficient Frontier (Michaud) max-Sharpe, Mean-CVaR (Rockafellar-Uryasev LP),
-        Black-Litterman (risk-parity prior), Half-Kelly (growth-optimal), Equal Risk Contribution,
-        Hierarchical Risk Parity, Maximum Diversification, Minimum Variance
-     -> ensemble blend -> final 1-month weights.
-  E. Telegram: 4 images + short Persian summary (no channel handle, by standing rule).
+Data sources (first with enough history wins): TGJU direct / algotik_tse / oxtapus / Navasan.
+Offline test:  python portfolio_optimizer_agent.py --demo     (synthetic data, no Telegram)
 
 NOTE: FI_MONTHLY and all leverage parameters are USER ASSUMPTIONS, not market data.
-Set DRY_RUN=1 to print everything and skip Telegram.
 """
 
 import os
 import re
+import sys
 import math
 import warnings
 from datetime import datetime, timedelta
@@ -58,6 +49,9 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
+from matplotlib.patches import FancyBboxPatch
+from matplotlib.lines import Line2D
+from matplotlib.ticker import FuncFormatter, NullFormatter
 import scipy.optimize as sco
 import scipy.sparse as sp
 from scipy.cluster.hierarchy import linkage, leaves_list
@@ -77,7 +71,8 @@ warnings.filterwarnings("ignore")
 # ============================================================
 # CONFIG
 # ============================================================
-DRY_RUN = bool(os.getenv("DRY_RUN"))
+DEMO = "--demo" in sys.argv
+DRY_RUN = bool(os.getenv("DRY_RUN")) or DEMO
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 CHAT_ID = os.environ.get("CHAT_ID", "")
 if not DRY_RUN and (not BOT_TOKEN or not CHAT_ID):
@@ -90,29 +85,34 @@ H = 21                       # ~1 month of trading rows
 N_SIMS = int(os.getenv("N_SIMS", "20000"))
 BLOCK = 5
 SEED = 2026
+MA_WIN = 200                 # distance-from-moving-average window
+ROLL_TREND = int(os.getenv("ROLL_TREND_ROWS", "750"))   # rolling exponential-trend window (~3y)
+K_EFF = 6.0                  # shrink: weight of analog mean = n_eff / (n_eff + K_EFF)
 
-FI_MONTHLY = 0.03            # صندوق درآمد ثابت
+BRAND = "SA Invest"
+LOGO_PATH = os.getenv("LOGO_PATH", "assets/sainvest_logo.png")
+
+FI_MONTHLY = 0.03            # fixed-income fund (assumption)
 FI_VOL = 0.002
 
 # ---- leveraged positions (futures-style margin account) ----
 LEVERAGE = 4.0
-LEV_FINANCING_MONTHLY = FI_MONTHLY   # cost of the (L-1) borrowed notional per month (opportunity cost)
-LEV_FEE_NOTIONAL = 0.002             # round-trip fee as share of notional
-MAINT_RATIO = 0.10                   # liquidation when equity / notional <= 10%  (initial margin = 25%)
-LIQ_FEE_NOTIONAL = 0.01              # extra loss on forced liquidation (share of notional)
+LEV_FINANCING_MONTHLY = FI_MONTHLY
+LEV_FEE_NOTIONAL = 0.002
+MAINT_RATIO = 0.10
+LIQ_FEE_NOTIONAL = 0.01
 
 ASSETS = ["TEPIX", "Gold18", "USD", "FixedIncome", "TEPIX_4x", "Gold18_4x"]
-ASSETS_FA = {"TEPIX": "شاخص کل", "Gold18": "طلای ۱۸", "USD": "دلار", "FixedIncome": "درآمد ثابت",
-             "TEPIX_4x": "شاخص کل ×۴", "Gold18_4x": "طلا ×۴"}
+ASSET_EN = {"TEPIX": "TEPIX (Stock Index)", "Gold18": "Gold 18k (gram)", "USD": "USD (Free Market)",
+            "FixedIncome": "Fixed-Income Fund", "TEPIX_4x": "TEPIX x4 Leveraged", "Gold18_4x": "Gold 18k x4 Leveraged"}
 COLORS = {"TEPIX": "#38B6FF", "Gold18": "#F5C242", "USD": "#34D399", "FixedIncome": "#A78BFA",
           "TEPIX_4x": "#0EA5E9", "Gold18_4x": "#F97316"}
-MAX_W = {"TEPIX": 0.50, "Gold18": 0.60, "USD": 0.60, "FixedIncome": 0.80,
-         "TEPIX_4x": 0.25, "Gold18_4x": 0.25}
-LEV_GROUP_CAP = 0.30         # total weight allowed in leveraged positions
 N = len(ASSETS)
 IDX = {a: i for i, a in enumerate(ASSETS)}
 LEV_IDX = [IDX["TEPIX_4x"], IDX["Gold18_4x"]]
 MARKET = ["TEPIX", "Gold18", "USD"]
+# NO per-asset caps, NO cap on total leveraged weight (long-only, fully invested)
+CAPS = np.ones(N)
 
 # ---- data-source candidates ----
 STATIC_SLUGS = {
@@ -127,10 +127,9 @@ DISCOVER_BAD = {"TEPIX": ["dollar", "gold", "usd", "coin", "seke"],
                 "Gold18": ["index", "ounce", "usd", "dollar", "coin", "seke", "silver", "نقره"],
                 "USD": ["index", "gold", "coin", "seke", "ounce", "dxy", "bitcoin", "tether", "eur"]}
 OX_SYMBOLS = {"TEPIX": os.getenv("OX_TEPIX_SYMBOLS", "شاخص کل").split(","),
-              "Gold18": os.getenv("OX_GOLD18_SYMBOLS", "عیار").split(","),   # gold-fund proxy
+              "Gold18": os.getenv("OX_GOLD18_SYMBOLS", "عیار").split(","),
               "USD": []}
 NAVASAN_ITEM = {"Gold18": "18ayar", "USD": "usd_sell"}
-# direct tgju.org slugs (same mechanism the TEPIX regression agent used); override with TGJU_<ASSET>_SLUG
 TGJU_DIRECT = {"TEPIX": ["bourse", "tse_index", "tepix", "tedpix", "tse"],
                "Gold18": ["geram18"],
                "USD": ["price_dollar_rl"]}
@@ -139,17 +138,21 @@ TGJU_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWe
                 "Accept": "application/json, text/plain, */*", "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.8",
                 "Referer": "https://www.tgju.org/"}
 
-ENSEMBLE = {"resampled_msr": 0.20, "black_litterman": 0.20, "mean_cvar": 0.20, "kelly_half": 0.10,
-            "erc": 0.10, "hrp": 0.08, "max_div": 0.06, "min_var": 0.06}
+ENSEMBLE = {"resampled_msr": 0.14, "black_litterman": 0.14, "mean_cvar": 0.14, "kelly_half": 0.08,
+            "sortino": 0.10, "omega": 0.08, "mv_skew": 0.08, "val_tilt": 0.06,
+            "erc": 0.06, "hrp": 0.04, "max_div": 0.04, "min_var": 0.04}
 METHOD_LABEL = {"resampled_msr": "Resampled MSR", "black_litterman": "Black-Litterman", "mean_cvar": "Mean-CVaR",
-                "kelly_half": "Half-Kelly", "erc": "Risk Parity", "hrp": "HRP", "max_div": "Max Diversif.",
-                "min_var": "Min Variance", "final": "FINAL"}
+                "kelly_half": "Half-Kelly", "sortino": "Max Sortino", "omega": "Max Omega",
+                "mv_skew": "Mean-Var-Skew", "val_tilt": "Valuation Tilt", "erc": "Risk Parity", "hrp": "HRP",
+                "max_div": "Max Diversif.", "min_var": "Min Variance", "final": "FINAL"}
 
-BG, FG, GRID = "#0B1220", "#E5E7EB", "#1F2A44"
+BG, PANEL, FG, GRID, MUTED = "#0B1220", "#111A2E", "#E5E7EB", "#1F2A44", "#8A93A6"
+ACCENT, GOLD, GREEN, RED, AMBER = "#38B6FF", "#F5C242", "#34D399", "#EF4444", "#F59E0B"
 plt.rcParams.update({"figure.facecolor": BG, "axes.facecolor": BG, "savefig.facecolor": BG,
                      "axes.edgecolor": GRID, "axes.labelcolor": FG, "text.color": FG,
                      "xtick.color": FG, "ytick.color": FG, "axes.grid": True,
-                     "grid.color": GRID, "grid.alpha": 0.6, "font.size": 10})
+                     "grid.color": GRID, "grid.alpha": 0.6, "font.size": 10,
+                     "font.family": "DejaVu Sans", "axes.unicode_minus": False})
 
 
 # ============================================================
@@ -360,59 +363,133 @@ def load_market():
     return px
 
 
-# ============================================================
-# A. REGRESSION LAYER
-# ============================================================
-def regression_layer(s):
-    t = (s.index - s.index[0]).days.values.astype(float)
-    return _reg(t, np.log(s.values))
+def demo_market(n=2300, seed=3):
+    """Synthetic exponential-growth data (offline test of the whole pipeline)."""
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=n)
+    common = rng.normal(0, 0.006, n)
+
+    def path(mu, vol, start, beta):
+        return start * np.exp(np.cumsum(mu + beta * common + rng.normal(0, vol, n)))
+    return pd.DataFrame({"TEPIX": path(0.0009, 0.011, 1e5, 0.6), "Gold18": path(0.0010, 0.007, 1e6, 0.5),
+                         "USD": path(0.0008, 0.005, 2e5, 0.5)}, index=idx)
 
 
-def _reg(t, y):
-    poly = np.poly1d(np.polyfit(t, y, 2))
-    trend = poly(t)
-    resid = y - trend
-    sd = resid.std(ddof=1)
+# ============================================================
+# A. VALUATION LAYER  (exponential-growth aware trends + 200-day MA distance)
+# ============================================================
+TREND_KINDS = ("exp", "bic", "roll")
+TREND_LABEL = {"exp": "Exponential (full history)", "bic": "Log-poly (BIC degree)",
+               "roll": f"Exponential ({ROLL_TREND}d rolling)"}
+
+
+def _fit_kind(t, y, kind):
+    """Trend of ln(price) vs time.  exp: linear in log (constant exponential growth); bic: polynomial degree
+    1..3 chosen by BIC (growth rate may drift); roll: linear in log on the last ROLL_TREND rows."""
+    n = len(t)
+    s0 = max(0, n - ROLL_TREND) if kind == "roll" else 0
+    tt, yy = t[s0:], y[s0:]
+    tn = (tt - tt.mean()) / (tt.std() + 1e-12)
+    if kind in ("exp", "roll"):
+        deg, coef = 1, np.polyfit(tn, yy, 1)
+    else:
+        best = None
+        for d in (1, 2, 3):
+            c = np.polyfit(tn, yy, d)
+            rss = float(np.sum((yy - np.polyval(c, tn)) ** 2))
+            bic = len(yy) * math.log(rss / len(yy) + 1e-300) + (d + 1) * math.log(len(yy))
+            if best is None or bic < best[0]:
+                best = (bic, d, c)
+        _, deg, coef = best
+    trend = np.polyval(coef, tn)
+    resid = yy - trend
+    sd = float(resid.std(ddof=1))
     z = resid / sd
     x0, x1 = resid[:-1], resid[1:]
     b = float(np.cov(x0, x1)[0, 1] / np.var(x0, ddof=1))
     b = min(max(b, 0.0), 0.9995)
     halflife = (-math.log(2) / math.log(b)) if 0 < b < 1 else float("nan")
-    n_back = min(250, len(t) - 1)
+    n_back = min(250, len(tt) - 1)
     drift_row = (trend[-1] - trend[-1 - n_back]) / n_back
-    return {"t": t, "y": y, "trend": trend, "resid": resid, "sd": sd, "z": z,
-            "z_now": float(z[-1]), "b": b, "halflife": halflife,
-            "pctile": float((resid < resid[-1]).mean() * 100),
-            "drift_H": float(drift_row * H)}
+    return {"kind": kind, "deg": deg, "s0": s0, "t": tt, "y": yy, "trend": trend, "resid": resid, "sd": sd,
+            "z": z, "z_now": float(z[-1]), "b": b, "halflife": halflife,
+            "pctile": float((resid < resid[-1]).mean() * 100), "drift_H": float(drift_row * H)}
+
+
+def regression_suite(t, y):
+    ks = {k: _fit_kind(t, y, k) for k in TREND_KINDS}
+    return {"k": ks, "z": float(np.mean([r["z_now"] for r in ks.values()])),
+            "pctile": float(np.mean([r["pctile"] for r in ks.values()])),
+            "pull": float(np.mean([-(1 - r["b"] ** H) * r["resid"][-1] for r in ks.values()]))}
 
 
 def analog_stats(reg, tol=0.4):
+    """Past times with similar Z -> forward 1M log-return.  n_eff = number of INDEPENDENT episodes."""
     y, z = reg["y"], reg["z"]
     fwd = y[H:] - y[:-H]
-    mask = np.abs(z[:-H] - reg["z_now"]) <= tol
-    r = fwd[mask]
-    if len(r) < 15:
-        return {"n": int(len(r)), "mean": None, "p_up": None}
-    return {"n": int(len(r)), "mean": float(r.mean()), "p_up": float((r > 0).mean())}
+    pos = np.where(np.abs(z[:-H] - reg["z_now"]) <= tol)[0]
+    if len(pos) < 15:
+        return {"n": int(len(pos)), "n_eff": 0, "mean": None, "p_up": None}
+    r = fwd[pos]
+    n_eff = int(1 + (np.diff(pos) > H).sum())
+    return {"n": int(len(pos)), "n_eff": n_eff, "mean": float(r.mean()), "p_up": float((r > 0).mean())}
 
 
-def expected_log_return(reg, ana, k=40, cap=0.35):
+def expected_log_return(reg, ana, cap=0.35):
     pull = -(1 - reg["b"] ** H) * reg["resid"][-1]
     structural = reg["drift_H"] + pull
-    if ana["mean"] is None:
+    if ana["mean"] is None or ana["n_eff"] < 3:
         mu, w = structural, 0.0
     else:
-        w = ana["n"] / (ana["n"] + k)
+        w = ana["n_eff"] / (ana["n_eff"] + K_EFF)
         mu = w * ana["mean"] + (1 - w) * structural
     return float(np.clip(mu, -cap, cap)), float(w), float(structural)
 
 
+def ma_distance(y):
+    """log-distance of price from its 200-day simple moving average (NaN for the first 199 rows)."""
+    p = pd.Series(np.exp(y - y.max()))
+    return (np.log(p) - np.log(p.rolling(MA_WIN).mean())).values
+
+
+def ma_forecast(y):
+    """Mean-reversion of the log-distance from the 200d MA (AR(1) around its own mean)."""
+    d = ma_distance(y)
+    d = d[~np.isnan(d)]
+    if len(d) < 150:
+        return 0.0
+    m = d.mean()
+    x0, x1 = d[:-1] - m, d[1:] - m
+    b = float(np.clip(np.cov(x0, x1)[0, 1] / np.var(x0, ddof=1), 0.0, 0.9995))
+    return float(np.clip(-(1 - b ** H) * (d[-1] - m), -0.35, 0.35))
+
+
+def valuation_metrics(s):
+    """Distance from the 200d MA (%, Z, percentile) + 60d rolling Z of the log price."""
+    sma = s.rolling(MA_WIN).mean()
+    d = np.log(s / sma).dropna()
+    lp = np.log(s)
+    rz = (lp.iloc[-1] - lp.rolling(60).mean().iloc[-1]) / lp.rolling(60).std().iloc[-1]
+    return {"sma": sma, "d": d, "dist": float((math.exp(d.iloc[-1]) - 1) * 100),
+            "z": float((d.iloc[-1] - d.mean()) / d.std()),
+            "pctile": float((d <= d.iloc[-1]).mean() * 100), "rz": float(rz),
+            "mu_d": float(d.mean()), "sd_d": float(d.std())}
+
+
+def zone_en(z):
+    if z >= 2: return "VERY EXPENSIVE", RED
+    if z >= 1: return "EXPENSIVE", AMBER
+    if z > -1: return "FAIR", MUTED
+    if z > -2: return "CHEAP", GREEN
+    return "VERY CHEAP", GREEN
+
+
 # ============================================================
-# A2. MULTI-MODEL VALUATION  (5 return models + walk-forward calibration + relative value)
+# A2. MULTI-MODEL FORECASTS (6 return models + walk-forward calibration + relative value)
 # ============================================================
-MODELS = ["reg", "kalman", "hmm", "mom", "drift"]
-MODEL_LABEL = {"reg": "Regression + Analog", "kalman": "Kalman Trend (SSM)", "hmm": "Regime-Switch HMM",
-               "mom": "Vol-Scaled Momentum", "drift": "EWMA Drift"}
+MODELS = ["reg", "kalman", "hmm", "mom", "drift", "ma200"]
+MODEL_LABEL = {"reg": "Exp-Trend + Analog", "kalman": "Kalman Trend (SSM)", "hmm": "Regime-Switch HMM",
+               "mom": "Vol-Scaled Momentum", "drift": "EWMA Drift", "ma200": "200d-MA Reversion"}
 
 
 def _kf(y, q_l, r, q_s):
@@ -533,14 +610,14 @@ def model_forecasts(t, y, kpar, hpar, hiters=8):
     r = np.diff(y)
     sig = ewma_sigma(r)
     sd_d = sigma_next(r, sig)
-    reg = _reg(t, y)
-    ana = analog_stats(reg)
-    out = {"reg": expected_log_return(reg, ana)[0]}
+    regs = [_fit_kind(t, y, k) for k in TREND_KINDS]
+    out = {"reg": float(np.clip(np.mean([expected_log_return(g, analog_stats(g))[0] for g in regs]), -0.35, 0.35))}
     out["kalman"], _ = kalman_forecast(y, kpar)
     hp = hmm_fit(r, hpar, iters=hiters)
     out["hmm"], p_now, p_h, ratio = hmm_forecast(r, hp)
     out["mom"] = momentum_forecast(y, sd_d)
     out["drift"] = drift_forecast(r)
+    out["ma200"] = ma_forecast(y)
     return out, sd_d * math.sqrt(H), hp
 
 
@@ -611,15 +688,14 @@ def multi_model_view(px, cal):
 
 
 def relative_value(px):
-    """Mean-reversion of asset/USD (real, dollar-terms) price: Z and expected relative pull over H."""
+    """Mean-reversion of asset/USD (dollar-terms) price using the 3 exponential trend specs."""
     out = {}
     for a in ("TEPIX", "Gold18"):
         s = px[a] / px["USD"]
         t = (s.index - s.index[0]).days.values.astype(float)
-        reg = _reg(t, np.log(s.values))
-        out[a] = {"z": reg["z_now"], "pull": float(-(1 - reg["b"] ** H) * reg["resid"][-1]),
-                  "pctile": reg["pctile"]}
-        print(f"{a}/USD z={reg['z_now']:+.2f} pull={out[a]['pull']:+.2%}")
+        su = regression_suite(t, np.log(s.values))
+        out[a] = {"z": su["z"], "pull": su["pull"], "pctile": su["pctile"]}
+        print(f"{a}/USD z={su['z']:+.2f} pull={su['pull']:+.2%}")
     return out
 
 
@@ -670,7 +746,7 @@ def simulate(px, mu_log, mu_sd):
     mu_paths = mu_vec + sd_vec * rng.standard_normal((N_SIMS, 3))   # parameter (model) uncertainty per path
     log_paths = mu_paths[:, None, :] / H + Z[idx] * sigma_now        # (S,H,3)
     cum = log_paths.cumsum(axis=1)
-    spot = np.exp(cum[:, -1, :]) - 1                       # TEPIX, Gold18, USD
+    spot = np.exp(cum[:, -1, :]) - 1
 
     fi = FI_MONTHLY + FI_VOL * rng.standard_normal(N_SIMS)
     lev_t, hit_t = leveraged_return(cum[:, :, 0])
@@ -680,57 +756,35 @@ def simulate(px, mu_log, mu_sd):
 
 
 # ============================================================
-# D. ALLOCATION MODELS
+# D. ALLOCATION MODELS  (long-only, fully invested, NO per-asset / leverage caps)
 # ============================================================
-CAPS = np.array([MAX_W[a] for a in ASSETS])
-BOUNDS = [(0, c) for c in CAPS]
-CONS = ({"type": "eq", "fun": lambda w: np.sum(w) - 1},
-        {"type": "ineq", "fun": lambda w: LEV_GROUP_CAP - np.sum(w[LEV_IDX])})
+BOUNDS = [(0.0, 1.0)] * N
+CONS = ({"type": "eq", "fun": lambda w: np.sum(w) - 1},)
 nonlev = np.array([i for i in range(N) if i not in LEV_IDX])
 W0 = np.zeros(N)
 W0[nonlev] = 1.0 / len(nonlev)
-W0 = np.minimum(W0, CAPS)
-W0 = W0 / W0.sum()
 
 
 def project(w):
-    """Project onto: 0<=w<=caps, sum=1, sum(leveraged)<=LEV_GROUP_CAP."""
-    w = np.clip(np.asarray(w, float), 0, CAPS)
-    for _ in range(200):
-        lev = w[LEV_IDX].sum()
-        if lev > LEV_GROUP_CAP + 1e-12:
-            w[LEV_IDX] *= LEV_GROUP_CAP / lev
-        gap = 1 - w.sum()
-        if abs(gap) < 1e-12:
-            if w[LEV_IDX].sum() <= LEV_GROUP_CAP + 1e-9:
-                break
-            continue
-        if gap > 0:
-            room = (CAPS - w)
-            if w[LEV_IDX].sum() >= LEV_GROUP_CAP - 1e-12:
-                room[LEV_IDX] = 0
-            else:
-                room[LEV_IDX] = np.minimum(room[LEV_IDX], 1e9)
-        else:
-            room = w.copy()
-        if room.sum() <= 1e-15:
-            break
-        w = np.clip(w + gap * room / room.sum(), 0, CAPS)
-    w = np.clip(w, 0, CAPS)
-    return w / w.sum()
+    w = np.clip(np.asarray(w, float), 0, None)
+    s = w.sum()
+    return w / s if s > 1e-12 else W0.copy()
+
+
+def _solve(f, jac=None, bounds=BOUNDS, maxiter=300):
+    r = sco.minimize(f, W0, jac=jac, method="SLSQP", bounds=bounds, constraints=CONS, options={"maxiter": maxiter})
+    return project(r.x if r.success else W0)
 
 
 def max_sharpe(mu, cov, rf):
     def f(w):
         v = math.sqrt(max(w @ cov @ w, 1e-14))
         return -(w @ mu - rf) / v
-    r = sco.minimize(f, W0, method="SLSQP", bounds=BOUNDS, constraints=CONS, options={"maxiter": 300})
-    return project(r.x if r.success else W0)
+    return _solve(f)
 
 
 def min_var(cov):
-    r = sco.minimize(lambda w: w @ cov @ w, W0, method="SLSQP", bounds=BOUNDS, constraints=CONS)
-    return project(r.x if r.success else W0)
+    return _solve(lambda w: w @ cov @ w)
 
 
 def resampled_msr(sims, rf, n_res=120, sub=600, seed=11):
@@ -747,8 +801,7 @@ def erc(cov):
 
     def f(w):
         return 0.5 * w @ cov @ w - (c / N) * np.sum(np.log(np.maximum(w, 1e-9)))
-    r = sco.minimize(f, W0, method="SLSQP", bounds=[(1e-6, cp) for cp in CAPS],
-                     constraints=CONS, options={"maxiter": 400})
+    r = sco.minimize(f, W0, method="SLSQP", bounds=[(1e-6, 1.0)] * N, constraints=CONS, options={"maxiter": 400})
     return project(r.x if r.success else W0)
 
 
@@ -788,21 +841,15 @@ def mean_cvar(sims, beta=0.95, lam=0.6, S=3000, seed=5):
     c = np.concatenate([-mu, [lam], np.full(S, lam / ((1 - beta) * S))])
     A_ub = sp.hstack([sp.csr_matrix(-r), sp.csr_matrix(-np.ones((S, 1))), -sp.identity(S, format="csr")],
                      format="csr")
-    row_lev = np.zeros(N + 1 + S)
-    row_lev[LEV_IDX] = 1.0
-    A_ub = sp.vstack([A_ub, sp.csr_matrix(row_lev[None, :])], format="csr")
-    b_ub = np.concatenate([np.zeros(S), [LEV_GROUP_CAP]])
     A_eq = sp.csr_matrix(np.concatenate([np.ones(N), [0], np.zeros(S)])[None, :])
     bounds = BOUNDS + [(None, None)] + [(0, None)] * S
-    res = sco.linprog(c, A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=[1], bounds=bounds, method="highs")
+    res = sco.linprog(c, A_ub=A_ub, b_ub=np.zeros(S), A_eq=A_eq, b_eq=[1], bounds=bounds, method="highs")
     return project(res.x[:N] if res.success else W0)
 
 
 def max_div(cov):
     sd = np.sqrt(np.diag(cov))
-    f = lambda w: -(w @ sd) / math.sqrt(max(w @ cov @ w, 1e-14))
-    r = sco.minimize(f, W0, method="SLSQP", bounds=BOUNDS, constraints=CONS, options={"maxiter": 300})
-    return project(r.x if r.success else W0)
+    return _solve(lambda w: -(w @ sd) / math.sqrt(max(w @ cov @ w, 1e-14)))
 
 
 def kelly_half(sims, S=8000, seed=9):
@@ -811,17 +858,74 @@ def kelly_half(sims, S=8000, seed=9):
     R = sims[rng.integers(0, len(sims), size=S)]
 
     def f(w):
-        x = np.maximum(1 + R @ w, 1e-6)
-        return -np.mean(np.log(x))
+        return -np.mean(np.log(np.maximum(1 + R @ w, 1e-6)))
 
     def g(w):
         x = np.maximum(1 + R @ w, 1e-6)
         return -(R / x[:, None]).mean(0)
-    r = sco.minimize(f, W0, jac=g, method="SLSQP", bounds=BOUNDS, constraints=CONS, options={"maxiter": 300})
-    wk = project(r.x if r.success else W0)
+    wk = _solve(f, jac=g)
     cash = np.zeros(N)
     cash[IDX["FixedIncome"]] = 1.0
     return project(0.5 * wk + 0.5 * cash)
+
+
+def max_sortino(sims, rf, S=6000, seed=21):
+    """max (E[r]-rf) / downside deviation (target = fixed-income return)."""
+    rng = np.random.default_rng(seed)
+    R = sims[rng.integers(0, len(sims), size=S)]
+
+    def f(w):
+        pr = R @ w
+        dd = math.sqrt(max(np.mean(np.minimum(pr - rf, 0.0) ** 2), 1e-14))
+        return -(pr.mean() - rf) / dd
+    return _solve(f)
+
+
+def max_omega(sims, rf, S=6000, seed=23):
+    """max Omega ratio  E[(r-rf)+] / E[(rf-r)+]  (uses the whole distribution, not just mean/variance)."""
+    rng = np.random.default_rng(seed)
+    R = sims[rng.integers(0, len(sims), size=S)]
+
+    def f(w):
+        ex = R @ w - rf
+        return -np.mean(np.maximum(ex, 0)) / max(np.mean(np.maximum(-ex, 0)), 1e-9)
+    return _solve(f)
+
+
+def mv_skew(sims, rf, lam_sk=0.5, S=6000, seed=25):
+    """Mean-variance-skewness utility: max mu - 0.5*gamma*var + lam*skew-term (rewards right tail, punishes left)."""
+    rng = np.random.default_rng(seed)
+    R = sims[rng.integers(0, len(sims), size=S)]
+    gamma = 3.0
+
+    def f(w):
+        pr = R @ w
+        m, sd = pr.mean(), max(pr.std(), 1e-9)
+        sk = np.mean(((pr - m) / sd) ** 3)
+        return -(m - 0.5 * gamma * sd ** 2 + lam_sk * sd * np.clip(sk, -3, 3) * 0.1)
+    return _solve(f)
+
+
+def valuation_tilt(vals, mv, sims, rf):
+    """Tilt toward assets that are CHEAP on the composite valuation score (trend Z + 200d-MA Z) and whose
+    model consensus is positive (risk-scaled).  Leveraged twins get a small share only when clearly cheap
+    (score < -1) with a positive consensus.  Fixed income takes the residual."""
+    sd = sims.std(0) + 1e-9
+    raw = np.zeros(N)
+    for a, la in (("TEPIX", "TEPIX_4x"), ("Gold18", "Gold18_4x"), ("USD", None)):
+        cheap = max(-vals[a]["score"], 0.0)
+        tilt = cheap * (1.0 + max(mv[a]["mu"], 0.0) / max(mv[a]["sigma_H"], 1e-6))
+        raw[IDX[a]] = tilt / sd[IDX[a]]
+        if la and mv[a]["mu"] > 0 and vals[a]["score"] < -1:
+            raw[IDX[la]] = 0.3 * tilt / sd[IDX[la]]
+    tot = raw.sum()
+    if tot <= 1e-12:
+        out = np.zeros(N)
+        out[IDX["FixedIncome"]] = 1.0
+        return out
+    raw = raw / tot * min(1.0, 0.35 + 0.15 * tot * float(np.mean(sd[:3])) / 0.01)
+    raw[IDX["FixedIncome"]] = max(1.0 - raw.sum(), 0.0)
+    return project(raw)
 
 
 def black_litterman(sims, view_mu, conf, rel, w_prior, rf, tau=0.05, sr_prior=0.30):
@@ -867,10 +971,7 @@ def portfolio_stats(w, sims):
 
 def frontier(mu, cov, n=40):
     lo = float(min_var(cov) @ mu)
-    A_ub = np.zeros((1, N))
-    A_ub[0, LEV_IDX] = 1.0
-    top = sco.linprog(-mu, A_ub=A_ub, b_ub=[LEV_GROUP_CAP], A_eq=np.ones((1, N)), b_eq=[1], bounds=BOUNDS)
-    hi = float(top.x @ mu) if top.success else float(mu.max())
+    hi = float(mu.max())
     pts = []
     for tgt in np.linspace(lo, hi, n):
         cons = CONS + ({"type": "eq", "fun": lambda w, t=tgt: w @ mu - t},)
@@ -881,31 +982,150 @@ def frontier(mu, cov, n=40):
 
 
 # ============================================================
-# E. CHARTS
+# E. CHARTS  (every image carries the SA Invest logo + name)
 # ============================================================
 def pct(x, d=1):
     return f"{x * 100:+.{d}f}%"
 
 
-def chart_regression(px, regs, path):
-    fig, axes = plt.subplots(3, 1, figsize=(11, 12))
-    names = {"TEPIX": "TEPIX (Tehran Stock Index)", "Gold18": "Gold 18k (per gram)", "USD": "USD (free market)"}
-    for ax, a in zip(axes, MARKET):
-        reg = regs[a]
-        idx = px.index
-        price, trend = np.exp(reg["y"]), np.exp(reg["trend"])
-        ax.plot(idx, price, color=COLORS[a], lw=1.6, label="Price")
-        ax.plot(idx, trend, color="white", lw=1.4, ls="--", label="Log-trend (poly-2)")
-        for k, al in [(1, 0.18), (2, 0.10)]:
-            ax.fill_between(idx, trend * np.exp(-k * reg["sd"]), trend * np.exp(k * reg["sd"]),
-                            color=COLORS[a], alpha=al, lw=0)
-        ax.set_yscale("log")
-        ax.set_title(f"{names[a]}   |   Z = {reg['z_now']:+.2f}σ   |   percentile {reg['pctile']:.0f}%",
-                     fontsize=12, color=COLORS[a], loc="left")
-        ax.legend(loc="upper left", frameon=False, fontsize=8)
-    fig.suptitle("SAINVEST_  |  Regression Valuation (bands = ±1σ / ±2σ)", fontsize=14, fontweight="bold")
-    fig.tight_layout(rect=[0, 0, 1, 0.97])
+def brand_header(fig, title, y0=0.935):
+    """SA Invest logo (assets/sainvest_logo.png if present, else vector mark) + name + title + rule."""
+    x_txt, used_img = 0.075, False
+    if os.path.exists(LOGO_PATH):
+        try:
+            img = plt.imread(LOGO_PATH)
+            axl = fig.add_axes([0.02, y0 - 0.008, 0.09, 0.05])
+            axl.imshow(img)
+            axl.axis("off")
+            x_txt, used_img = 0.125, True
+        except Exception as e:  # noqa
+            print("logo load failed:", e)
+    if not used_img:
+        fig.patches.append(FancyBboxPatch((0.022, y0 - 0.004), 0.034, 0.034,
+                                          boxstyle="round,pad=0,rounding_size=0.006", transform=fig.transFigure,
+                                          fc=GOLD, ec="none", zorder=5))
+        fig.text(0.039, y0 + 0.013, "SA", ha="center", va="center", color=BG, fontsize=13,
+                 fontweight="bold", zorder=6)
+    fig.text(x_txt, y0 + 0.013, BRAND, ha="left", va="center", color=FG, fontsize=17, fontweight="bold")
+    fig.text(0.978, y0 + 0.013, title, ha="right", va="center", color=ACCENT, fontsize=13, fontweight="bold")
+    fig.add_artist(Line2D([0.02, 0.978], [y0 - 0.014] * 2, transform=fig.transFigure, color=GRID, lw=1.2))
+
+
+def card(ax, x, y, w, h, title, value, color=FG, sub=None):
+    ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle="round,pad=0.004,rounding_size=0.02",
+                                fc=PANEL, ec=GRID, lw=1.2, transform=ax.transAxes))
+    ax.text(x + w / 2, y + h * 0.80, title, ha="center", va="center", color=MUTED, fontsize=9.5, transform=ax.transAxes)
+    ax.text(x + w / 2, y + h * 0.46, value, ha="center", va="center", color=color, fontsize=22,
+            fontweight="bold", transform=ax.transAxes)
+    if sub:
+        ax.text(x + w / 2, y + h * 0.15, sub, ha="center", va="center", color=MUTED, fontsize=8.5,
+                transform=ax.transAxes)
+
+
+def chart_portfolio(w, fs, mu_assets, liq, path):
+    """ONLY the recommended portfolio and its expected return."""
+    fig = plt.figure(figsize=(12, 9.4))
+    brand_header(fig, "Recommended Portfolio  |  1-Month Horizon")
+    ax = fig.add_axes([0.03, 0.34, 0.45, 0.54])
+    ax.set_facecolor(BG)
+    ax.grid(False)
+    keep = [(a, x) for a, x in sorted(zip(ASSETS, w), key=lambda t: -t[1]) if x > 0.005]
+    ax.pie([x for _, x in keep], colors=[COLORS[a] for a, _ in keep], startangle=90, counterclock=False,
+           wedgeprops=dict(width=0.40, edgecolor=BG, linewidth=2.5),
+           labels=[f"{x * 100:.0f}%" if x >= 0.04 else "" for _, x in keep], labeldistance=1.08,
+           textprops=dict(color=FG, fontsize=12, fontweight="bold"))
+    ax.text(0, 0.10, pct(fs["mean"]), ha="center", va="center", fontsize=26, fontweight="bold",
+            color=GREEN if fs["mean"] >= 0 else RED)
+    ax.text(0, -0.16, "expected return (1M)", ha="center", va="center", fontsize=10, color=MUTED)
+
+    axc = fig.add_axes([0.50, 0.40, 0.47, 0.48])
+    axc.axis("off")
+    cw, ch, gx, gy = 0.485, 0.46, 0.03, 0.08
+    card(axc, 0.0, ch + gy, cw, ch, "EXPECTED RETURN (1M)", pct(fs["mean"]), GREEN if fs["mean"] >= 0 else RED,
+         sub=f"vs fixed income {pct(FI_MONTHLY, 0)}")
+    card(axc, cw + gx, ch + gy, cw, ch, "MEDIAN OUTCOME (1M)", pct(fs["q50"]), ACCENT, sub="50th percentile")
+    card(axc, 0.0, 0.0, cw, ch, "LIKELY RANGE (P10 / P90)", f"{fs['q10'] * 100:+.0f}% / {fs['q90'] * 100:+.0f}%", FG,
+         sub=f"VaR95 {pct(-fs['var95'], 0)}")
+    card(axc, cw + gx, 0.0, cw, ch, "PROB. BEATING FIXED INCOME", f"{fs['p_beat_fi'] * 100:.0f}%", GOLD,
+         sub=f"prob. of loss {fs['p_loss'] * 100:.0f}%")
+
+    axt = fig.add_axes([0.03, 0.05, 0.94, 0.26])
+    axt.axis("off")
+    rows, tot = [], 0.0
+    for a, x in keep:
+        c = x * mu_assets[IDX[a]]
+        tot += c
+        lq = f"{liq[a] * 100:.1f}%" if a in liq else "-"
+        rows.append([ASSET_EN[a], f"{x * 100:.1f}%", pct(mu_assets[IDX[a]]), pct(c, 2), lq])
+    rows.append(["PORTFOLIO", "100%", pct(fs["mean"]), pct(fs["mean"], 2), ""])
+    tb = axt.table(cellText=rows, colLabels=["Asset", "Weight", "Expected 1M return", "Contribution", "Liquidation prob."],
+                   loc="center", cellLoc="center", colWidths=[0.30, 0.13, 0.20, 0.17, 0.17])
+    tb.auto_set_font_size(False)
+    tb.set_fontsize(10.5)
+    tb.scale(1, 1.55)
+    for (r, c), cell in tb.get_celld().items():
+        cell.set_edgecolor(GRID)
+        if r == 0:
+            cell.set_facecolor(PANEL)
+            cell.set_text_props(color=GOLD, fontweight="bold")
+        else:
+            cell.set_facecolor(BG)
+            cell.set_text_props(color=FG)
+            if r - 1 < len(keep) and c == 0:
+                cell.set_text_props(color=COLORS[keep[r - 1][0]], fontweight="bold")
+            if r == len(rows):
+                cell.set_facecolor(PANEL)
+                cell.set_text_props(color=GREEN if fs["mean"] >= 0 else RED, fontweight="bold")
+    fig.text(0.5, 0.012, "Model-based statistical output, not investment advice. Fixed-income return and leverage terms are input assumptions.",
+             ha="center", fontsize=8, color=MUTED)
     fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def chart_valuation(px, suites, vals, path):
+    fig = plt.figure(figsize=(13, 15.5))
+    brand_header(fig, "Valuation  |  Exponential Trends + 200-Day MA Distance", y0=0.952)
+    gs = GridSpec(3, 2, figure=fig, width_ratios=[2.6, 1.3], hspace=0.34, wspace=0.13,
+                  left=0.06, right=0.975, top=0.915, bottom=0.04)
+    idx = px.index
+    thou = FuncFormatter(lambda v, _: f"{v:,.0f}")
+    for i, a in enumerate(MARKET):
+        S, V = suites[a], vals[a]
+        zone, zc = zone_en(V["score"])
+        ax = fig.add_subplot(gs[i, 0])
+        bic, ex, ro = S["k"]["bic"], S["k"]["exp"], S["k"]["roll"]
+        tr = np.exp(bic["trend"])
+        for k, al in ((1, 0.17), (2, 0.08)):
+            ax.fill_between(idx, tr * np.exp(-k * bic["sd"]), tr * np.exp(k * bic["sd"]), color=COLORS[a], alpha=al, lw=0)
+        ax.plot(idx, px[a].values, color=COLORS[a], lw=1.6, label="Price")
+        ax.plot(idx, tr, color="white", lw=1.3, ls="--", label=f"Log-poly trend (deg {bic['deg']}, BIC) +-1/2 sigma")
+        ax.plot(idx, np.exp(ex["trend"]), color="#9CA3AF", lw=1.0, ls=":", label="Exponential trend (full history)")
+        ax.plot(idx[ro["s0"]:], np.exp(ro["trend"]), color=GREEN, lw=1.3, ls="-.", label=f"Exponential trend ({ROLL_TREND}d window)")
+        ax.plot(idx, V["sma"].values, color=AMBER, lw=1.4, label="200-day MA")
+        ax.set_yscale("log")
+        ax.yaxis.set_major_formatter(thou)
+        ax.yaxis.set_minor_formatter(NullFormatter())
+        ax.set_title(f"{a}   |   {zone}   |   trend Z {S['z']:+.2f}   |   200d-MA dist {V['dist']:+.1f}% (Z {V['z']:+.2f})",
+                     fontsize=11.5, color=zc, loc="left", fontweight="bold")
+        ax.legend(loc="upper left", frameon=False, fontsize=7.5)
+
+        ax2 = fig.add_subplot(gs[i, 1])
+        n_show = min(900, len(V["d"]))
+        dd = V["d"].iloc[-n_show:]
+        dist = (np.exp(dd.values) - 1) * 100
+        ax2.fill_between(dd.index, 0, dist, where=dist >= 0, color=RED, alpha=0.28, lw=0)
+        ax2.fill_between(dd.index, 0, dist, where=dist < 0, color=GREEN, alpha=0.28, lw=0)
+        ax2.plot(dd.index, dist, color=ACCENT, lw=1.2)
+        for k, col in ((2, RED), (1, AMBER), (-1, AMBER), (-2, GREEN)):
+            lv = (math.exp(V["mu_d"] + k * V["sd_d"]) - 1) * 100
+            ax2.axhline(lv, color=col, ls="--", lw=0.9, alpha=0.8)
+            ax2.text(dd.index[0], lv, f" {k:+d}s {lv:+.0f}%", color=col, fontsize=7.5, va="bottom")
+        ax2.axhline(0, color=MUTED, lw=1)
+        ax2.scatter([dd.index[-1]], [dist[-1]], color=zc, s=55, zorder=5)
+        ax2.set_title(f"Distance from 200d MA (%)  |  pctile {V['pctile']:.0f}  |  60d Z {V['rz']:+.2f}",
+                      fontsize=10, loc="left")
+        ax2.tick_params(axis="x", labelsize=8, rotation=20)
+    fig.savefig(path, dpi=140)
     plt.close(fig)
 
 
@@ -914,103 +1134,53 @@ def chart_frontier(mu, cov, methods, front, path):
     ws = np.array([project(w) for w in rng.dirichlet(np.ones(N), size=1500)])
     rets, vols = ws @ mu, np.sqrt(np.einsum("ij,jk,ik->i", ws, cov, ws))
     sh = (rets - FI_MONTHLY) / vols
-    fig, ax = plt.subplots(figsize=(11, 7.5))
+    fig = plt.figure(figsize=(16, 8))
+    brand_header(fig, "Efficient Frontier & Model Portfolios  |  1M", y0=0.915)
+    gs = GridSpec(1, 2, figure=fig, width_ratios=[1.7, 1], wspace=0.22, left=0.06, right=0.975, top=0.86, bottom=0.14)
+    ax = fig.add_subplot(gs[0, 0])
     sc = ax.scatter(vols * 100, rets * 100, c=sh, cmap="viridis", s=10, alpha=0.55)
     fig.colorbar(sc, ax=ax, pad=0.01).set_label("Sharpe (vs fixed income)")
     if len(front):
-        ax.plot(front[:, 0] * 100, front[:, 1] * 100, color="#F5C242", lw=2.6, label="Efficient frontier")
+        ax.plot(front[:, 0] * 100, front[:, 1] * 100, color=GOLD, lw=2.6, label="Efficient frontier")
     sd = np.sqrt(np.diag(cov))
     for i, a in enumerate(ASSETS):
         ax.scatter(sd[i] * 100, mu[i] * 100, s=130, color=COLORS[a], edgecolor="white", zorder=5)
         ax.annotate(a, (sd[i] * 100, mu[i] * 100), xytext=(6, 6), textcoords="offset points", fontsize=9)
     mk = {"resampled_msr": "^", "black_litterman": "o", "mean_cvar": "s", "kelly_half": "h", "erc": "D",
-          "hrp": "v", "max_div": "X", "min_var": "P", "final": "*"}
+          "hrp": "v", "max_div": "X", "min_var": "P", "sortino": "<", "omega": ">", "mv_skew": "p",
+          "val_tilt": "d", "final": "*"}
     for m, w in methods.items():
         ax.scatter(np.sqrt(w @ cov @ w) * 100, (w @ mu) * 100, marker=mk[m],
-                   s=420 if m == "final" else 110, color="#EF4444" if m == "final" else "white",
+                   s=420 if m == "final" else 100, color=RED if m == "final" else "white",
                    edgecolor="black", zorder=6, label=METHOD_LABEL[m])
     ax.set_xlabel("1-month volatility (%)")
     ax.set_ylabel("1-month expected return (%)")
-    ax.set_title("SAINVEST_  |  Efficient Frontier & Model Portfolios (1M horizon)", fontsize=13, fontweight="bold")
-    ax.legend(frameon=False, fontsize=8, loc="lower right")
-    fig.tight_layout()
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
-
-
-def chart_allocation(methods, fs, sims, liq, path):
-    fig = plt.figure(figsize=(12, 10.5))
-    gs = GridSpec(2, 2, figure=fig, hspace=0.35, wspace=0.25)
-    w = methods["final"]
-
-    ax = fig.add_subplot(gs[0, 0])
-    keep = [(a, x) for a, x in zip(ASSETS, w) if x > 0.005]
-    wedges, _t = ax.pie([x for _, x in keep],
-                        labels=[f"{a}\n{x * 100:.1f}%" if x >= 0.06 else "" for a, x in keep],
-                        colors=[COLORS[a] for a, _ in keep], startangle=90, counterclock=False,
-                        wedgeprops=dict(width=0.42, edgecolor=BG, linewidth=2),
-                        textprops=dict(color=FG, fontsize=9))
-    ax.legend(wedges, [f"{a}  {x * 100:.1f}%" for a, x in keep], frameon=False, fontsize=8,
-              loc="upper center", bbox_to_anchor=(0.5, 0.02), ncol=2)
-    lev_w = w[LEV_IDX].sum()
-    ax.text(0, 0, f"Eff. exposure\n{(w[:3] .sum() + LEVERAGE * lev_w) * 100:.0f}%", ha="center", va="center",
-            fontsize=9, color=FG)
-    ax.set_title("Recommended 1-Month Allocation", fontweight="bold")
-    ax.grid(False)
+    ax.legend(frameon=False, fontsize=7.5, loc="lower right", ncol=2)
 
     ax = fig.add_subplot(gs[0, 1])
-    order = ["resampled_msr", "black_litterman", "mean_cvar", "kelly_half", "erc", "hrp", "max_div", "min_var", "final"]
+    order = list(ENSEMBLE.keys()) + ["final"]
     bottom = np.zeros(len(order))
     for i, a in enumerate(ASSETS):
         vals = np.array([methods[m][i] for m in order]) * 100
         ax.bar([METHOD_LABEL[m] for m in order], vals, bottom=bottom, color=COLORS[a], label=a, edgecolor=BG)
         bottom += vals
     ax.set_ylim(0, 100)
-    ax.set_title("Weights by Model", fontweight="bold")
-    ax.tick_params(axis="x", rotation=30, labelsize=8)
-    ax.legend(frameon=False, fontsize=7, ncol=3, loc="upper center", bbox_to_anchor=(0.5, -0.32))
-
-    ax = fig.add_subplot(gs[1, 0])
-    pr = fs["returns"] * 100
-    ax.hist(pr, bins=70, color="#38B6FF", alpha=0.85)
-    ax.axvline(fs["mean"] * 100, color="white", ls="--", lw=1.2, label=f"Mean {fs['mean'] * 100:+.1f}%")
-    ax.axvline(-fs["var95"] * 100, color="#EF4444", lw=1.5, label=f"VaR95 {-fs['var95'] * 100:+.1f}%")
-    ax.axvline(FI_MONTHLY * 100, color="#A78BFA", lw=1.2, label=f"Fixed income {FI_MONTHLY * 100:.0f}%")
-    ax.set_title("Simulated 1M Return Distribution (final portfolio)", fontweight="bold")
-    ax.set_xlabel("%")
-    ax.legend(frameon=False, fontsize=8)
-
-    ax = fig.add_subplot(gs[1, 1])
-    bp = ax.boxplot([sims[:, i] * 100 for i in range(N)], patch_artist=True,
-                    showfliers=False, whis=(5, 95))
-    ax.set_xticks(range(1, N + 1))
-    ax.set_xticklabels(ASSETS)
-    for patch, a in zip(bp["boxes"], ASSETS):
-        patch.set_facecolor(COLORS[a])
-        patch.set_alpha(0.8)
-    for el in ["whiskers", "caps", "medians"]:
-        for ln in bp[el]:
-            ln.set_color(FG)
-    ax.axhline(0, color="white", lw=0.8)
-    ax.set_title(f"1M Return Range per Asset (5–95%)  |  liq. prob 4x: "
-                 f"TEPIX {liq['TEPIX_4x'] * 100:.1f}% / Gold {liq['Gold18_4x'] * 100:.1f}%",
-                 fontweight="bold", fontsize=9)
-    ax.tick_params(axis="x", rotation=30, labelsize=7)
-
-    fig.suptitle("SAINVEST_  |  Optimal Portfolio – 1 Month", fontsize=15, fontweight="bold")
-    fig.savefig(path, dpi=150, bbox_inches="tight")
+    ax.set_title("Weights by Model (%)", fontweight="bold", fontsize=11)
+    ax.tick_params(axis="x", rotation=45, labelsize=8)
+    ax.legend(frameon=False, fontsize=7, ncol=3, loc="upper center", bbox_to_anchor=(0.5, -0.30))
+    fig.savefig(path, dpi=140)
     plt.close(fig)
 
 
-def chart_models(mv, cal, rel, path):
-    fig = plt.figure(figsize=(12, 10))
-    gs = GridSpec(2, 2, figure=fig, hspace=0.42, wspace=0.75)
-    # 1) heatmap of calibrated forecasts
+def chart_models(mv, cal, rel, vals, path):
+    fig = plt.figure(figsize=(12.5, 10.5))
+    brand_header(fig, "Multi-Model Valuation & Forecast", y0=0.945)
+    gs = GridSpec(2, 2, figure=fig, hspace=0.45, wspace=0.85, left=0.12, right=0.97, top=0.88, bottom=0.07)
     ax = fig.add_subplot(gs[0, 0])
     rows = MODELS + ["consensus"]
     M = np.array([[mv[a]["cal"][m] * 100 for a in MARKET] for m in MODELS] + [[mv[a]["mu"] * 100 for a in MARKET]])
     lim = max(3.0, np.abs(M).max())
-    im = ax.imshow(M, cmap="RdYlGn", vmin=-lim, vmax=lim, aspect="auto")
+    ax.imshow(M, cmap="RdYlGn", vmin=-lim, vmax=lim, aspect="auto")
     ax.set_xticks(range(3)); ax.set_xticklabels(MARKET)
     ax.set_yticks(range(len(rows))); ax.set_yticklabels([MODEL_LABEL.get(m, "CONSENSUS") for m in rows], fontsize=9)
     for i in range(M.shape[0]):
@@ -1019,98 +1189,79 @@ def chart_models(mv, cal, rel, path):
                     fontweight="bold" if i == len(rows) - 1 else "normal")
     ax.axhline(len(MODELS) - 0.5, color=FG, lw=1.5)
     ax.grid(False)
-    ax.set_title("Calibrated 1M Expected Return by Model", fontweight="bold")
-    # 2) OOS skill & weights
+    ax.set_title("Calibrated 1M Expected Return by Model", fontweight="bold", fontsize=11)
+
     ax = fig.add_subplot(gs[0, 1])
     r2 = [cal["r2"][m] * 100 if cal["ok"] else 0 for m in MODELS]
-    bars = ax.barh([MODEL_LABEL[m] for m in MODELS], r2, color="#38B6FF", alpha=0.9)
+    bars = ax.barh([MODEL_LABEL[m] for m in MODELS], r2, color=ACCENT, alpha=0.9)
     ax.axvline(0, color="white", lw=0.8)
     for b, m in zip(bars, MODELS):
         ax.text(max(b.get_width(), 0) + 0.1, b.get_y() + b.get_height() / 2,
                 f"w={cal['w'][m] * 100:.0f}%  b={cal['beta'][m]:.2f}", va="center", fontsize=8)
     ax.invert_yaxis()
-    ax.set_xlabel("Out-of-sample R² (%)  — walk-forward")
-    ax.set_title(f"Model Skill & Weight (n={cal['n_obs']} OOS forecasts)", fontweight="bold")
-    # 3) regime stress
+    ax.set_xlabel("Out-of-sample R2 (%) - walk-forward")
+    ax.set_title(f"Model Skill & Weight (n={cal['n_obs']})", fontweight="bold", fontsize=11)
+
     ax = fig.add_subplot(gs[1, 0])
     x = np.arange(3)
-    ax.bar(x - 0.18, [mv[a]["p_stress"] * 100 for a in MARKET], 0.36, color="#EF4444", label="Now")
-    ax.bar(x + 0.18, [mv[a]["p_stress_h"] * 100 for a in MARKET], 0.36, color="#F59E0B", label="Avg next month")
+    ax.bar(x - 0.18, [mv[a]["p_stress"] * 100 for a in MARKET], 0.36, color=RED, label="Now")
+    ax.bar(x + 0.18, [mv[a]["p_stress_h"] * 100 for a in MARKET], 0.36, color=AMBER, label="Avg next month")
     for i, a in enumerate(MARKET):
-        ax.text(i, max(mv[a]["p_stress"], mv[a]["p_stress_h"]) * 100 + 2, f"vol ×{mv[a]['vol_ratio']:.1f}",
+        ax.text(i, max(mv[a]["p_stress"], mv[a]["p_stress_h"]) * 100 + 2, f"vol x{mv[a]['vol_ratio']:.1f}",
                 ha="center", fontsize=8)
     ax.set_xticks(x); ax.set_xticklabels(MARKET); ax.set_ylim(0, 115)
     ax.set_ylabel("%"); ax.legend(frameon=False, fontsize=8)
-    ax.set_title("High-Volatility Regime Probability (HMM)", fontweight="bold")
-    # 4) relative value + agreement
+    ax.set_title("High-Volatility Regime Probability (HMM)", fontweight="bold", fontsize=11)
+
     ax = fig.add_subplot(gs[1, 1])
-    labs = ["TEPIX / USD", "Gold18 / USD"]
-    hi_txt = max(abs(rel["TEPIX"]["z"]), abs(rel["Gold18"]["z"]), 1.5) + 0.5
-    zs = [rel["TEPIX"]["z"], rel["Gold18"]["z"]]
-    cols = ["#EF4444" if z > 1 else "#34D399" if z < -1 else "#9CA3AF" for z in zs]
-    ax.bar(labs, zs, color=cols, width=0.45)
+    labs = ["TEPIX/USD", "Gold18/USD", "TEPIX\n200d-MA Z", "Gold18\n200d-MA Z", "USD\n200d-MA Z"]
+    zs = [rel["TEPIX"]["z"], rel["Gold18"]["z"], vals["TEPIX"]["z"], vals["Gold18"]["z"], vals["USD"]["z"]]
+    cols = [RED if z > 1 else GREEN if z < -1 else "#9CA3AF" for z in zs]
+    ax.bar(labs, zs, color=cols, width=0.55)
     ax.axhline(0, color="white", lw=0.8)
-    for i, a in enumerate(("TEPIX", "Gold18")):
-        ax.text(i, hi_txt, f"Z={zs[i]:+.2f}\npull {rel[a]['pull'] * 100:+.1f}%",
-                ha="center", va="top", fontsize=9)
-    lo, hi = min(zs + [-1.5]) - 0.7, max(zs + [1.5]) + 0.7
+    lo, hi = min(zs + [-1.5]) - 0.9, max(zs + [1.5]) + 0.9
     ax.set_ylim(lo, hi)
-    ax.set_title("Relative Value in Dollar Terms (Z of log ratio)\n"
-                 "Agreement: " + "  |  ".join(f"{a} {mv[a]['agree'] * 100:.0f}%" for a in MARKET),
-                 fontweight="bold", fontsize=10)
-    fig.suptitle("SAINVEST_  |  Multi-Model Valuation", fontsize=15, fontweight="bold")
-    fig.savefig(path, dpi=150, bbox_inches="tight")
+    for i, z in enumerate(zs):
+        ax.text(i, z + (0.12 if z >= 0 else -0.12), f"{z:+.2f}", ha="center", va="bottom" if z >= 0 else "top", fontsize=9)
+    ax.tick_params(axis="x", labelsize=8)
+    ax.set_title("Relative Value (USD terms) & 200d-MA Z", fontweight="bold", fontsize=11)
+    fig.savefig(path, dpi=140)
     plt.close(fig)
 
 
 # ============================================================
-# TELEGRAM
+# TELEGRAM  (images only - no extra text)
 # ============================================================
-def tg_photo(path, caption):
+def tg_photo(path, caption=""):
     if DRY_RUN:
-        print(f"[DRY_RUN] photo {path}: {caption[:80]!r}")
+        print(f"[DRY_RUN] photo {path}")
         return
+    data = {"chat_id": CHAT_ID}
+    if caption:
+        data.update({"caption": caption[:1000], "parse_mode": "HTML"})
     with open(path, "rb") as f:
-        r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-                          data={"chat_id": CHAT_ID, "caption": caption[:1000], "parse_mode": "HTML"},
+        r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto", data=data,
                           files={"photo": f}, timeout=60)
     if r.status_code != 200:
         print("Telegram error:", r.text)
     r.raise_for_status()
 
 
-def tg_text(text):
-    if DRY_RUN:
-        print("[DRY_RUN] text sent")
-        return
-    r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                      data={"chat_id": CHAT_ID, "text": text[:4000], "parse_mode": "HTML",
-                            "disable_web_page_preview": True}, timeout=30)
-    if r.status_code != 200:
-        print("Telegram error:", r.text)
-    r.raise_for_status()
-
-
-def z_label(z):
-    if z >= 2: return "🔴🔴 خیلی گران"
-    if z >= 1: return "🔴 گران"
-    if z >= 0.5: return "🟠 کمی گران"
-    if z > -0.5: return "⚪ نزدیک روند"
-    if z > -1: return "🟢 کمی ارزان"
-    if z > -2: return "🟢🟢 ارزان"
-    return "🟢🟢🟢 خیلی ارزان"
-
-
 # ============================================================
 # MAIN
 # ============================================================
 def main():
-    px = load_market()
-    regs, anas = {}, {}
+    px = demo_market() if DEMO else load_market()
+
+    suites, vals = {}, {}
     for a in MARKET:
-        regs[a] = regression_layer(px[a])
-        anas[a] = analog_stats(regs[a])
-        print(a, f"z={regs[a]['z_now']:+.2f}", anas[a])
+        t = (px.index - px.index[0]).days.values.astype(float)
+        suites[a] = regression_suite(t, np.log(px[a].values))
+        vals[a] = valuation_metrics(px[a])
+        vals[a]["score"] = 0.5 * suites[a]["z"] + 0.5 * vals[a]["z"]       # composite cheap/expensive score
+        print(a, f"trend Z={suites[a]['z']:+.2f} | 200d-MA dist={vals[a]['dist']:+.1f}% Z={vals[a]['z']:+.2f}"
+                 f" | score={vals[a]['score']:+.2f} | trends:",
+              {k: f"{r['z_now']:+.2f}" for k, r in suites[a]["k"].items()})
 
     cal = calibrate_models(px)
     mv = multi_model_view(px, cal)
@@ -1134,6 +1285,10 @@ def main():
         "black_litterman": w_bl,
         "mean_cvar": mean_cvar(sims),
         "kelly_half": kelly_half(sims),
+        "sortino": max_sortino(sims, FI_MONTHLY),
+        "omega": max_omega(sims, FI_MONTHLY),
+        "mv_skew": mv_skew(sims, FI_MONTHLY),
+        "val_tilt": valuation_tilt(vals, mv, sims, FI_MONTHLY),
         "erc": w_erc,
         "hrp": hrp(cov),
         "max_div": max_div(cov),
@@ -1144,68 +1299,18 @@ def main():
     fs = portfolio_stats(final, sims)
     front = frontier(mu, cov)
 
-    chart_regression(px, regs, "pf_regression.png")
-    chart_models(mv, cal, rel, "pf_models.png")
+    chart_portfolio(final, fs, mu, liq, "pf_portfolio.png")
+    chart_valuation(px, suites, vals, "pf_valuation.png")
+    chart_models(mv, cal, rel, vals, "pf_models.png")
     chart_frontier(mu, cov, methods, front, "pf_frontier.png")
-    chart_allocation(methods, fs, sims, liq, "pf_allocation.png")
 
-    now = datetime.now(TEHRAN).strftime("%Y-%m-%d")
-    lev_w = float(final[LEV_IDX].sum())
-    eff_exp = float(final[:3].sum() + LEVERAGE * lev_w)
-    alloc_lines = "\n".join(f"▪️ {ASSETS_FA[a]}: <b>{x * 100:.0f}٪</b>"
-                            for a, x in sorted(zip(ASSETS, final), key=lambda t: -t[1]) if x >= 0.005)
+    for a, x in sorted(zip(ASSETS, final), key=lambda t: -t[1]):
+        print(f"  {a:12s} {x * 100:5.1f}%   exp 1M {mu[IDX[a]] * 100:+.1f}%")
+    print(f"Portfolio expected 1M return {fs['mean'] * 100:+.1f}% | median {fs['q50'] * 100:+.1f}% | "
+          f"VaR95 {fs['var95'] * 100:.1f}% | P(beat FI) {fs['p_beat_fi'] * 100:.0f}%")
 
-    tg_photo("pf_allocation.png",
-             f"💼 <b>پرتفوی پیشنهادی یک‌ماهه</b> | {now}\n\n{alloc_lines}\n\n"
-             f"بازده مورد انتظار: <b>{pct(fs['mean'])}</b> | VaR 95٪: {pct(-fs['var95'])}")
-    tg_photo("pf_models.png",
-             "🧠 <b>ارزش‌سنجی چندمدلی</b>\nمیانگین وزنی ۵ مدل؛ وزن هر مدل بر پایه عملکرد خارج‌از‌نمونه (Walk-Forward)")
-    tg_photo("pf_regression.png",
-             "📐 <b>ارزش‌گذاری رگرسیونی</b>\nفاصله قیمت از خط روند بلندمدت (باندهای ±۱ و ±۲ سیگما)")
-    tg_photo("pf_frontier.png",
-             "🎯 <b>مرز کارا و مدل‌های چینش</b>\n⭐ نقطه قرمز = ترکیب نهایی مدل‌ها")
-
-    rows = []
-    for a in MARKET:
-        r, an, m = regs[a], anas[a], mv[a]
-        pu = f"{an['p_up'] * 100:.0f}٪ (n={an['n']})" if an["p_up"] is not None else "نمونه کم"
-        rows.append(f"<b>{ASSETS_FA[a]}</b>: {z_label(r['z_now'])} | Z={r['z_now']:+.2f}\n"
-                    f"   اجماع مدل‌ها: {pct(m['mu'])} | هم‌جهتی مدل‌ها: {m['agree'] * 100:.0f}٪ | "
-                    f"احتمال رژیم پرنوسان: {m['p_stress'] * 100:.0f}٪\n"
-                    f"   بازده مورد انتظار سناریوها: {pct(sims[:, IDX[a]].mean())} | احتمال رشد در موارد مشابه: {pu}")
-    cal_line = ("، ".join(f"{MODEL_LABEL[m].split(' (')[0]} {cal['w'][m] * 100:.0f}٪" for m in MODELS)
-                if cal["ok"] else "وزن برابر (تاریخچه کوتاه)")
-    rel_lines = "\n".join(
-        f"• {ASSETS_FA[a]} به دلار: Z={rel[a]['z']:+.2f} (صدک {rel[a]['pctile']:.0f}) | بازگشت به میانگین {pct(rel[a]['pull'])}"
-        for a in ("TEPIX", "Gold18"))
-    txt = (
-        f"📊 <b>جزئیات تحلیل | {now}</b>\n\n" + "\n".join(rows) + "\n\n"
-        f"🔹 درآمد ثابت: {pct(FI_MONTHLY)} ماهانه (فرض ورودی)\n\n"
-        f"🧠 <b>ارزش نسبی (به قیمت دلاری)</b>\n{rel_lines}\n"
-        f"وزن مدل‌ها (بر اساس دقت خارج‌از‌نمونه): {cal_line}\n\n"
-        f"⚡ <b>موقعیت‌های اهرمی ×{LEVERAGE:.0f}</b> (هزینه تأمین مالی {pct(LEV_FINANCING_MONTHLY)}/ماه روی بخش قرضی)\n"
-        f"• شاخص کل ×۴: بازده مورد انتظار {pct(mu[IDX['TEPIX_4x']])} | احتمال لیکویید شدن در ۱ ماه: "
-        f"{liq['TEPIX_4x'] * 100:.1f}٪\n"
-        f"• طلا ×۴: بازده مورد انتظار {pct(mu[IDX['Gold18_4x']])} | احتمال لیکویید شدن در ۱ ماه: "
-        f"{liq['Gold18_4x'] * 100:.1f}٪\n"
-        f"• سقف مجموع وزن اهرمی: {LEV_GROUP_CAP * 100:.0f}٪ | وزن اهرمی پیشنهادی: {lev_w * 100:.0f}٪ "
-        f"(مواجهه مؤثر پرتفوی ≈ {eff_exp * 100:.0f}٪ از سرمایه)\n\n"
-        f"<b>ریسک و احتمالات پرتفوی نهایی (۱ ماه):</b>\n"
-        f"• میانگین: {pct(fs['mean'])} | میانه: {pct(fs['q50'])}\n"
-        f"• بازه ۱۰–۹۰٪: {pct(fs['q10'])} تا {pct(fs['q90'])}\n"
-        f"• احتمال زیان: {fs['p_loss'] * 100:.0f}٪ | احتمال بهتر از درآمد ثابت: {fs['p_beat_fi'] * 100:.0f}٪\n"
-        f"• VaR 95٪: {pct(-fs['var95'])} | CVaR 95٪: {pct(-fs['cvar95'])}\n"
-        f"• نسبت شارپ ماهانه: {fs['sharpe']:.2f}\n\n"
-        f"<b>مدل‌های ارزش‌سنجی:</b> رگرسیون+آنالوگ، فیلتر کالمن (روند حالت‌فضا)، رژیم‌سوئیچینگ HMM، مومنتوم نرمال‌شده با نوسان، "
-        f"رانش EWMA؛ ترکیب با کالیبراسیون Walk-Forward و عدم‌قطعیت پارامتر در شبیه‌سازی.\n"
-        f"<b>مدل‌های چینش:</b> Resampled Max-Sharpe، Black-Litterman (پرایور ریسک‌پریتی)، Mean-CVaR، نیم‌کلی، "
-        f"Risk Parity، HRP، حداکثر تنوع، حداقل واریانس؛ وزن نهایی ترکیب وزنی این مدل‌هاست. "
-        f"شبیه‌سازی مسیرمحور: FHS + Block Bootstrap ({N_SIMS:,} مسیر).\n\n"
-        f"⚠️ بازده درآمد ثابت و پارامترهای اهرم (کارمزد، هزینه تأمین مالی، حد لیکویید) فرض ورودی است، نه داده بازار. "
-        f"این گزارش تحلیل آماری است و توصیه سرمایه‌گذاری نیست."
-    )
-    print(txt)
-    tg_text(txt)
+    for p in ("pf_portfolio.png", "pf_valuation.png", "pf_models.png", "pf_frontier.png"):
+        tg_photo(p)
     print("Done.")
 
 
