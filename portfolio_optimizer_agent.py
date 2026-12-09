@@ -17,6 +17,10 @@ What changed in v2
  3) Distance from the 200-day moving average = new valuation yardstick (distance %, Z of the
     distance, percentile, 60-day rolling Z) AND a 6th return model ("ma200": mean-reversion of the
     log-distance, AR(1)); it is calibrated walk-forward like the other 5 models.
+ 3b) Extra valuation tools (from the other agents): rolling OUT-OF-SAMPLE fair value (USD vs Kara fund,
+    Gold & TEPIX vs USD, no look-ahead) + ADF/OU half-life, Swing (adaptive RSI), Robust state, Jalali
+    seasonality.  Composite cheap/expensive score = trend Z 30% + 200d-MA Z 25% + fair-value Z 35% + Swing 10%.
+    Kara is used ONLY as a valuation driver for USD (not a portfolio asset).  Env: KARA_SYMBOLS.
  4) More allocation models (ensemble of 12): Resampled MSR, Black-Litterman, Mean-CVaR, Half-Kelly,
     ERC, HRP, Max-Diversification, Min-Variance  +  Mean-Variance-Skew (downside-risk), Sortino-max,
     Omega-max, Valuation-tilt (cheapness score).  Blend weights are fixed in ENSEMBLE.
@@ -51,7 +55,7 @@ import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 from matplotlib.patches import FancyBboxPatch
 from matplotlib.lines import Line2D
-from matplotlib.ticker import FuncFormatter, NullFormatter
+from matplotlib.ticker import FuncFormatter, NullFormatter, LogLocator
 import scipy.optimize as sco
 import scipy.sparse as sp
 from scipy.cluster.hierarchy import linkage, leaves_list
@@ -691,6 +695,297 @@ def relative_value(px):
 
 
 # ============================================================
+# A3. EXTRA VALUATION TOOLS (ported from the other agents)
+#     rolling out-of-sample fair value (+ADF/OU), Swing(RSI), Robust state machine, Jalali seasonality
+# ============================================================
+KARA_SYMBOLS = os.getenv("KARA_SYMBOLS", "کارا").split(",")      # Kara = fixed-income fund (valuation driver only)
+ROLL_WINDOW = 480            # rolling regression window (~2 trading years)
+MIN_HIST_FOR_THRESH = 120
+
+
+def _parse_dates(values):
+    """Gregorian or Jalali ('YYYY/MM/DD', int YYYYMMDD, date) -> DatetimeIndex."""
+    out = []
+    for v in values:
+        try:
+            if hasattr(v, "year") and hasattr(v, "month"):
+                y, m, d = v.year, v.month, v.day
+            else:
+                txt = str(v).strip().replace("/", "-")[:10]
+                if txt.isdigit() and len(txt) == 8:
+                    y, m, d = int(txt[:4]), int(txt[4:6]), int(txt[6:8])
+                else:
+                    y, m, d = (int(p) for p in txt.split("-")[:3])
+            if y < 1700:
+                import jdatetime
+                g = jdatetime.date(y, m, d).togregorian()
+                out.append(pd.Timestamp(g.year, g.month, g.day))
+            else:
+                out.append(pd.Timestamp(y, m, d))
+        except Exception:  # noqa
+            out.append(pd.NaT)
+    return pd.DatetimeIndex(out)
+
+
+def fetch_kara():
+    """Kara (fixed-income fund) close prices via oxtapus (tsetmc).  Used ONLY as a valuation driver for USD."""
+    if ox is None:
+        print("Kara: oxtapus not installed -> USD fair value vs Kara skipped")
+        return None
+    ns = getattr(ox, "tsetmc", None)
+    fn = ns.daily_prices if ns is not None and hasattr(ns, "daily_prices") else getattr(ox, "daily_prices", None)
+    if fn is None:
+        print("Kara: oxtapus has no daily_prices -> skipped")
+        return None
+    for sym in [s.strip() for s in KARA_SYMBOLS if s.strip()]:
+        for st in ("1400/01/01", "2021-03-21"):
+            for kw in ({"progress": False}, {}):
+                try:
+                    res = fn([sym], start=st, **kw)
+                    if hasattr(res, "data") and not hasattr(res, "to_dict"):
+                        res = res.data
+                    df = pd.DataFrame(res.to_dict(as_series=False))
+                    cols = {str(c).lower(): c for c in df.columns}
+                    ccol = next((cols[k] for k in ("close_price", "final_price", "last_price", "close") if k in cols), None)
+                    dcol = next((cols[k] for k in ("trading_date", "date", "j_date", "jalali_date") if k in cols), None)
+                    if ccol is None or dcol is None or df.empty:
+                        continue
+                    s = pd.Series(pd.to_numeric(df[ccol], errors="coerce").values, index=_parse_dates(df[dcol])).dropna()
+                    s = _clean(s[~s.index.isna()])
+                    if len(s) >= 250:
+                        print(f"Kara '{sym}' -> {len(s)} rows ({s.index[0].date()} .. {s.index[-1].date()})")
+                        return s
+                except Exception as e:  # noqa
+                    print(f"Kara '{sym}' failed: {type(e).__name__} {str(e)[:100]}")
+    print("Kara: no data -> USD fair value vs Kara skipped")
+    return None
+
+
+def demo_kara(idx, seed=5):
+    rng = np.random.default_rng(seed)
+    return pd.Series(1000 * np.exp(np.cumsum(rng.normal(0.0011, 0.0006, len(idx)))), index=idx)
+
+
+def rolling_fair_value(lnY, lnX, W):
+    """ln Y = a + b ln X, re-estimated every day on the previous W rows only (no look-ahead)."""
+    n = len(lnY)
+    a_arr, b_arr, r2_arr, fair = (np.full(n, np.nan) for _ in range(4))
+    for t in range(W, n):
+        yw, xw = lnY[t - W:t], lnX[t - W:t]
+        X = np.column_stack([np.ones(W), xw])
+        coef, *_ = np.linalg.lstsq(X, yw, rcond=None)
+        res = yw - X @ coef
+        a_arr[t], b_arr[t] = coef
+        r2_arr[t] = 1 - res.var() / yw.var() if yw.var() > 0 else np.nan
+        fair[t] = coef[0] + coef[1] * lnX[t]
+    return {"fair": fair, "e": lnY - fair, "b": b_arr, "r2": r2_arr}
+
+
+def adf_test(x):
+    x = np.asarray(x, float)
+    try:
+        from statsmodels.tsa.stattools import adfuller
+        stat, p, _, _, crit, _ = adfuller(x, autolag="AIC")
+        return {"stat": float(stat), "crit5": float(crit["5%"]), "stationary": bool(stat < crit["5%"])}
+    except Exception:  # noqa
+        dx = np.diff(x)
+        y = dx[1:]
+        X = np.column_stack([np.ones(len(y)), x[1:-1], dx[:-1]])
+        coef, *_ = np.linalg.lstsq(X, y, rcond=None)
+        res = y - X @ coef
+        s2 = res @ res / (len(y) - 3)
+        se = np.sqrt(s2 * np.linalg.inv(X.T @ X)[1, 1])
+        stat = coef[1] / se
+        return {"stat": float(stat), "crit5": -2.86, "stationary": bool(stat < -2.86)}
+
+
+def ou_fit(e):
+    e = np.asarray(e, float)
+    x0, x1 = e[:-1], e[1:]
+    X = np.column_stack([np.ones(len(x0)), x0])
+    (c, phi), *_ = np.linalg.lstsq(X, x1, rcond=None)
+    res = x1 - X @ np.array([c, phi])
+    sig = res.std(ddof=2)
+    phi_c = float(np.clip(phi, 1e-6, 0.9995))
+    half = np.log(2) / -np.log(phi_c) if phi < 0.9995 else np.inf
+    mu = c / (1 - phi) if abs(1 - phi) > 1e-9 else 0.0
+    return {"phi": phi_c, "mu": float(mu), "half_life": float(half), "sigma_eq": float(sig / np.sqrt(1 - phi_c ** 2))}
+
+
+def fair_value_view(y_ser, x_ser, driver):
+    """Out-of-sample fair value of y given driver x (USD vs Kara; Gold & TEPIX vs USD)."""
+    try:
+        df = pd.concat([y_ser.rename("y"), x_ser.rename("x")], axis=1, join="inner").dropna()
+        df = df[(df["y"] > 0) & (df["x"] > 0)]
+        if len(df) < 300:
+            print(f"fair value vs {driver}: only {len(df)} joint rows -> skipped")
+            return None
+        W = min(ROLL_WINDOW, len(df) // 2)
+        m = rolling_fair_value(np.log(df["y"].values), np.log(df["x"].values), W)
+        e = m["e"]
+        e_oos = e[W:]
+        if len(e_oos) < 120:
+            return None
+        ou, adf = ou_fit(e_oos), adf_test(e_oos)
+        z = float(np.clip((e[-1] - ou["mu"]) / ou["sigma_eq"], -4, 4))
+        return {"driver": driver, "dates": df.index, "price": df["y"].values, "fair": np.exp(m["fair"]), "e": e, "W": W,
+                "dev": float((math.exp(e[-1]) - 1) * 100), "z": z,
+                "pctile": float((e_oos[:-1] <= e_oos[-1]).mean() * 100), "ou": ou, "adf": adf,
+                "b": float(m["b"][-1]), "r2": float(m["r2"][-1]),
+                "q_lo": float(np.percentile(e_oos, 10)), "q_hi": float(np.percentile(e_oos, 90)),
+                "pull": float(-(1 - ou["phi"] ** H) * (e[-1] - ou["mu"]))}
+    except Exception as ex:  # noqa
+        print(f"fair value vs {driver} failed: {type(ex).__name__} {ex}")
+        return None
+
+
+def swing_last(close):
+    """Swing.mq5: Wilder RSI(14) smoothed by an adaptive (efficiency-ratio) filter. Returns last value (0-100)."""
+    c = np.asarray(close, float)
+    N_ = len(c)
+    if N_ < 21:
+        return float("nan")
+    b0 = np.full(N_, np.nan)
+    b2, b3, b4 = np.zeros(N_), np.zeros(N_), np.zeros(N_)
+
+    def rsi(i):
+        if b4[i] != 0.0:
+            return 100.0 - 100.0 / (1.0 + b3[i] / b4[i])
+        return 100.0 if b3[i] != 0.0 else 50.0
+    x = y = 0.0
+    for i in range(1, 15):
+        d = c[i] - c[i - 1]
+        if d > 0.0:
+            x += d
+        else:
+            y -= d
+    b3[14], b4[14] = x / 14.0, y / 14.0
+    b2[14] = rsi(14)
+    for i in range(15, N_):
+        d = c[i] - c[i - 1]
+        b3[i] = (b3[i - 1] * 13.0 + (d if d > 0.0 else 0.0)) / 14.0
+        b4[i] = (b4[i - 1] * 13.0 + (-d if d < 0.0 else 0.0)) / 14.0
+        b2[i] = rsi(i)
+    b0[16] = b2[16]
+    for i in range(17, N_):
+        n_ = abs(b2[i] - b2[i - 1]) + abs(b2[i - 1] - b2[i - 2]) + abs(b2[i - 2] - b2[i - 3])
+        e = abs(b2[i] - b2[i - 3]) / n_ if n_ != 0.0 else 0.0
+        k = e * 0.7777777777777778 + 0.2222222222222222
+        b0[i] = b0[i - 1] + k * k * (b2[i] - b0[i - 1])
+    return float(b0[-1])
+
+
+def robust_state(close_ser, period_seconds=86400):
+    """Robust.mq5 state machine (close-only bars: High=Low=Close).  Returns bull/bear state, last flip date, stop."""
+    c = close_ser.values[::-1].astype(float)
+    h = l = c
+    t = ((close_ser.index - pd.Timestamp("1970-01-01")) // pd.Timedelta(seconds=1)).values[::-1]
+    N_ = len(c)
+    if N_ <= 215:
+        return None
+    nan = np.nan
+    a7, a8 = np.full(N_, nan), np.full(N_, nan)
+    a7[N_ - 8] = a8[N_ - 8] = c[N_ - 8]
+    for i in range(N_ - 9, -1, -1):
+        v = sum(abs(c[i + j] - c[i + j + 1]) for j in range(8))
+        r = abs(c[i] - c[i + 8]) / v if v != 0.0 else 0.0
+        k = r * 0.5333333333333333 + 0.1333333333333333
+        a7[i] = c[i] * k * k + a7[i + 1] * (1.0 - k * k)
+        k = r * 0.2 + 0.1333333333333333
+        a8[i] = c[i] * k * k + a8[i + 1] * (1.0 - k * k)
+
+    def tr(i):
+        return max(h[i], c[i + 1]) - min(l[i], c[i + 1])
+
+    def tr_ma(period):
+        out = np.full(N_, nan)
+        s = N_ - period - 1
+        u = sum(tr(i) for i in range(N_ - 2, s - 1, -1))
+        out[s] = u / period
+        for i in range(s - 1, -1, -1):
+            out[i] = out[i + 1] + (tr(i) - tr(i + period)) / period
+        return out
+    a10, a11 = tr_ma(14), tr_ma(200)
+
+    def x0(i):
+        if not np.isnan(a11[i]):
+            return a11[i]
+        return a10[i] if not np.isnan(a10[i]) else 0.0
+    L = N_ - 15
+    a6, a9 = np.zeros(N_), np.zeros(N_)
+    for i in range(L, -1, -1):
+        a6[i] = max(a7[i], a8[i]) + x0(i)
+        a9[i] = min(a7[i], a8[i]) - x0(i)
+    a0, a4 = np.full(N_, nan), np.full(N_, nan)
+    q0, t0, last_ev = 0, 0, None
+    for i in range(L, -1, -1):
+        j = i + 1
+        if q0 == 61:
+            if c[j] < a4[j] - x0(j) * 0.1:
+                a0[i] = a6[i]; q0 = 173; t0 = t[j]; last_ev = (j, "SELL")
+            else:
+                a0[i] = max(a7[i], a8[i])
+                a4[i] = max(a4[j], a9[i]) if (t[i] - t0 > period_seconds) else a9[i]
+        elif q0 == 173:
+            if c[j] > a0[j] + x0(j) * 0.1:
+                a0[i] = max(a7[i], a8[i]); a4[i] = a9[i]; q0 = 61; t0 = t[j]; last_ev = (j, "BUY")
+            else:
+                a0[i] = min(a0[j], a6[i]) if (t[i] - t0 > period_seconds) else a6[i]
+        else:
+            if c[j] > a6[j] + x0(j) * 0.1:
+                a0[i] = max(a7[i], a8[i]); a4[i] = a9[i]; q0 = 61; t0 = t[j]; last_ev = (j, "BUY")
+            elif c[j] < a9[j] - x0(j) * 0.1:
+                a0[i] = a6[i]; q0 = 173; t0 = t[j]; last_ev = (j, "SELL")
+    if q0 == 0:
+        return {"state": "NONE", "since": None, "stop": None}
+    stop = float(a4[0] if q0 == 61 else a0[0])
+    since = close_ser.index[N_ - 1 - last_ev[0]] if last_ev else None
+    return {"state": "BULL" if q0 == 61 else "BEAR", "since": since, "stop": stop}
+
+
+def seasonality_next(s):
+    """Jalali-month seasonality: excess return (month minus that year's average month) of the NEXT month.
+    Informational only - with data since 1400 each month has only ~5 observations."""
+    try:
+        import jdatetime
+    except Exception:  # noqa
+        return None
+    try:
+        jd = [jdatetime.date.fromgregorian(date=ts.date()) for ts in s.index]
+        df = pd.DataFrame({"c": s.values, "jy": [d.year for d in jd], "jm": [d.month for d in jd]})
+        m = df.groupby(["jy", "jm"])["c"].last().reset_index()
+        tj = jdatetime.date.fromgregorian(date=datetime.now(TEHRAN).date())
+        m = m[~((m["jy"] == tj.year) & (m["jm"] == tj.month))].reset_index(drop=True)
+        m["period"] = m["jy"] * 12 + m["jm"] - 1
+        m["ret"] = np.log(m["c"]).diff()
+        m.loc[m["period"].diff() != 1, "ret"] = np.nan
+        m = m.dropna(subset=["ret"])
+        cnt = m.groupby("jy")["ret"].transform("count")
+        ym = m.groupby("jy")["ret"].transform("mean")
+        m = m[cnt >= 10].copy()
+        m["ex"] = m["ret"] - ym[m.index]
+        nxt = tj.month % 12 + 1
+        x = m.loc[m["jm"] == nxt, "ex"].values
+        if len(x) < 4:
+            return None
+        return {"month": nxt, "mean": float((math.exp(x.mean()) - 1) * 100), "win": float((x > 0).mean() * 100), "n": int(len(x))}
+    except Exception as e:  # noqa
+        print("seasonality failed:", e)
+        return None
+
+
+def composite_score(S, V, F, sw):
+    """Cheap/expensive score (positive = expensive): trend Z, 200d-MA Z, out-of-sample fair-value Z, Swing."""
+    parts = [(S["z"], 0.30), (V["z"], 0.25)]
+    if F is not None:
+        parts.append((F["z"], 0.35))
+    if sw == sw:
+        parts.append(((sw - 50.0) / 15.0, 0.10))
+    wsum = sum(w for _, w in parts)
+    return float(np.clip(sum(z * w for z, w in parts) / wsum, -4, 4))
+
+
+# ============================================================
 # C. SCENARIO ENGINE (FHS + block bootstrap)
 # ============================================================
 def ewma_sigma(r, lam=0.94):
@@ -994,16 +1289,16 @@ def chart_portfolio(w, fs, mu_assets, liq, path):
 
     axc = fig.add_axes([0.50, 0.40, 0.47, 0.48])
     axc.axis("off")
-    cw, ch, gx, gy = 0.47, 0.46, 0.03, 0.08
-    card(axc, 0.0, ch + gy, cw, ch, "EXPECTED RETURN (1M)", pct(fs["mean"]), GREEN if fs["mean"] >= 0 else RED,
+    cw, ch, gx, gy = 0.46, 0.46, 0.03, 0.08
+    card(axc, 0.015, ch + gy, cw, ch, "EXPECTED RETURN (1M)", pct(fs["mean"]), GREEN if fs["mean"] >= 0 else RED,
          sub=f"benchmark {pct(FI_MONTHLY, 0)}/month")
     card(axc, cw + gx, ch + gy, cw, ch, "MEDIAN OUTCOME (1M)", pct(fs["q50"]), ACCENT, sub="50th percentile")
-    card(axc, 0.0, 0.0, cw, ch, "LIKELY RANGE (P10 / P90)", f"{fs['q10'] * 100:+.0f}% / {fs['q90'] * 100:+.0f}%", FG,
+    card(axc, 0.015, 0.0, cw, ch, "LIKELY RANGE (P10 / P90)", f"{fs['q10'] * 100:+.0f}% / {fs['q90'] * 100:+.0f}%", FG,
          sub=f"VaR95 {pct(-fs['var95'], 0)}")
     card(axc, cw + gx, 0.0, cw, ch, "PROB. BEATING BENCHMARK", f"{fs['p_beat_fi'] * 100:.0f}%", GOLD,
          sub=f"prob. of loss {fs['p_loss'] * 100:.0f}%")
 
-    axt = fig.add_axes([0.03, 0.05, 0.94, 0.26])
+    axt = fig.add_axes([0.03, 0.10, 0.94, 0.22])
     axt.axis("off")
     rows, tot = [], 0.0
     for a, x in keep:
@@ -1029,9 +1324,103 @@ def chart_portfolio(w, fs, mu_assets, liq, path):
             if r == len(rows):
                 cell.set_facecolor(PANEL)
                 cell.set_text_props(color=GREEN if fs["mean"] >= 0 else RED, fontweight="bold")
-    fig.text(0.5, 0.012, "Model-based statistical output, not investment advice. Fixed-income return is an input assumption.",
+    fig.text(0.5, 0.012, "Model-based statistical output, not investment advice. The monthly benchmark return is an input assumption.",
              ha="center", fontsize=8, color=MUTED)
     fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def _human(v, _=None):
+    if v >= 1e9: return f"{v / 1e9:g}B"
+    if v >= 1e6: return f"{v / 1e6:g}M"
+    if v >= 1e3: return f"{v / 1e3:g}K"
+    return f"{v:g}"
+
+
+def chart_fairvalue(fvs, vals, suites, extras, path):
+    """Scorecard (cheap / expensive per asset) + rolling out-of-sample fair-value panels."""
+    fig = plt.figure(figsize=(13, 17))
+    brand_header(fig, "Cheap / Expensive Scorecard  |  Out-of-Sample Fair Value", y0=0.957)
+    axs = fig.add_axes([0.03, 0.80, 0.94, 0.14])
+    axs.axis("off")
+    cols = ["Asset", "Verdict", "Score", "Trend Z", "200d-MA dist (Z)", "Fair-value dev (pctile)",
+            "Half-life", "ADF", "Swing", "Robust", "Next-month season"]
+    rows, vcols = [], []
+    for a in MARKET:
+        V, F, X = vals[a], fvs.get(a), extras[a]
+        verdict, vc = zone_en(V["score"])
+        vcols.append(vc)
+        fv = f"{F['dev']:+.1f}% ({F['pctile']:.0f})" if F else "-"
+        hl = (f"{F['ou']['half_life']:.0f}d" if np.isfinite(F["ou"]["half_life"]) else "inf") if F else "-"
+        adf = ("mean-rev" if F["adf"]["stationary"] else "not stat.") if F else "-"
+        rb = X["robust"]
+        rbt = "-" if not rb or rb["state"] == "NONE" else rb["state"] + (f" {rb['since']:%y-%m-%d}" if rb["since"] is not None else "")
+        se = X["season"]
+        sea = f"{se['mean']:+.1f}% ({se['win']:.0f}% up, n={se['n']})" if se else "-"
+        rows.append([a, verdict, f"{V['score']:+.2f}", f"{suites[a]['z']:+.2f}", f"{V['dist']:+.1f}% ({V['z']:+.2f})",
+                     fv, hl, adf, f"{X['swing']:.0f}" if X["swing"] == X["swing"] else "-", rbt, sea])
+    tb = axs.table(cellText=rows, colLabels=cols, loc="center", cellLoc="center",
+                   colWidths=[0.07, 0.11, 0.06, 0.07, 0.12, 0.13, 0.07, 0.08, 0.06, 0.11, 0.12])
+    tb.auto_set_font_size(False)
+    tb.set_fontsize(8)
+    tb.scale(1, 2.6)
+    for (r, c), cell in tb.get_celld().items():
+        cell.set_edgecolor(GRID)
+        if r == 0:
+            cell.set_facecolor(PANEL)
+            cell.set_text_props(color=GOLD, fontweight="bold")
+        else:
+            cell.set_facecolor(BG)
+            cell.set_text_props(color=FG)
+            if c == 0:
+                cell.set_text_props(color=COLORS[MARKET[r - 1]], fontweight="bold")
+            if c in (1, 2):
+                cell.set_text_props(color=vcols[r - 1], fontweight="bold")
+    gs = GridSpec(3, 2, figure=fig, width_ratios=[2.6, 1.3], hspace=0.34, wspace=0.13,
+                  left=0.06, right=0.975, top=0.77, bottom=0.04)
+    thou = FuncFormatter(_human)
+    for i, a in enumerate(MARKET):
+        F = fvs.get(a)
+        ax = fig.add_subplot(gs[i, 0])
+        ax2 = fig.add_subplot(gs[i, 1])
+        if F is None:
+            ax.text(0.5, 0.5, f"{a}: fair value unavailable (driver data missing)", ha="center", color=MUTED,
+                    transform=ax.transAxes)
+            ax2.axis("off")
+            continue
+        n = len(F["dates"])
+        s0 = max(F["W"], n - 900)
+        dt = F["dates"][s0:]
+        price, fair = F["price"][s0:], F["fair"][s0:]
+        up, lo = fair * math.exp(F["q_hi"]), fair * math.exp(F["q_lo"])
+        ax.fill_between(dt, lo, up, color=ACCENT, alpha=0.08, lw=0)
+        ax.plot(dt, up, color=RED, lw=1, ls=":", alpha=0.7)
+        ax.plot(dt, lo, color=GREEN, lw=1, ls=":", alpha=0.7)
+        ax.fill_between(dt, up, np.maximum(price, up), color=RED, alpha=0.35, lw=0)
+        ax.fill_between(dt, lo, np.minimum(price, lo), color=GREEN, alpha=0.35, lw=0)
+        ax.plot(dt, fair, color=AMBER, lw=1.6, ls="--", label=f"Fair value (rolling OLS vs {F['driver']})")
+        ax.plot(dt, price, color=COLORS[a], lw=2, label=a)
+        ax.set_yscale("log")
+        ax.yaxis.set_major_locator(LogLocator(base=10, subs=(1, 2, 5), numticks=14))
+        ax.yaxis.set_major_formatter(thou)
+        ax.yaxis.set_minor_formatter(NullFormatter())
+        zone, zc = zone_en(vals[a]["score"])
+        ax.set_title(f"{a} vs {F['driver']}  |  deviation {F['dev']:+.1f}%  |  pctile {F['pctile']:.0f}  |  beta {F['b']:.2f}  R2 {F['r2']:.2f}",
+                     fontsize=10.5, color=zc, loc="left", fontweight="bold")
+        ax.legend(loc="upper left", frameon=False, fontsize=8)
+        dev = (np.exp(F["e"][s0:]) - 1) * 100
+        ax2.fill_between(dt, 0, dev, where=dev >= 0, color=RED, alpha=0.3, lw=0)
+        ax2.fill_between(dt, 0, dev, where=dev < 0, color=GREEN, alpha=0.3, lw=0)
+        ax2.plot(dt, dev, color=ACCENT, lw=1.2)
+        for q, col, lab in ((F["q_hi"], RED, "P90"), (F["q_lo"], GREEN, "P10")):
+            lv = (math.exp(q) - 1) * 100
+            ax2.axhline(lv, color=col, ls="--", lw=0.9)
+            ax2.text(dt[0], lv, f" {lab} {lv:+.0f}%", color=col, fontsize=8, va="bottom")
+        ax2.axhline(0, color=MUTED, lw=1)
+        ax2.scatter([dt[-1]], [dev[-1]], color=zc, s=55, zorder=5)
+        ax2.set_title("Deviation from fair value (%)", fontsize=10, loc="left")
+        ax2.tick_params(axis="x", labelsize=8, rotation=20)
+    fig.savefig(path, dpi=140)
     plt.close(fig)
 
 
@@ -1041,7 +1430,7 @@ def chart_valuation(px, suites, vals, path):
     gs = GridSpec(3, 2, figure=fig, width_ratios=[2.6, 1.3], hspace=0.34, wspace=0.13,
                   left=0.06, right=0.975, top=0.915, bottom=0.04)
     idx = px.index
-    thou = FuncFormatter(lambda v, _: f"{v:,.0f}")
+    thou = FuncFormatter(_human)
     for i, a in enumerate(MARKET):
         S, V = suites[a], vals[a]
         zone, zc = zone_en(V["score"])
@@ -1212,14 +1601,34 @@ def main():
         t = (px.index - px.index[0]).days.values.astype(float)
         suites[a] = regression_suite(t, np.log(px[a].values))
         vals[a] = valuation_metrics(px[a])
-        vals[a]["score"] = 0.5 * suites[a]["z"] + 0.5 * vals[a]["z"]       # composite cheap/expensive score
+
+    kara = demo_kara(px.index) if DEMO else fetch_kara()
+    fvs = {"USD": fair_value_view(px["USD"], kara, "Kara fund") if kara is not None else None,
+           "Gold18": fair_value_view(px["Gold18"], px["USD"], "USD"),
+           "TEPIX": fair_value_view(px["TEPIX"], px["USD"], "USD")}
+    extras = {}
+    for a in MARKET:
+        sw = swing_last(px[a].values)
+        try:
+            rb = robust_state(px[a])
+        except Exception as e:  # noqa
+            print("robust failed:", e)
+            rb = None
+        extras[a] = {"swing": sw, "robust": rb, "season": seasonality_next(px[a])}
+        vals[a]["score"] = composite_score(suites[a], vals[a], fvs.get(a), sw)
+        F = fvs.get(a)
         print(a, f"trend Z={suites[a]['z']:+.2f} | 200d-MA dist={vals[a]['dist']:+.1f}% Z={vals[a]['z']:+.2f}"
-                 f" | score={vals[a]['score']:+.2f} | trends:",
-              {k: f"{r['z_now']:+.2f}" for k, r in suites[a]["k"].items()})
+                 + (f" | fair-value dev={F['dev']:+.1f}% Z={F['z']:+.2f} pctile={F['pctile']:.0f}" if F else " | fair-value n/a")
+                 + f" | swing={sw:.0f} | SCORE={vals[a]['score']:+.2f} ({zone_en(vals[a]['score'])[0]})")
 
     cal = calibrate_models(px)
     mv = multi_model_view(px, cal)
     rel = relative_value(px)
+    for a in ("TEPIX", "Gold18"):      # blend the out-of-sample fair-value pull into the relative-value views
+        F = fvs.get(a)
+        if F:
+            rel[a]["pull"] = 0.5 * rel[a]["pull"] + 0.5 * F["pull"]
+            rel[a]["z"] = 0.5 * rel[a]["z"] + 0.5 * F["z"]
     mu_log = {a: mv[a]["mu"] for a in MARKET}
     mu_sd = {a: mv[a]["mu_sd"] for a in MARKET}
 
@@ -1254,6 +1663,7 @@ def main():
     front = frontier(mu, cov)
 
     chart_portfolio(final, fs, mu, liq, "pf_portfolio.png")
+    chart_fairvalue(fvs, vals, suites, extras, "pf_fairvalue.png")
     chart_valuation(px, suites, vals, "pf_valuation.png")
     chart_models(mv, cal, rel, vals, "pf_models.png")
     chart_frontier(mu, cov, methods, front, "pf_frontier.png")
@@ -1263,7 +1673,7 @@ def main():
     print(f"Portfolio expected 1M return {fs['mean'] * 100:+.1f}% | median {fs['q50'] * 100:+.1f}% | "
           f"VaR95 {fs['var95'] * 100:.1f}% | P(beat benchmark) {fs['p_beat_fi'] * 100:.0f}%")
 
-    for p in ("pf_portfolio.png", "pf_valuation.png", "pf_models.png", "pf_frontier.png"):
+    for p in ("pf_portfolio.png", "pf_fairvalue.png", "pf_valuation.png", "pf_models.png", "pf_frontier.png"):
         tg_photo(p)
     print("Done.")
 
