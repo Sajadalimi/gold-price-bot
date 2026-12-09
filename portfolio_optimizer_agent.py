@@ -6,7 +6,8 @@ File: portfolio_optimizer_agent.py   (workflow: .github/workflows/portfolio_opti
 What changed in v2
 ------------------
  1) NO weight limits: every asset can take 0..100% (long-only, fully invested).
-    Assets (4): TEPIX, Gold 18k, USD, fixed-income fund.  Leveraged positions were removed.
+    Assets (3): TEPIX, Gold 18k, USD.  Fixed-income fund and leveraged positions were removed.
+    Data window: from 1400/01/01 (2021-03-21) to today.  FI_MONTHLY stays only as the monthly benchmark / risk-free hurdle.
  2) Exponential-growth aware valuation (inflation / liquidity growth):
         exp   : ln P = a + b t         (constant exponential growth, full history)
         bic   : ln P = poly(t), degree 1..3 chosen by BIC   (growth rate may change over time)
@@ -91,13 +92,12 @@ K_EFF = 6.0                  # shrink: weight of analog mean = n_eff / (n_eff + 
 BRAND = "SA Invest"
 LOGO_PATH = os.getenv("LOGO_PATH", "assets/sainvest_logo.png")
 
-FI_MONTHLY = 0.03            # fixed-income fund (assumption)
-FI_VOL = 0.002
+FI_MONTHLY = 0.03            # monthly benchmark / risk-free hurdle (assumption) - NOT a portfolio asset
+DATA_START = pd.Timestamp("2021-03-21")   # 1400/01/01 Jalali
 
-ASSETS = ["TEPIX", "Gold18", "USD", "FixedIncome"]
-ASSET_EN = {"TEPIX": "TEPIX (Stock Index)", "Gold18": "Gold 18k (gram)", "USD": "USD (Free Market)",
-            "FixedIncome": "Fixed-Income Fund"}
-COLORS = {"TEPIX": "#38B6FF", "Gold18": "#F5C242", "USD": "#34D399", "FixedIncome": "#A78BFA"}
+ASSETS = ["TEPIX", "Gold18", "USD"]
+ASSET_EN = {"TEPIX": "TEPIX (Stock Index)", "Gold18": "Gold 18k (gram)", "USD": "USD (Free Market)"}
+COLORS = {"TEPIX": "#38B6FF", "Gold18": "#F5C242", "USD": "#34D399"}
 N = len(ASSETS)
 IDX = {a: i for i, a in enumerate(ASSETS)}
 MARKET = ["TEPIX", "Gold18", "USD"]
@@ -347,6 +347,7 @@ def get_series(asset):
 
 def load_market():
     px = pd.concat({a: get_series(a) for a in MARKET}, axis=1, join="inner").dropna()
+    px = px[px.index >= DATA_START]          # only data from 1400/01/01 onward
     if len(px) < MIN_ROWS:
         raise RuntimeError(f"Aligned history too short: {len(px)} rows")
     print(f"Aligned history: {len(px)} rows, {px.index[0].date()} -> {px.index[-1].date()}")
@@ -719,8 +720,7 @@ def simulate(px, mu_log, mu_sd):
     cum = log_paths.cumsum(axis=1)
     spot = np.exp(cum[:, -1, :]) - 1
 
-    fi = FI_MONTHLY + FI_VOL * rng.standard_normal(N_SIMS)
-    out = np.column_stack([spot[:, 0], spot[:, 1], spot[:, 2], fi])
+    out = spot[:, :3]
     return out, sigma_now, {}
 
 
@@ -820,7 +820,7 @@ def max_div(cov):
 
 
 def kelly_half(sims, S=8000, seed=9):
-    """Growth-optimal (max E[log(1+w'r)]) on simulated paths, then half-Kelly toward fixed income."""
+    """Growth-optimal (max E[log(1+w'r)]) on simulated paths, then half-Kelly blended with min-variance."""
     rng = np.random.default_rng(seed)
     R = sims[rng.integers(0, len(sims), size=S)]
 
@@ -831,13 +831,11 @@ def kelly_half(sims, S=8000, seed=9):
         x = np.maximum(1 + R @ w, 1e-6)
         return -(R / x[:, None]).mean(0)
     wk = _solve(f, jac=g)
-    cash = np.zeros(N)
-    cash[IDX["FixedIncome"]] = 1.0
-    return project(0.5 * wk + 0.5 * cash)
+    return project(0.5 * wk + 0.5 * min_var(np.cov(sims.T) + 1e-9 * np.eye(N)))
 
 
 def max_sortino(sims, rf, S=6000, seed=21):
-    """max (E[r]-rf) / downside deviation (target = fixed-income return)."""
+    """max (E[r]-rf) / downside deviation (target = monthly benchmark)."""
     rng = np.random.default_rng(seed)
     R = sims[rng.integers(0, len(sims), size=S)]
 
@@ -875,20 +873,12 @@ def mv_skew(sims, rf, lam_sk=0.5, S=6000, seed=25):
 
 def valuation_tilt(vals, mv, sims, rf):
     """Tilt toward assets that are CHEAP on the composite valuation score (trend Z + 200d-MA Z) and whose
-    model consensus is positive (risk-scaled).  Fixed income takes the residual."""
+    model consensus is positive; risk-scaled (divide by volatility)."""
     sd = sims.std(0) + 1e-9
     raw = np.zeros(N)
     for a in MARKET:
-        cheap = max(-vals[a]["score"], 0.0)
-        tilt = cheap * (1.0 + max(mv[a]["mu"], 0.0) / max(mv[a]["sigma_H"], 1e-6))
+        tilt = math.exp(-vals[a]["score"]) * (1.0 + max(mv[a]["mu"], 0.0) / max(mv[a]["sigma_H"], 1e-6))
         raw[IDX[a]] = tilt / sd[IDX[a]]
-    tot = raw.sum()
-    if tot <= 1e-12:
-        out = np.zeros(N)
-        out[IDX["FixedIncome"]] = 1.0
-        return out
-    raw = raw / tot * min(1.0, 0.35 + 0.15 * tot * float(np.mean(sd[:3])) / 0.01)
-    raw[IDX["FixedIncome"]] = max(1.0 - raw.sum(), 0.0)
     return project(raw)
 
 
@@ -1006,11 +996,11 @@ def chart_portfolio(w, fs, mu_assets, liq, path):
     axc.axis("off")
     cw, ch, gx, gy = 0.47, 0.46, 0.03, 0.08
     card(axc, 0.0, ch + gy, cw, ch, "EXPECTED RETURN (1M)", pct(fs["mean"]), GREEN if fs["mean"] >= 0 else RED,
-         sub=f"vs fixed income {pct(FI_MONTHLY, 0)}")
+         sub=f"benchmark {pct(FI_MONTHLY, 0)}/month")
     card(axc, cw + gx, ch + gy, cw, ch, "MEDIAN OUTCOME (1M)", pct(fs["q50"]), ACCENT, sub="50th percentile")
     card(axc, 0.0, 0.0, cw, ch, "LIKELY RANGE (P10 / P90)", f"{fs['q10'] * 100:+.0f}% / {fs['q90'] * 100:+.0f}%", FG,
          sub=f"VaR95 {pct(-fs['var95'], 0)}")
-    card(axc, cw + gx, 0.0, cw, ch, "PROB. BEATING FIXED INCOME", f"{fs['p_beat_fi'] * 100:.0f}%", GOLD,
+    card(axc, cw + gx, 0.0, cw, ch, "PROB. BEATING BENCHMARK", f"{fs['p_beat_fi'] * 100:.0f}%", GOLD,
          sub=f"prob. of loss {fs['p_loss'] * 100:.0f}%")
 
     axt = fig.add_axes([0.03, 0.05, 0.94, 0.26])
@@ -1102,7 +1092,7 @@ def chart_frontier(mu, cov, methods, front, path):
     gs = GridSpec(1, 2, figure=fig, width_ratios=[1.7, 1], wspace=0.22, left=0.06, right=0.975, top=0.86, bottom=0.14)
     ax = fig.add_subplot(gs[0, 0])
     sc = ax.scatter(vols * 100, rets * 100, c=sh, cmap="viridis", s=10, alpha=0.55)
-    fig.colorbar(sc, ax=ax, pad=0.01).set_label("Sharpe (vs fixed income)")
+    fig.colorbar(sc, ax=ax, pad=0.01).set_label("Sharpe (vs benchmark)")
     if len(front):
         ax.plot(front[:, 0] * 100, front[:, 1] * 100, color=GOLD, lw=2.6, label="Efficient frontier")
     sd = np.sqrt(np.diag(cov))
@@ -1215,6 +1205,7 @@ def tg_photo(path, caption=""):
 # ============================================================
 def main():
     px = demo_market() if DEMO else load_market()
+    px = px[px.index >= DATA_START]
 
     suites, vals = {}, {}
     for a in MARKET:
@@ -1240,7 +1231,7 @@ def main():
     conf = {}
     for a in ASSETS:
         base = a
-        conf[a] = 0.9 if a == "FixedIncome" else float(np.clip(0.15 + 0.65 * mv[base]["agree"], 0.2, 0.8))
+        conf[a] = float(np.clip(0.15 + 0.65 * mv[base]["agree"], 0.2, 0.8))
     w_bl, mu_bl, pi_prior = black_litterman(sims, mu, conf, rel, w_erc, FI_MONTHLY)
 
     methods = {
@@ -1270,7 +1261,7 @@ def main():
     for a, x in sorted(zip(ASSETS, final), key=lambda t: -t[1]):
         print(f"  {a:12s} {x * 100:5.1f}%   exp 1M {mu[IDX[a]] * 100:+.1f}%")
     print(f"Portfolio expected 1M return {fs['mean'] * 100:+.1f}% | median {fs['q50'] * 100:+.1f}% | "
-          f"VaR95 {fs['var95'] * 100:.1f}% | P(beat FI) {fs['p_beat_fi'] * 100:.0f}%")
+          f"VaR95 {fs['var95'] * 100:.1f}% | P(beat benchmark) {fs['p_beat_fi'] * 100:.0f}%")
 
     for p in ("pf_portfolio.png", "pf_valuation.png", "pf_models.png", "pf_frontier.png"):
         tg_photo(p)
