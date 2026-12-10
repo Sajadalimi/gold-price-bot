@@ -65,8 +65,8 @@ requests>=2.31.0
 arabic-reshaper>=3.0.0
 python-bidi>=0.4.2
 matplotlib
-matplotlib
-oxtapus
+
+
 oxtapus>=1.1
 pandas
 numpy
