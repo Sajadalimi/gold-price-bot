@@ -1,0 +1,29 @@
+name: bootstrap_paths
+on:
+  schedule:
+    - cron: "30 5 * * 6"      # every Saturday 05:30 UTC (09:00 Tehran)
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: pip install numpy pandas requests "matplotlib>=3.11" jdatetime algotik_tse arabic-reshaper python-bidi
+      - name: Run agent
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python bootstrap_paths_agent.py
+      - name: Save data cache
+        run: |
+          git config user.name "sainvest-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add data/*.csv || true
+          git commit -m "update bootstrap data cache" || echo "nothing to commit"
+          git push || true
