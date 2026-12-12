@@ -92,9 +92,10 @@ def fetch_usd() -> pd.DataFrame:
     """Daily free-market USD (toman) from oxtapus/TGJU. Returns columns: date, toman."""
     import oxtapus as ox
 
-    df = ox.tgju.daily_prices("دلار", start="1403/01/01").to_pandas()
-    out = pd.DataFrame({"date": pd.to_datetime(df["trading_date"]),
-                        "toman": df["close_price"].astype(float) / 10})  # IRR -> toman
+    pl_df = ox.tgju.daily_prices("دلار", start="1403/01/01")
+    d = pl_df.select("trading_date", "close_price").to_dict(as_series=False)  # no pyarrow needed
+    out = pd.DataFrame({"date": pd.to_datetime(d["trading_date"]),
+                        "toman": pd.Series(d["close_price"], dtype="float64") / 10})  # IRR -> toman
     return out.dropna().sort_values("date").reset_index(drop=True)
 
 
