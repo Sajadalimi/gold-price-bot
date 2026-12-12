@@ -1,0 +1,19 @@
+name: ppp-oil-dollar-agent
+on:
+  schedule:
+    - cron: "30 5 * * 6"   # weekly, Saturday 05:30 UTC
+  workflow_dispatch:
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python ppp_oil_dollar_agent.py
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          M2_GROWTH_1405: "0.60"
