@@ -75,3 +75,11 @@ requests
 arabic-reshaper
 python-bidi
 arch
+oxtapus
+pandas
+numpy
+matplotlib
+requests
+arabic-reshaper
+python-bidi
+yfinance
