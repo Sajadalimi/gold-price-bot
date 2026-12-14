@@ -757,17 +757,44 @@ def yf_dl(ticker, period="2y"):
         return None
 
 
+def _oil_from_tgju(slugs):
+    """Fallback source (no yfinance needed): tgju.org indicator history (USD)."""
+    for slug in slugs:
+        try:
+            x = try_tgju_direct(slug)
+            if x is not None and len(x) > 60:
+                print(f"  oil data fallback: tgju '{slug}' -> {len(x)} rows")
+                return x
+        except Exception as e:  # noqa
+            print(f"  tgju '{slug}' failed: {str(e)[:90]}")
+    return None
+
+
 def load_oil():
-    """Brent (+gold, WTI, OVX, DXY) from yfinance, cut at WAR_START.  Returns (df, curve contracts)."""
+    """Brent (+gold, WTI, OVX, DXY), cut at WAR_START.  Sources: yfinance first, then tgju.org (Brent / gold ounce).
+    Returns (df, curve contracts)."""
     tick = {"oil": OIL_TICKER, "gold": "GC=F", "wti": "CL=F", "ovx": "^OVX", "dxy": "DX-Y.NYB"}
     ser = {}
+    if yf is None:
+        print("[WARN] yfinance is not installed -> using tgju.org fallbacks (add `pip install yfinance` to the workflow)")
     for k, tk in tick.items():
-        s = yf_dl(tk)
-        if s is not None:
-            ser[k] = s
-            print(f"  oil data {k}: {tk} ({len(s)} rows)")
+        s_ = yf_dl(tk)
+        if s_ is not None:
+            ser[k] = s_
+            print(f"  oil data {k}: {tk} ({len(s_)} rows)")
     if "oil" not in ser:
-        raise RuntimeError(f"Oil data ({OIL_TICKER}) unavailable - install yfinance / check network")
+        env = os.getenv("OIL_TGJU_SLUG")
+        x = _oil_from_tgju(([env] if env else []) + ["oil_brent", "brent", "oil_brent_fut"])
+        if x is not None:
+            ser["oil"] = x
+    if "gold" not in ser:
+        env = os.getenv("GOLD_OUNCE_TGJU_SLUG")
+        x = _oil_from_tgju(([env] if env else []) + ["ons", "xauusd"])
+        if x is not None:
+            ser["gold"] = x
+    if "oil" not in ser:
+        raise RuntimeError("Brent data unavailable from yfinance and tgju.org. Install yfinance, or set OIL_TGJU_SLUG "
+                           "to the slug in the tgju.org/profile/<slug> URL of Brent.")
     df = pd.DataFrame(ser).sort_index().ffill(limit=5)
     df = df[df["oil"].notna() & (df.index >= WAR_START)]
     df["oil"] = df["oil"].where(df["oil"] > 5).ffill()
@@ -776,7 +803,7 @@ def load_oil():
     print(f"Oil window: {len(df)} rows, {df.index[0].date()} -> {df.index[-1].date()}")
     contracts = []
     try:
-        contracts = fetch_curve(df.index[-1])
+        contracts = fetch_curve(df.index[-1]) if yf is not None else []
         print("  curve contracts:", [c["sym"] for c in contracts])
     except Exception as e:  # noqa
         print("[WARN] curve fetch failed:", e)
