@@ -21,6 +21,11 @@ What changed in v2
     Gold & TEPIX vs USD, no look-ahead) + ADF/OU half-life, Swing (adaptive RSI), Robust state, Jalali
     seasonality.  Composite cheap/expensive score = trend Z 30% + 200d-MA Z 25% + fair-value Z 35% + Swing 10%.
     Kara is used ONLY as a valuation driver for USD (not a portfolio asset).  Env: KARA_SYMBOLS.
+ 3c) OIL (Brent) added as the 4th asset.  Oil is analysed ONLY from the start of the 2026 Iran-US war
+    (WAR_START, default 2026-02-28): same trend / 200d-MA / out-of-sample fair value (vs gold) / Swing / Robust
+    analyses on the post-war window, plus the Virtual-Barrels engine (momentum, carry from the futures curve,
+    value, conditional blending, reaction function) which enters oil's return consensus with weight VB_WEIGHT.
+    Oil's portfolio return is in Toman terms (Brent USD x USD/Toman, OIL_IN_TOMAN=1).  Needs: yfinance.
  4) More allocation models (ensemble of 12): Resampled MSR, Black-Litterman, Mean-CVaR, Half-Kelly,
     ERC, HRP, Max-Diversification, Min-Variance  +  Mean-Variance-Skew (downside-risk), Sortino-max,
     Omega-max, Valuation-tilt (cheapness score).  Blend weights are fixed in ENSEMBLE.
@@ -69,6 +74,10 @@ try:
     import oxtapus as ox
 except Exception:  # noqa
     ox = None
+try:
+    import yfinance as yf
+except Exception:  # noqa
+    yf = None
 
 warnings.filterwarnings("ignore")
 
@@ -99,12 +108,13 @@ LOGO_PATH = os.getenv("LOGO_PATH", "assets/sainvest_logo.png")
 FI_MONTHLY = 0.03            # monthly benchmark / risk-free hurdle (assumption) - NOT a portfolio asset
 DATA_START = pd.Timestamp("2021-03-21")   # 1400/01/01 Jalali
 
-ASSETS = ["TEPIX", "Gold18", "USD"]
-ASSET_EN = {"TEPIX": "TEPIX (Stock Index)", "Gold18": "Gold 18k (gram)", "USD": "USD (Free Market)"}
-COLORS = {"TEPIX": "#38B6FF", "Gold18": "#F5C242", "USD": "#34D399"}
+MARKET = ["TEPIX", "Gold18", "USD"]          # Iranian-market assets (data from 1400)
+ASSETS = MARKET + ["Oil"]                   # Oil = Brent, analysed only since the start of the 2026 war
+ASSET_EN = {"TEPIX": "TEPIX (Stock Index)", "Gold18": "Gold 18k (gram)", "USD": "USD (Free Market)",
+            "Oil": "Oil (Brent, Toman terms)"}
+COLORS = {"TEPIX": "#38B6FF", "Gold18": "#F5C242", "USD": "#34D399", "Oil": "#F472B6"}
 N = len(ASSETS)
 IDX = {a: i for i, a in enumerate(ASSETS)}
-MARKET = ["TEPIX", "Gold18", "USD"]
 # NO per-asset caps (long-only, fully invested)
 CAPS = np.ones(N)
 
@@ -378,11 +388,11 @@ TREND_LABEL = {"exp": "Exponential (full history)", "bic": "Log-poly (BIC degree
                "roll": f"Exponential ({ROLL_TREND}d rolling)"}
 
 
-def _fit_kind(t, y, kind):
+def _fit_kind(t, y, kind, roll=None):
     """Trend of ln(price) vs time.  exp: linear in log (constant exponential growth); bic: polynomial degree
     1..3 chosen by BIC (growth rate may drift); roll: linear in log on the last ROLL_TREND rows."""
     n = len(t)
-    s0 = max(0, n - ROLL_TREND) if kind == "roll" else 0
+    s0 = max(0, n - (roll or ROLL_TREND)) if kind == "roll" else 0
     tt, yy = t[s0:], y[s0:]
     tn = (tt - tt.mean()) / (tt.std() + 1e-12)
     if kind in ("exp", "roll"):
@@ -411,8 +421,8 @@ def _fit_kind(t, y, kind):
             "pctile": float((resid < resid[-1]).mean() * 100), "drift_H": float(drift_row * H)}
 
 
-def regression_suite(t, y):
-    ks = {k: _fit_kind(t, y, k) for k in TREND_KINDS}
+def regression_suite(t, y, roll=None):
+    ks = {k: _fit_kind(t, y, k, roll) for k in TREND_KINDS}
     return {"k": ks, "z": float(np.mean([r["z_now"] for r in ks.values()])),
             "pctile": float(np.mean([r["pctile"] for r in ks.values()])),
             "pull": float(np.mean([-(1 - r["b"] ** H) * r["resid"][-1] for r in ks.values()]))}
@@ -441,17 +451,17 @@ def expected_log_return(reg, ana, cap=0.35):
     return float(np.clip(mu, -cap, cap)), float(w), float(structural)
 
 
-def ma_distance(y):
-    """log-distance of price from its 200-day simple moving average (NaN for the first 199 rows)."""
+def ma_distance(y, minp=MA_WIN):
+    """log-distance of price from its 200-day simple moving average (NaN until `minp` rows are available)."""
     p = pd.Series(np.exp(y - y.max()))
-    return (np.log(p) - np.log(p.rolling(MA_WIN).mean())).values
+    return (np.log(p) - np.log(p.rolling(MA_WIN, min_periods=minp).mean())).values
 
 
-def ma_forecast(y):
+def ma_forecast(y, minp=MA_WIN, min_len=150):
     """Mean-reversion of the log-distance from the 200d MA (AR(1) around its own mean)."""
-    d = ma_distance(y)
+    d = ma_distance(y, minp)
     d = d[~np.isnan(d)]
-    if len(d) < 150:
+    if len(d) < min_len:
         return 0.0
     m = d.mean()
     x0, x1 = d[:-1] - m, d[1:] - m
@@ -459,9 +469,9 @@ def ma_forecast(y):
     return float(np.clip(-(1 - b ** H) * (d[-1] - m), -0.35, 0.35))
 
 
-def valuation_metrics(s):
+def valuation_metrics(s, minp=MA_WIN):
     """Distance from the 200d MA (%, Z, percentile) + 60d rolling Z of the log price."""
-    sma = s.rolling(MA_WIN).mean()
+    sma = s.rolling(MA_WIN, min_periods=minp).mean()
     d = np.log(s / sma).dropna()
     lp = np.log(s)
     rz = (lp.iloc[-1] - lp.rolling(60).mean().iloc[-1]) / lp.rolling(60).std().iloc[-1]
@@ -600,19 +610,19 @@ def sigma_next(r, sig):
     return float(math.sqrt(0.94 * sig[-1] ** 2 + 0.06 * r[-1] ** 2))
 
 
-def model_forecasts(t, y, kpar, hpar, hiters=8):
+def model_forecasts(t, y, kpar, hpar, hiters=8, short=False):
     """Raw 1-month log-return forecasts of every model using only data in (t, y)."""
     r = np.diff(y)
     sig = ewma_sigma(r)
     sd_d = sigma_next(r, sig)
-    regs = [_fit_kind(t, y, k) for k in TREND_KINDS]
+    regs = [_fit_kind(t, y, k, OIL_ROLL_ROWS if short else None) for k in TREND_KINDS]
     out = {"reg": float(np.clip(np.mean([expected_log_return(g, analog_stats(g))[0] for g in regs]), -0.35, 0.35))}
     out["kalman"], _ = kalman_forecast(y, kpar)
     hp = hmm_fit(r, hpar, iters=hiters)
     out["hmm"], p_now, p_h, ratio = hmm_forecast(r, hp)
     out["mom"] = momentum_forecast(y, sd_d)
     out["drift"] = drift_forecast(r)
-    out["ma200"] = ma_forecast(y)
+    out["ma200"] = ma_forecast(y, OIL_MA_MINP, 100) if short else ma_forecast(y)
     return out, sd_d * math.sqrt(H), hp
 
 
@@ -656,21 +666,30 @@ def calibrate_models(px):
     return {"beta": beta, "r2": r2, "ic": ic, "w": wd, "n_obs": len(Rn), "ok": True}
 
 
-def multi_model_view(px, cal):
-    """Final per-asset forecasts: calibrated, skill-weighted model consensus + dispersion + regime info."""
+def multi_model_view(series, cal, vb=None):
+    """Final per-asset forecasts: calibrated, skill-weighted model consensus + dispersion + regime info.
+    Oil (short post-war sample) reuses the betas / skill weights calibrated on the Iranian assets and adds the
+    Virtual-Barrels view with weight VB_WEIGHT."""
     out = {}
-    for a in MARKET:
-        s = px[a]
+    for a in ASSETS:
+        short = a == "Oil"
+        s = series[a]
         t = (s.index - s.index[0]).days.values.astype(float)
         y = np.log(s.values)
         r = np.diff(y)
         kpar = kalman_fit(y)
         hpar = hmm_fit(r, None, iters=40)
-        f, sigH, hpar = model_forecasts(t, y, kpar, hpar, hiters=1)
+        f, sigH, hpar = model_forecasts(t, y, kpar, hpar, hiters=1, short=short)
         _, p_now, p_h, vol_ratio = hmm_forecast(r, hpar)
         fc = {m: cal["beta"][m] * f[m] for m in MODELS}
         w = np.array([cal["w"][m] for m in MODELS])
         v = np.array([fc[m] for m in MODELS])
+        if short and vb is not None:
+            mu_vb = float(np.clip(vb["signal"] * 0.5 * sigH, -0.35, 0.35))     # half a sigma per unit of VB signal
+            fc["vb"] = mu_vb
+            f["vb"] = mu_vb
+            w = np.append(w * (1 - VB_WEIGHT), VB_WEIGHT)
+            v = np.append(v, mu_vb)
         mu = float(np.clip(w @ v, -0.35, 0.35))
         disp = float(math.sqrt(w @ (v - mu) ** 2))
         agree = float(w[np.sign(v) == np.sign(mu)].sum()) if mu != 0 else 0.5
@@ -678,7 +697,7 @@ def multi_model_view(px, cal):
                   "mu_sd": float(math.sqrt(disp ** 2 + (0.2 * sigH) ** 2)),
                   "p_stress": p_now, "p_stress_h": p_h, "vol_ratio": vol_ratio}
         print(a, f"consensus mu={mu:+.2%} disp={disp:.2%} agree={agree:.0%} stressP={p_now:.0%}",
-              {m: f"{fc[m]:+.1%}" for m in MODELS})
+              {m: f"{x:+.1%}" for m, x in fc.items()})
     return out
 
 
@@ -691,6 +710,235 @@ def relative_value(px):
         su = regression_suite(t, np.log(s.values))
         out[a] = {"z": su["z"], "pull": su["pull"], "pctile": su["pctile"]}
         print(f"{a}/USD z={su['z']:+.2f} pull={su['pull']:+.2%}")
+    return out
+
+
+# ============================================================
+# A4. OIL (Brent) - analysed ONLY from the start of the 2026 Iran-US war.
+#     Virtual Barrels engine (momentum, carry, value, conditional blending, reaction function)
+# ============================================================
+WAR_START = pd.Timestamp(os.getenv("WAR_START", "2026-02-28"))     # first US-Israeli strikes on Iran
+OIL_TICKER = os.getenv("OIL_TICKER", "BZ=F")                      # Brent front-month
+OIL_CURVE_ROOTS = [r.strip() for r in os.getenv("OIL_CURVE_ROOTS", "BZ,CL").split(",") if r.strip()]
+OIL_IN_TOMAN = os.getenv("OIL_IN_TOMAN", "1") == "1"              # portfolio return of oil = oil(USD) x USD/Toman
+VB_WEIGHT = 0.30                                                   # weight of the Virtual-Barrels view in oil's consensus
+OIL_ROLL_ROWS = 90                                                 # rolling exponential-trend window for the short oil sample
+OIL_MA_MINP = 60
+VB_TARGET_VOL, VB_MAX_LEV, VB_DEADBAND = 0.15, 1.5, 0.15
+VB_HIGH_VOL_PCT, VB_HIGH_VOL_HAIRCUT = 0.90, 0.75
+VB_MOM_LOOKBACKS = (21, 63, 126, 252)
+MONTH_CODES = "FGHJKMNQUVXZ"
+
+
+def _yf_close(df):
+    if df is None or len(df) == 0:
+        return None
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    if "Close" not in df.columns:
+        return None
+    s = df["Close"].dropna()
+    if s.empty:
+        return None
+    idx = pd.DatetimeIndex(s.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    s.index = idx.normalize()
+    return s[~s.index.duplicated(keep="last")]
+
+
+def yf_dl(ticker, period="2y"):
+    if yf is None:
+        return None
+    try:
+        return _yf_close(yf.download(ticker, period=period, interval="1d", auto_adjust=True, progress=False))
+    except Exception as e:  # noqa
+        print(f"[WARN] yfinance {ticker}: {e}")
+        return None
+
+
+def load_oil():
+    """Brent (+gold, WTI, OVX, DXY) from yfinance, cut at WAR_START.  Returns (df, curve contracts)."""
+    tick = {"oil": OIL_TICKER, "gold": "GC=F", "wti": "CL=F", "ovx": "^OVX", "dxy": "DX-Y.NYB"}
+    ser = {}
+    for k, tk in tick.items():
+        s = yf_dl(tk)
+        if s is not None:
+            ser[k] = s
+            print(f"  oil data {k}: {tk} ({len(s)} rows)")
+    if "oil" not in ser:
+        raise RuntimeError(f"Oil data ({OIL_TICKER}) unavailable - install yfinance / check network")
+    df = pd.DataFrame(ser).sort_index().ffill(limit=5)
+    df = df[df["oil"].notna() & (df.index >= WAR_START)]
+    df["oil"] = df["oil"].where(df["oil"] > 5).ffill()
+    if len(df) < 80:
+        raise RuntimeError(f"Oil history since {WAR_START.date()} too short: {len(df)} rows")
+    print(f"Oil window: {len(df)} rows, {df.index[0].date()} -> {df.index[-1].date()}")
+    contracts = []
+    try:
+        contracts = fetch_curve(df.index[-1])
+        print("  curve contracts:", [c["sym"] for c in contracts])
+    except Exception as e:  # noqa
+        print("[WARN] curve fetch failed:", e)
+    return df, contracts
+
+
+def fetch_curve(last_date, n=7):
+    """Walk forward through monthly NYMEX contracts; the first contract with a fresh last bar is M1."""
+    for root in OIL_CURVE_ROOTS:
+        contracts = []
+        y, m = last_date.year, last_date.month
+        for i in range(0, n + 4):
+            mm = m + i
+            yy = y + (mm - 1) // 12
+            mm = (mm - 1) % 12 + 1
+            sym = f"{root}{MONTH_CODES[mm - 1]}{str(yy)[-2:]}.NYM"
+            s = yf_dl(sym, period="1y")
+            if s is None or (last_date - s.index[-1]).days > 4:
+                continue
+            contracts.append({"sym": sym, "year": yy, "month": mm, "px": s, "last": float(s.iloc[-1])})
+            if len(contracts) == n:
+                break
+        if len(contracts) >= 2:
+            return contracts
+    return []
+
+
+def demo_oil(seed=9):
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range(WAR_START + pd.Timedelta(days=2), pd.Timestamp.today().normalize())
+    oil = 78 * np.exp(np.cumsum(rng.normal(0.0016, 0.022, len(idx))))
+    gold = 5000 * np.exp(np.cumsum(rng.normal(0.0004, 0.01, len(idx))))
+    df = pd.DataFrame({"oil": oil, "gold": gold, "ovx": 55 + rng.normal(0, 4, len(idx))}, index=idx)
+    contracts = [{"sym": f"DEMO{i}", "year": 2027, "month": i + 1, "px": df["oil"] * (1 - 0.012 * i),
+                  "last": float(df["oil"].iloc[-1] * (1 - 0.012 * i))} for i in range(6)]
+    return df, contracts
+
+
+def vb_realized_vol(px):
+    r = np.log(px).diff()
+    v20 = r.ewm(span=20, min_periods=15).std() * math.sqrt(252)
+    v60 = r.ewm(span=60, min_periods=40).std() * math.sqrt(252)
+    return np.maximum(v20, v60), v20, v60
+
+
+def vb_momentum_series(px):
+    """Average of tanh(vol-normalised return t-stat) across look-backs (only those available in the window)."""
+    r = np.log(px).diff()
+    vol_d = r.ewm(span=60, min_periods=40).std()
+    parts = []
+    for h in VB_MOM_LOOKBACKS:
+        t = np.log(px / px.shift(h)) / (vol_d * math.sqrt(h))
+        parts.append(np.tanh(t / 2.0))
+    return pd.concat(parts, axis=1).mean(axis=1)
+
+
+def _vb_z(series, minp=60):
+    mu = series.expanding(min_periods=minp).mean()
+    sd = series.expanding(min_periods=minp).std()
+    return (series - mu) / sd
+
+
+def vb_value_series(df):
+    """Value pillar measured inside the post-war window: log-price Z and oil/gold ratio Z."""
+    z_price = _vb_z(np.log(df["oil"]))
+    comps = [-np.tanh(z_price / 2.0)]
+    z_gold = None
+    if "gold" in df.columns and df["gold"].notna().sum() > 80:
+        z_gold = _vb_z(np.log(df["oil"] / df["gold"]))
+        comps.append(-np.tanh(z_gold / 2.0))
+    return pd.concat(comps, axis=1).mean(axis=1), z_price, z_gold
+
+
+def _isnan(x):
+    return x is None or (isinstance(x, float) and math.isnan(x)) or pd.isna(x)
+
+
+def vb_blend(mom, carry, cmom, value):
+    """NON-linear conditional blending (no naive sum, so one event is not double counted)."""
+    notes = []
+    v = 0.0 if _isnan(value) else float(value)
+    mom = 0.0 if _isnan(mom) else float(mom)
+    if _isnan(carry):
+        block = mom
+    else:
+        carry = float(carry)
+        if mom * carry > 0:
+            block = 0.5 * (mom + carry)
+            notes.append("momentum & carry agree -> averaged (not added)")
+        else:
+            block = 0.25 * (mom + carry)
+            notes.append("momentum vs carry conflict -> conviction halved")
+        if not _isnan(cmom) and cmom * np.sign(block) > 0:
+            block += 0.2 * float(cmom)
+            notes.append("carry momentum (curve steepening) reinforces")
+    if abs(v) > 0.6 and v * np.sign(block) < 0 and block != 0:
+        block = 0.5 * block + 0.3 * v
+        notes.append("extreme value against trend -> signal halved")
+    else:
+        block += 0.15 * v
+    return float(np.clip(block, -1, 1)), notes
+
+
+def vb_vol_percentile(vol):
+    return vol.expanding(min_periods=60).apply(lambda x: (x <= x[-1]).mean(), raw=True)
+
+
+def vb_reaction(sig, vol, vol_pct):
+    """Reaction function: vol targeting, dead-band, high-vol haircut, leverage cap."""
+    pos = float(sig) * VB_TARGET_VOL / float(vol)
+    if abs(sig) < VB_DEADBAND:
+        pos = 0.0
+    if vol_pct >= VB_HIGH_VOL_PCT:
+        pos *= VB_HIGH_VOL_HAIRCUT
+    return float(np.clip(pos, -VB_MAX_LEV, VB_MAX_LEV))
+
+
+def vb_curve_state(contracts):
+    if len(contracts) < 2:
+        return None
+    c = contracts
+    slope_1m = c[0]["last"] / c[1]["last"] - 1                    # > 0 backwardation
+    slope_ann = slope_1m * 12
+    hist = pd.concat([c[0]["px"], c[1]["px"]], axis=1, join="inner").dropna()
+    cmom, delta = None, None
+    if len(hist) > 25:
+        sh = hist.iloc[:, 0] / hist.iloc[:, 1] - 1
+        delta = float(sh.iloc[-1] - sh.iloc[-21])
+        cmom = float(np.clip(delta / 0.015, -1, 1))
+    return {"slope_1m": float(slope_1m), "slope_ann": float(slope_ann),
+            "carry_sig": float(np.clip(slope_ann / 0.15, -1, 1)), "cmom": cmom, "delta20": delta}
+
+
+def vb_compute(df, contracts):
+    """Virtual-Barrels state of oil today (window = post-war data only)."""
+    px = df["oil"]
+    mom_s = vb_momentum_series(px)
+    val_s, z_price, z_gold = vb_value_series(df)
+    vol, v20, v60 = vb_realized_vol(px)
+    vp = vb_vol_percentile(vol)
+    mom = float(mom_s.dropna().iloc[-1]) if mom_s.notna().any() else 0.0
+    value = float(val_s.dropna().iloc[-1]) if val_s.notna().any() else 0.0
+    cs = vb_curve_state(contracts) if contracts else None
+    carry = cs["carry_sig"] if cs else float("nan")
+    cmom = cs["cmom"] if cs and cs["cmom"] is not None else float("nan")
+    signal, notes = vb_blend(mom, carry, cmom, value)
+    vol_now = float(vol.dropna().iloc[-1])
+    vp_now = float(vp.dropna().iloc[-1]) if vp.notna().any() else 0.5
+    position = vb_reaction(signal, vol_now, vp_now)
+    out = {"price": float(px.iloc[-1]), "date": px.index[-1].date(), "mom": mom, "carry": cs, "value": value,
+           "z_price": float(z_price.dropna().iloc[-1]) if z_price.notna().any() else None,
+           "z_gold": float(z_gold.dropna().iloc[-1]) if z_gold is not None and z_gold.notna().any() else None,
+           "signal": signal, "notes": notes, "vol": vol_now, "vol_pct": vp_now, "position": position,
+           "raw_position": float(signal * VB_TARGET_VOL / vol_now),
+           "mom_detail": {h: float(px.iloc[-1] / px.iloc[-1 - h] - 1) for h in VB_MOM_LOOKBACKS if len(px) > h + 1},
+           "n_rows": len(px), "start": px.index[0].date()}
+    for k, n in (("d1", 1), ("w1", 5), ("m1", 21)):
+        out[k] = float(px.iloc[-1] / px.iloc[-1 - n] - 1) if len(px) > n else float("nan")
+    if "ovx" in df.columns and df["ovx"].notna().sum() > 20:
+        out["ovx"] = float(df["ovx"].dropna().iloc[-1])
+    if "wti" in df.columns and df["wti"].notna().sum() > 20:
+        out["bw"] = float(df["oil"].iloc[-1] - df["wti"].dropna().iloc[-1])
     return out
 
 
@@ -812,19 +1060,19 @@ def ou_fit(e):
     return {"phi": phi_c, "mu": float(mu), "half_life": float(half), "sigma_eq": float(sig / np.sqrt(1 - phi_c ** 2))}
 
 
-def fair_value_view(y_ser, x_ser, driver):
+def fair_value_view(y_ser, x_ser, driver, min_rows=300, win=ROLL_WINDOW, min_oos=120):
     """Out-of-sample fair value of y given driver x (USD vs Kara; Gold & TEPIX vs USD)."""
     try:
         df = pd.concat([y_ser.rename("y"), x_ser.rename("x")], axis=1, join="inner").dropna()
         df = df[(df["y"] > 0) & (df["x"] > 0)]
-        if len(df) < 300:
+        if len(df) < min_rows:
             print(f"fair value vs {driver}: only {len(df)} joint rows -> skipped")
             return None
-        W = min(ROLL_WINDOW, len(df) // 2)
+        W = min(win, len(df) // 2)
         m = rolling_fair_value(np.log(df["y"].values), np.log(df["x"].values), W)
         e = m["e"]
         e_oos = e[W:]
-        if len(e_oos) < 120:
+        if len(e_oos) < min_oos:
             return None
         ou, adf = ou_fit(e_oos), adf_test(e_oos)
         z = float(np.clip((e[-1] - ou["mu"]) / ou["sigma_eq"], -4, 4))
@@ -875,13 +1123,13 @@ def swing_last(close):
     return float(b0[-1])
 
 
-def robust_state(close_ser, period_seconds=86400):
+def robust_state(close_ser, period_seconds=86400, long_period=200):
     """Robust.mq5 state machine (close-only bars: High=Low=Close).  Returns bull/bear state, last flip date, stop."""
     c = close_ser.values[::-1].astype(float)
     h = l = c
     t = ((close_ser.index - pd.Timestamp("1970-01-01")) // pd.Timedelta(seconds=1)).values[::-1]
     N_ = len(c)
-    if N_ <= 215:
+    if N_ <= long_period + 15:
         return None
     nan = np.nan
     a7, a8 = np.full(N_, nan), np.full(N_, nan)
@@ -905,7 +1153,7 @@ def robust_state(close_ser, period_seconds=86400):
         for i in range(s - 1, -1, -1):
             out[i] = out[i + 1] + (tr(i) - tr(i + period)) / period
         return out
-    a10, a11 = tr_ma(14), tr_ma(200)
+    a10, a11 = tr_ma(14), tr_ma(long_period)
 
     def x0(i):
         if not np.isnan(a11[i]):
@@ -996,9 +1244,13 @@ def ewma_sigma(r, lam=0.94):
     return np.sqrt(v)
 
 
-def simulate(px, mu_log, mu_sd):
+def simulate(px, mu_log, mu_sd, oil):
+    """FHS + block bootstrap for the 3 Iranian assets (history since 1400).  Oil shocks come ONLY from the post-war
+    window: z_oil = shrunk regression on the 3 Iranian shocks (keeps the cross-asset link) + bootstrapped residual
+    blocks of oil.  Oil's portfolio return is in Toman terms (USD path added) when OIL_IN_TOMAN."""
     rng = np.random.default_rng(SEED)
-    R = np.log(px[MARKET]).diff().dropna().values
+    lr = np.log(px[MARKET]).diff().dropna()
+    R = lr.values
     sig = np.column_stack([ewma_sigma(R[:, j]) for j in range(3)])
     Z = R / np.where(sig > 0, sig, np.nan)
     Z = np.nan_to_num(Z - np.nanmean(Z, axis=0))
@@ -1015,7 +1267,30 @@ def simulate(px, mu_log, mu_sd):
     cum = log_paths.cumsum(axis=1)
     spot = np.exp(cum[:, -1, :]) - 1
 
-    out = spot[:, :3]
+    # ---- oil (post-war window only) ----
+    ro = np.log(oil.reindex(lr.index, method="ffill")).diff()
+    mask = ((lr.index >= WAR_START) & ro.notna().values)
+    rows = np.where(mask)[0]
+    r_o = ro.values[rows]
+    sig_o = ewma_sigma(r_o)
+    z_o = np.nan_to_num(r_o / np.where(sig_o > 0, sig_o, np.nan))
+    z_o = z_o - z_o.mean()
+    sigma_o_now = float(np.sqrt(0.94 * sig_o[-1] ** 2 + 0.06 * r_o[-1] ** 2))
+    if len(rows) >= 60:
+        X = Z[rows]
+        beta, *_ = np.linalg.lstsq(X, z_o, rcond=None)
+        beta = 0.7 * beta                                              # shrink: short, noisy sample
+    else:
+        beta = np.zeros(3)
+    e_o = z_o - Z[rows] @ beta
+    n_o = len(e_o)
+    starts_o = rng.integers(0, max(n_o - BLOCK, 1), size=(N_SIMS, nb))
+    idx_o = np.minimum((starts_o[..., None] + np.arange(BLOCK)).reshape(N_SIMS, -1)[:, :H], n_o - 1)
+    mu_o = mu_log["Oil"] + mu_sd["Oil"] * rng.standard_normal(N_SIMS)
+    lp_o = mu_o[:, None] / H + (Z[idx] @ beta + e_o[idx_o]) * sigma_o_now
+    cum_o = lp_o.cumsum(axis=1)
+    end_o = cum_o[:, -1] + (cum[:, -1, 2] if OIL_IN_TOMAN else 0.0)
+    out = np.column_stack([spot[:, 0], spot[:, 1], spot[:, 2], np.exp(end_o) - 1])
     return out, sigma_now, {}
 
 
@@ -1171,7 +1446,7 @@ def valuation_tilt(vals, mv, sims, rf):
     model consensus is positive; risk-scaled (divide by volatility)."""
     sd = sims.std(0) + 1e-9
     raw = np.zeros(N)
-    for a in MARKET:
+    for a in ASSETS:
         tilt = math.exp(-vals[a]["score"]) * (1.0 + max(mv[a]["mu"], 0.0) / max(mv[a]["sigma_H"], 1e-6))
         raw[IDX[a]] = tilt / sd[IDX[a]]
     return project(raw)
@@ -1324,7 +1599,7 @@ def chart_portfolio(w, fs, mu_assets, liq, path):
             if r == len(rows):
                 cell.set_facecolor(PANEL)
                 cell.set_text_props(color=GREEN if fs["mean"] >= 0 else RED, fontweight="bold")
-    fig.text(0.5, 0.012, "Model-based statistical output, not investment advice. The monthly benchmark return is an input assumption.",
+    fig.text(0.5, 0.012, "Model-based statistical output, not investment advice. The monthly benchmark return is an input assumption. Oil = Brent (USD) x USD/Toman.",
              ha="center", fontsize=8, color=MUTED)
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -1339,14 +1614,14 @@ def _human(v, _=None):
 
 def chart_fairvalue(fvs, vals, suites, extras, path):
     """Scorecard (cheap / expensive per asset) + rolling out-of-sample fair-value panels."""
-    fig = plt.figure(figsize=(13, 17))
-    brand_header(fig, "Cheap / Expensive Scorecard  |  Out-of-Sample Fair Value", y0=0.957)
-    axs = fig.add_axes([0.03, 0.80, 0.94, 0.14])
+    fig = plt.figure(figsize=(13, 22))
+    brand_header(fig, "Cheap / Expensive Scorecard  |  Out-of-Sample Fair Value", y0=0.967)
+    axs = fig.add_axes([0.03, 0.855, 0.94, 0.10])
     axs.axis("off")
     cols = ["Asset", "Verdict", "Score", "Trend Z", "200d-MA dist (Z)", "Fair-value dev (pctile)",
-            "Half-life", "ADF", "Swing", "Robust", "Next-month season"]
+            "Half-life", "ADF", "Swing", "Robust", "Season (next mo.)", "VB signal (pos.)"]
     rows, vcols = [], []
-    for a in MARKET:
+    for a in ASSETS:
         V, F, X = vals[a], fvs.get(a), extras[a]
         verdict, vc = zone_en(V["score"])
         vcols.append(vc)
@@ -1358,12 +1633,13 @@ def chart_fairvalue(fvs, vals, suites, extras, path):
         se = X["season"]
         sea = f"{se['mean']:+.1f}% ({se['win']:.0f}% up, n={se['n']})" if se else "-"
         rows.append([a, verdict, f"{V['score']:+.2f}", f"{suites[a]['z']:+.2f}", f"{V['dist']:+.1f}% ({V['z']:+.2f})",
-                     fv, hl, adf, f"{X['swing']:.0f}" if X["swing"] == X["swing"] else "-", rbt, sea])
+                     fv, hl, adf, f"{X['swing']:.0f}" if X["swing"] == X["swing"] else "-", rbt, sea,
+                     (f"{X['vb']['signal']:+.2f} ({X['vb']['position'] * 100:+.0f}%)" if X.get("vb") else "-")])
     tb = axs.table(cellText=rows, colLabels=cols, loc="center", cellLoc="center",
-                   colWidths=[0.07, 0.11, 0.06, 0.07, 0.12, 0.13, 0.07, 0.08, 0.06, 0.11, 0.12])
+                   colWidths=[0.06, 0.10, 0.05, 0.06, 0.11, 0.12, 0.06, 0.07, 0.05, 0.10, 0.11, 0.11])
     tb.auto_set_font_size(False)
-    tb.set_fontsize(8)
-    tb.scale(1, 2.6)
+    tb.set_fontsize(7.5)
+    tb.scale(1, 2.4)
     for (r, c), cell in tb.get_celld().items():
         cell.set_edgecolor(GRID)
         if r == 0:
@@ -1373,13 +1649,13 @@ def chart_fairvalue(fvs, vals, suites, extras, path):
             cell.set_facecolor(BG)
             cell.set_text_props(color=FG)
             if c == 0:
-                cell.set_text_props(color=COLORS[MARKET[r - 1]], fontweight="bold")
+                cell.set_text_props(color=COLORS[ASSETS[r - 1]], fontweight="bold")
             if c in (1, 2):
                 cell.set_text_props(color=vcols[r - 1], fontweight="bold")
-    gs = GridSpec(3, 2, figure=fig, width_ratios=[2.6, 1.3], hspace=0.34, wspace=0.13,
-                  left=0.06, right=0.975, top=0.77, bottom=0.04)
+    gs = GridSpec(4, 2, figure=fig, width_ratios=[2.6, 1.3], hspace=0.34, wspace=0.13,
+                  left=0.06, right=0.975, top=0.83, bottom=0.03)
     thou = FuncFormatter(_human)
-    for i, a in enumerate(MARKET):
+    for i, a in enumerate(ASSETS):
         F = fvs.get(a)
         ax = fig.add_subplot(gs[i, 0])
         ax2 = fig.add_subplot(gs[i, 1])
@@ -1424,30 +1700,30 @@ def chart_fairvalue(fvs, vals, suites, extras, path):
     plt.close(fig)
 
 
-def chart_valuation(px, suites, vals, path):
-    fig = plt.figure(figsize=(13, 15.5))
-    brand_header(fig, "Valuation  |  Exponential Trends + 200-Day MA Distance", y0=0.952)
-    gs = GridSpec(3, 2, figure=fig, width_ratios=[2.6, 1.3], hspace=0.34, wspace=0.13,
-                  left=0.06, right=0.975, top=0.915, bottom=0.04)
-    idx = px.index
+def chart_valuation(series, suites, vals, path):
+    fig = plt.figure(figsize=(13, 20))
+    brand_header(fig, "Valuation  |  Exponential Trends + 200-Day MA Distance", y0=0.963)
+    gs = GridSpec(4, 2, figure=fig, width_ratios=[2.6, 1.3], hspace=0.34, wspace=0.13,
+                  left=0.06, right=0.975, top=0.935, bottom=0.04)
     thou = FuncFormatter(_human)
-    for i, a in enumerate(MARKET):
+    for i, a in enumerate(ASSETS):
         S, V = suites[a], vals[a]
+        idx = series[a].index
         zone, zc = zone_en(V["score"])
         ax = fig.add_subplot(gs[i, 0])
         bic, ex, ro = S["k"]["bic"], S["k"]["exp"], S["k"]["roll"]
         tr = np.exp(bic["trend"])
         for k, al in ((1, 0.17), (2, 0.08)):
             ax.fill_between(idx, tr * np.exp(-k * bic["sd"]), tr * np.exp(k * bic["sd"]), color=COLORS[a], alpha=al, lw=0)
-        ax.plot(idx, px[a].values, color=COLORS[a], lw=1.6, label="Price")
+        ax.plot(idx, series[a].values, color=COLORS[a], lw=1.6, label="Price" + (" (Brent, USD)" if a == "Oil" else ""))
         ax.plot(idx, tr, color="white", lw=1.3, ls="--", label=f"Log-poly trend (deg {bic['deg']}, BIC) +-1/2 sigma")
         ax.plot(idx, np.exp(ex["trend"]), color="#9CA3AF", lw=1.0, ls=":", label="Exponential trend (full history)")
-        ax.plot(idx[ro["s0"]:], np.exp(ro["trend"]), color=GREEN, lw=1.3, ls="-.", label=f"Exponential trend ({ROLL_TREND}d window)")
+        ax.plot(idx[ro["s0"]:], np.exp(ro["trend"]), color=GREEN, lw=1.3, ls="-.", label=f"Exponential trend ({len(ro['y'])}-row window)")
         ax.plot(idx, V["sma"].values, color=AMBER, lw=1.4, label="200-day MA")
         ax.set_yscale("log")
         ax.yaxis.set_major_formatter(thou)
         ax.yaxis.set_minor_formatter(NullFormatter())
-        ax.set_title(f"{a}   |   {zone}   |   trend Z {S['z']:+.2f}   |   200d-MA dist {V['dist']:+.1f}% (Z {V['z']:+.2f})",
+        ax.set_title(f"{a}{' (since war start)' if a == 'Oil' else ''}   |   {zone}   |   trend Z {S['z']:+.2f}   |   200d-MA dist {V['dist']:+.1f}% (Z {V['z']:+.2f})",
                      fontsize=11.5, color=zc, loc="left", fontweight="bold")
         ax.legend(loc="upper left", frameon=False, fontsize=7.5)
 
@@ -1515,21 +1791,26 @@ def chart_frontier(mu, cov, methods, front, path):
 
 
 def chart_models(mv, cal, rel, vals, path):
-    fig = plt.figure(figsize=(12.5, 10.5))
+    fig = plt.figure(figsize=(13.5, 10.8))
     brand_header(fig, "Multi-Model Valuation & Forecast", y0=0.945)
     gs = GridSpec(2, 2, figure=fig, hspace=0.45, wspace=0.85, left=0.12, right=0.97, top=0.88, bottom=0.07)
+    A = len(ASSETS)
     ax = fig.add_subplot(gs[0, 0])
-    rows = MODELS + ["consensus"]
-    M = np.array([[mv[a]["cal"][m] * 100 for a in MARKET] for m in MODELS] + [[mv[a]["mu"] * 100 for a in MARKET]])
-    lim = max(3.0, np.abs(M).max())
+    rows = MODELS + ["vb", "consensus"]
+    M = np.array([[mv[a]["cal"].get(m, np.nan) * 100 for a in ASSETS] for m in MODELS]
+                 + [[mv[a]["cal"].get("vb", np.nan) * 100 for a in ASSETS]]
+                 + [[mv[a]["mu"] * 100 for a in ASSETS]])
+    lim = max(3.0, np.nanmax(np.abs(M)))
     ax.imshow(M, cmap="RdYlGn", vmin=-lim, vmax=lim, aspect="auto")
-    ax.set_xticks(range(3)); ax.set_xticklabels(MARKET)
-    ax.set_yticks(range(len(rows))); ax.set_yticklabels([MODEL_LABEL.get(m, "CONSENSUS") for m in rows], fontsize=9)
+    ax.set_xticks(range(A)); ax.set_xticklabels(ASSETS, fontsize=9)
+    ax.set_yticks(range(len(rows)))
+    ax.set_yticklabels([MODEL_LABEL.get(m, "Virtual Barrels (oil)" if m == "vb" else "CONSENSUS") for m in rows], fontsize=9)
     for i in range(M.shape[0]):
-        for j in range(3):
-            ax.text(j, i, f"{M[i, j]:+.1f}%", ha="center", va="center", color="black", fontsize=10,
-                    fontweight="bold" if i == len(rows) - 1 else "normal")
-    ax.axhline(len(MODELS) - 0.5, color=FG, lw=1.5)
+        for j in range(A):
+            txt = "-" if np.isnan(M[i, j]) else f"{M[i, j]:+.1f}%"
+            ax.text(j, i, txt, ha="center", va="center", color="black" if not np.isnan(M[i, j]) else MUTED,
+                    fontsize=10, fontweight="bold" if i == len(rows) - 1 else "normal")
+    ax.axhline(len(MODELS) + 0.5, color=FG, lw=1.5)
     ax.grid(False)
     ax.set_title("Calibrated 1M Expected Return by Model", fontweight="bold", fontsize=11)
 
@@ -1541,23 +1822,23 @@ def chart_models(mv, cal, rel, vals, path):
         ax.text(max(b.get_width(), 0) + 0.1, b.get_y() + b.get_height() / 2,
                 f"w={cal['w'][m] * 100:.0f}%  b={cal['beta'][m]:.2f}", va="center", fontsize=8)
     ax.invert_yaxis()
-    ax.set_xlabel("Out-of-sample R2 (%) - walk-forward")
+    ax.set_xlabel("Out-of-sample R2 (%) - walk-forward (Iranian assets)")
     ax.set_title(f"Model Skill & Weight (n={cal['n_obs']})", fontweight="bold", fontsize=11)
 
     ax = fig.add_subplot(gs[1, 0])
-    x = np.arange(3)
-    ax.bar(x - 0.18, [mv[a]["p_stress"] * 100 for a in MARKET], 0.36, color=RED, label="Now")
-    ax.bar(x + 0.18, [mv[a]["p_stress_h"] * 100 for a in MARKET], 0.36, color=AMBER, label="Avg next month")
-    for i, a in enumerate(MARKET):
+    x = np.arange(A)
+    ax.bar(x - 0.18, [mv[a]["p_stress"] * 100 for a in ASSETS], 0.36, color=RED, label="Now")
+    ax.bar(x + 0.18, [mv[a]["p_stress_h"] * 100 for a in ASSETS], 0.36, color=AMBER, label="Avg next month")
+    for i, a in enumerate(ASSETS):
         ax.text(i, max(mv[a]["p_stress"], mv[a]["p_stress_h"]) * 100 + 2, f"vol x{mv[a]['vol_ratio']:.1f}",
                 ha="center", fontsize=8)
-    ax.set_xticks(x); ax.set_xticklabels(MARKET); ax.set_ylim(0, 115)
+    ax.set_xticks(x); ax.set_xticklabels(ASSETS, fontsize=9); ax.set_ylim(0, 115)
     ax.set_ylabel("%"); ax.legend(frameon=False, fontsize=8)
     ax.set_title("High-Volatility Regime Probability (HMM)", fontweight="bold", fontsize=11)
 
     ax = fig.add_subplot(gs[1, 1])
-    labs = ["TEPIX/USD", "Gold18/USD", "TEPIX\n200d-MA Z", "Gold18\n200d-MA Z", "USD\n200d-MA Z"]
-    zs = [rel["TEPIX"]["z"], rel["Gold18"]["z"], vals["TEPIX"]["z"], vals["Gold18"]["z"], vals["USD"]["z"]]
+    labs = ["TEPIX/USD", "Gold18/USD", "TEPIX\n200d-MA Z", "Gold18\n200d-MA Z", "USD\n200d-MA Z", "Oil\n200d-MA Z"]
+    zs = [rel["TEPIX"]["z"], rel["Gold18"]["z"], vals["TEPIX"]["z"], vals["Gold18"]["z"], vals["USD"]["z"], vals["Oil"]["z"]]
     cols = [RED if z > 1 else GREEN if z < -1 else "#9CA3AF" for z in zs]
     ax.bar(labs, zs, color=cols, width=0.55)
     ax.axhline(0, color="white", lw=0.8)
@@ -1565,8 +1846,70 @@ def chart_models(mv, cal, rel, vals, path):
     ax.set_ylim(lo, hi)
     for i, z in enumerate(zs):
         ax.text(i, z + (0.12 if z >= 0 else -0.12), f"{z:+.2f}", ha="center", va="bottom" if z >= 0 else "top", fontsize=9)
-    ax.tick_params(axis="x", labelsize=8)
+    ax.tick_params(axis="x", labelsize=7.5)
     ax.set_title("Relative Value (USD terms) & 200d-MA Z", fontweight="bold", fontsize=11)
+    fig.savefig(path, dpi=140)
+    plt.close(fig)
+
+
+def chart_oil(oil_df, vb, contracts, vals_oil, path):
+    """Oil (Brent) since the start of the war: price + MAs, curve, Virtual-Barrels pillars, reaction function."""
+    fig = plt.figure(figsize=(13, 10.5))
+    brand_header(fig, f"Oil (Brent)  |  Virtual Barrels Engine  |  since {WAR_START.date()}", y0=0.945)
+    gs = GridSpec(2, 2, figure=fig, hspace=0.38, wspace=0.18, left=0.07, right=0.97, top=0.88, bottom=0.07)
+    oil = oil_df["oil"]
+    ax = fig.add_subplot(gs[0, 0])
+    ax.plot(oil.index, oil.values, color=COLORS["Oil"], lw=1.8, label="Brent (USD)")
+    ax.plot(vals_oil["sma"].index, vals_oil["sma"].values, color=AMBER, lw=1.3, label="200d MA (min 60 rows)")
+    ax.plot(oil.index, oil.rolling(50, min_periods=20).mean(), color="#9CA3AF", lw=1.0, ls=":", label="50d MA")
+    ax.axvline(WAR_START, color=RED, ls="--", lw=1)
+    ax.set_title(f"Brent since war start  |  last {vb['price']:.1f}  ({vb['d1'] * 100:+.1f}% d | {vb['m1'] * 100:+.1f}% m)",
+                 fontsize=11, fontweight="bold", loc="left")
+    ax.legend(frameon=False, fontsize=8, loc="upper left")
+    ax.tick_params(axis="x", labelsize=8, rotation=20)
+
+    ax = fig.add_subplot(gs[0, 1])
+    if contracts:
+        labs = [f"{c['year'] % 100:02d}-{c['month']:02d}" for c in contracts]
+        ax.bar(labs, [c["last"] for c in contracts], color=ACCENT, alpha=0.85)
+        lo = min(c["last"] for c in contracts)
+        hi = max(c["last"] for c in contracts)
+        ax.set_ylim(lo - (hi - lo) * 0.6 - 0.5, hi + (hi - lo) * 0.3 + 0.5)
+        cs = vb["carry"]
+        st = "BACKWARDATION" if cs["slope_ann"] > 0.03 else "CONTANGO" if cs["slope_ann"] < -0.03 else "FLAT"
+        ax.set_title(f"Futures curve  |  {st}  |  M1-M2 {cs['slope_1m'] * 100:+.2f}% ({cs['slope_ann'] * 100:+.0f}% ann.)",
+                     fontsize=11, fontweight="bold", loc="left")
+    else:
+        ax.axis("off")
+        ax.text(0.5, 0.5, "Futures curve unavailable (carry pillar skipped)", ha="center", color=MUTED, transform=ax.transAxes)
+
+    ax = fig.add_subplot(gs[1, 0])
+    carry = vb["carry"]["carry_sig"] if vb["carry"] else np.nan
+    cmom = vb["carry"]["cmom"] if vb["carry"] and vb["carry"]["cmom"] is not None else np.nan
+    names = ["Momentum", "Carry", "Carry mom.", "Value", "BLEND"]
+    vals_ = [vb["mom"], carry, cmom, vb["value"], vb["signal"]]
+    cols = [(GREEN if v >= 0 else RED) if not np.isnan(v) else MUTED for v in vals_]
+    ax.barh(names, [0 if np.isnan(v) else v for v in vals_], color=cols, alpha=0.9)
+    ax.axvline(0, color="white", lw=0.8)
+    ax.set_xlim(-1.1, 1.1)
+    for i, v in enumerate(vals_):
+        ax.text(0.02 if (np.isnan(v) or v < 0) else v + 0.03, i, "n/a" if np.isnan(v) else f"{v:+.2f}", va="center", fontsize=9)
+    ax.invert_yaxis()
+    ax.set_title("Three pillars -> non-linear blend", fontsize=11, fontweight="bold", loc="left")
+
+    ax = fig.add_subplot(gs[1, 1])
+    ax.axis("off")
+    zp = f"{vb['z_price']:+.1f}" if vb["z_price"] is not None else "n/a"
+    zg = f"{vb['z_gold']:+.1f}" if vb["z_gold"] is not None else "n/a"
+    cards = [("VOLATILITY (ann.)", f"{vb['vol'] * 100:.0f}%", AMBER, f"percentile {vb['vol_pct'] * 100:.0f} (post-war)"),
+             ("RAW SIZE (vol target 15%)", f"{vb['raw_position'] * 100:+.0f}%", FG, "signal x target / vol"),
+             ("REACTION-FUNCTION POSITION", f"{vb['position'] * 100:+.0f}%", GREEN if vb["position"] >= 0 else RED,
+              "dead-band, high-vol haircut, cap 1.5x"),
+             ("VALUE Z (post-war window)", f"{zp} / {zg}", ACCENT, "price Z / oil-gold Z")]
+    for k, (tt, vv, cc, sub) in enumerate(cards):
+        card(ax, (k % 2) * 0.52, 0.52 - (k // 2) * 0.5, 0.48, 0.44, tt, vv, cc, sub=sub)
+    note = "; ".join(vb["notes"]) if vb["notes"] else "no blending rule fired"
+    fig.text(0.07, 0.025, f"Rules fired: {note}   |   sample: {vb['n_rows']} rows since {vb['start']}", fontsize=8.5, color=MUTED)
     fig.savefig(path, dpi=140)
     plt.close(fig)
 
@@ -1595,52 +1938,62 @@ def tg_photo(path, caption=""):
 def main():
     px = demo_market() if DEMO else load_market()
     px = px[px.index >= DATA_START]
+    oil_df, contracts = demo_oil() if DEMO else load_oil()
+    oil = oil_df["oil"]
+    series = {a: px[a] for a in MARKET}
+    series["Oil"] = oil                         # Brent in USD, window = post-war only
 
     suites, vals = {}, {}
-    for a in MARKET:
-        t = (px.index - px.index[0]).days.values.astype(float)
-        suites[a] = regression_suite(t, np.log(px[a].values))
-        vals[a] = valuation_metrics(px[a])
+    for a in ASSETS:
+        s_ = series[a]
+        t = (s_.index - s_.index[0]).days.values.astype(float)
+        short = a == "Oil"
+        suites[a] = regression_suite(t, np.log(s_.values), OIL_ROLL_ROWS if short else None)
+        vals[a] = valuation_metrics(s_, OIL_MA_MINP if short else MA_WIN)
 
     kara = demo_kara(px.index) if DEMO else fetch_kara()
     fvs = {"USD": fair_value_view(px["USD"], kara, "Kara fund") if kara is not None else None,
            "Gold18": fair_value_view(px["Gold18"], px["USD"], "USD"),
-           "TEPIX": fair_value_view(px["TEPIX"], px["USD"], "USD")}
+           "TEPIX": fair_value_view(px["TEPIX"], px["USD"], "USD"),
+           "Oil": fair_value_view(oil, oil_df["gold"], "Gold", min_rows=120, win=100, min_oos=50)
+           if "gold" in oil_df.columns else None}
+    vb = vb_compute(oil_df, contracts)
     extras = {}
-    for a in MARKET:
-        sw = swing_last(px[a].values)
+    for a in ASSETS:
+        short = a == "Oil"
+        sw = swing_last(series[a].values)
         try:
-            rb = robust_state(px[a])
+            rb = robust_state(series[a], long_period=100) if short else robust_state(series[a])
         except Exception as e:  # noqa
             print("robust failed:", e)
             rb = None
-        extras[a] = {"swing": sw, "robust": rb, "season": seasonality_next(px[a])}
+        extras[a] = {"swing": sw, "robust": rb, "season": None if short else seasonality_next(series[a]),
+                     "vb": vb if short else None}
         vals[a]["score"] = composite_score(suites[a], vals[a], fvs.get(a), sw)
         F = fvs.get(a)
         print(a, f"trend Z={suites[a]['z']:+.2f} | 200d-MA dist={vals[a]['dist']:+.1f}% Z={vals[a]['z']:+.2f}"
                  + (f" | fair-value dev={F['dev']:+.1f}% Z={F['z']:+.2f} pctile={F['pctile']:.0f}" if F else " | fair-value n/a")
                  + f" | swing={sw:.0f} | SCORE={vals[a]['score']:+.2f} ({zone_en(vals[a]['score'])[0]})")
+    print(f"Oil VB: mom={vb['mom']:+.2f} carry={vb['carry']['carry_sig'] if vb['carry'] else float('nan'):+.2f} "
+          f"value={vb['value']:+.2f} -> signal {vb['signal']:+.2f}, position {vb['position'] * 100:+.0f}%")
 
     cal = calibrate_models(px)
-    mv = multi_model_view(px, cal)
+    mv = multi_model_view(series, cal, vb)
     rel = relative_value(px)
     for a in ("TEPIX", "Gold18"):      # blend the out-of-sample fair-value pull into the relative-value views
         F = fvs.get(a)
         if F:
             rel[a]["pull"] = 0.5 * rel[a]["pull"] + 0.5 * F["pull"]
             rel[a]["z"] = 0.5 * rel[a]["z"] + 0.5 * F["z"]
-    mu_log = {a: mv[a]["mu"] for a in MARKET}
-    mu_sd = {a: mv[a]["mu_sd"] for a in MARKET}
+    mu_log = {a: mv[a]["mu"] for a in ASSETS}
+    mu_sd = {a: mv[a]["mu_sd"] for a in ASSETS}
 
-    sims, sigma_now, liq = simulate(px, mu_log, mu_sd)
+    sims, sigma_now, liq = simulate(px, mu_log, mu_sd, oil)
     mu = sims.mean(0)
     cov = np.cov(sims.T) + 1e-9 * np.eye(N)
 
     w_erc = erc(cov)
-    conf = {}
-    for a in ASSETS:
-        base = a
-        conf[a] = float(np.clip(0.15 + 0.65 * mv[base]["agree"], 0.2, 0.8))
+    conf = {a: float(np.clip(0.15 + 0.65 * mv[a]["agree"], 0.2, 0.8)) for a in ASSETS}
     w_bl, mu_bl, pi_prior = black_litterman(sims, mu, conf, rel, w_erc, FI_MONTHLY)
 
     methods = {
@@ -1664,7 +2017,8 @@ def main():
 
     chart_portfolio(final, fs, mu, liq, "pf_portfolio.png")
     chart_fairvalue(fvs, vals, suites, extras, "pf_fairvalue.png")
-    chart_valuation(px, suites, vals, "pf_valuation.png")
+    chart_valuation(series, suites, vals, "pf_valuation.png")
+    chart_oil(oil_df, vb, contracts, vals["Oil"], "pf_oil.png")
     chart_models(mv, cal, rel, vals, "pf_models.png")
     chart_frontier(mu, cov, methods, front, "pf_frontier.png")
 
@@ -1673,7 +2027,7 @@ def main():
     print(f"Portfolio expected 1M return {fs['mean'] * 100:+.1f}% | median {fs['q50'] * 100:+.1f}% | "
           f"VaR95 {fs['var95'] * 100:.1f}% | P(beat benchmark) {fs['p_beat_fi'] * 100:.0f}%")
 
-    for p in ("pf_portfolio.png", "pf_fairvalue.png", "pf_valuation.png", "pf_models.png", "pf_frontier.png"):
+    for p in ("pf_portfolio.png", "pf_fairvalue.png", "pf_valuation.png", "pf_oil.png", "pf_models.png", "pf_frontier.png"):
         tg_photo(p)
     print("Done.")
 
