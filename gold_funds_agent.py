@@ -27,6 +27,7 @@ import re
 import sys
 import traceback
 import warnings
+from math import comb
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -481,7 +482,7 @@ def fig_evidence(A):
 
     ax = fig.add_subplot(gs[1, 0])
     ax.axis("off"); ax.grid(False); ax.set_facecolor(sa.BG); ax.set_xlim(0, 1); ax.set_ylim(0, 1)
-    x0, cw, ch = .22, .385, .27
+    x0, cw, ch = .22, .37, .27
     ax.text(x0 + cw / 2, .96, "PRICE ABOVE MA60", ha="center", color=sa.MUTED, fontsize=9.5, fontweight="bold")
     ax.text(x0 + cw * 1.5 + .02, .96, "PRICE BELOW MA60", ha="center", color=sa.MUTED, fontsize=9.5, fontweight="bold")
     for ri, act in enumerate((2, 1, 0)):
@@ -541,6 +542,80 @@ def fig_log(A, rows):
     return sa.save(fig, "03_signal_log.png")
 
 
+# ─────────────────────────── SELL validation ───────────────────────────
+def binom_sf(k, n, p0):
+    return sum(comb(n, i) * p0 ** i * (1 - p0) ** (n - i) for i in range(k, n + 1))
+
+
+def sell_stats(A):
+    """Every SELL = position switch long -> cash (out-of-sample). 'Correct' = Ayar price lower afterwards."""
+    W, df = A["W"], A["df"]
+    pos, p, idx, e = W["pos"], df.p.values, df.index, W["e"]
+    n = len(p)
+    rng = range(max(e, 1), n)
+    ev = [t for t in rng if pos[t] == 0 and pos[t - 1] == 1]
+    buys = [t for t in rng if pos[t] == 1 and pos[t - 1] == 0]
+    rows = []
+    for t in ev:
+        nb = next((b for b in buys if b > t), None)
+        t2 = n - 1 if nb is None else nb
+        r = dict(date=idx[t], open=nb is None, until=p[t2] / p[t] - 1)
+        for h in (5, 10, 20):
+            r[f"m{h}"] = p[t + h] / p[t] - 1 if t + h < n else np.nan
+        rows.append(r)
+    out = []
+    for key, lab, h in (("m5", "5D", 5), ("m10", "10D", 10), ("m20", "20D", 20), ("until", "Until next BUY", None)):
+        v = np.array([r[key] for r in rows if np.isfinite(r[key]) and not (key == "until" and r["open"])])
+        if h:
+            allv = p[e + h:] / p[e:-h] - 1
+            base_dn, base_m = float((allv < 0).mean()), float(allv.mean())
+        else:
+            base_dn = base_m = np.nan
+        k = int((v < 0).sum())
+        out.append(dict(lab=lab, n=len(v), frac=k / len(v) if len(v) else np.nan, mean=float(v.mean()) if len(v) else np.nan,
+                        med=float(np.median(v)) if len(v) else np.nan, base_dn=base_dn, base_m=base_m,
+                        pval=binom_sf(k, len(v), base_dn) if len(v) and np.isfinite(base_dn) else np.nan))
+    return rows, out
+
+
+def fig_sell(A):
+    rows, tab = sell_stats(A)
+    if not rows:
+        raise SystemExit("No SELL switches in the out-of-sample period")
+    t10, tu = tab[1], tab[3]
+    reliable = t10["n"] >= 10 and np.isfinite(t10["pval"]) and t10["pval"] < .10 and t10["mean"] < 0
+    ver, vc = ("THIN DATA", sa.MUTED) if t10["n"] < 10 else (("RELIABLE", sa.CHEAP) if reliable else ("NOT RELIABLE", sa.RICH))
+    fig, gs = sa.canvas("SELL SIGNAL VALIDATION · AYAR", 2, 2, size=(14, 8.2), ratios=[1.2, 1], hratios=[.34, 1.6], hspace=.3,
+                        sub=f"{len(rows)} SELL switches out-of-sample · correct = Ayar price lower afterwards · compared with the base rate of ALL days")
+    cards(fig.add_subplot(gs[0, :]), [
+        ("SELL EVENTS", str(len(rows)), sa.FG, f"{tu['n']} closed · {len(rows) - tu['n']} open"),
+        ("PRICE LOWER AFTER 10D", P(t10["frac"], "{:.0%}"), sa.CHEAP if t10["frac"] > t10["base_dn"] else sa.RICH, f"all days {P(t10['base_dn'], '{:.0%}')}"),
+        ("AVG MOVE AFTER 10D", P(t10["mean"]), sa.CHEAP if t10["mean"] < 0 else sa.RICH, f"all days {P(t10['base_m'])}"),
+        ("UNTIL NEXT BUY", P(tu["frac"], "{:.0%}"), sa.CHEAP if tu["frac"] >= .5 else sa.RICH, f"correct · avg move {P(tu['mean'])}"),
+        ("SELL RELIABILITY", ver, vc, f"p = {P(t10['pval'], '{:.2f}')} vs base rate")])
+    ax = fig.add_subplot(gs[1, 0])
+    xs = np.arange(len(rows))
+    vals = np.array([r["until"] for r in rows])
+    for i, r in enumerate(rows):
+        ax.bar(i, r["until"], color=sa.CHEAP if r["until"] < 0 else sa.RICH, alpha=.45 if r["open"] else .95, linewidth=0)
+    ax.axhline(0, color=sa.FG, lw=.8, alpha=.6)
+    ax.set_xticks(xs)
+    ax.set_xticklabels([to_jalali_str(r["date"])[2:] for r in rows], rotation=60, ha="right", fontsize=8)
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:+.0%}"))
+    ax.set_title("Ayar price move after each SELL until the next BUY  (green = price fell = correct · pale = still open)", fontsize=10.5)
+    ax = fig.add_subplot(gs[1, 1])
+    hdr = ["Horizon", "N", "Price fell", "Avg move", "Median", "All days fell", "p-value"]
+    cx = [.11, .24, .37, .51, .65, .79, .94]
+    body, cols = [], []
+    for t in tab:
+        body.append([t["lab"], str(t["n"]), P(t["frac"], "{:.0%}"), P(t["mean"]), P(t["med"]), P(t["base_dn"], "{:.0%}"), P(t["pval"], "{:.2f}")])
+        cols.append([None, None, None if not np.isfinite(t["base_dn"]) else (sa.CHEAP if t["frac"] > t["base_dn"] else sa.RICH),
+                     sa.CHEAP if t["mean"] < 0 else sa.RICH, sa.CHEAP if t["med"] < 0 else sa.RICH, None,
+                     sa.CHEAP if np.isfinite(t["pval"]) and t["pval"] < .1 else None])
+    sa.draw_table(ax, hdr, body, cx, cols, fs=10)
+    return sa.save(fig, "04_sell_validation.png")
+
+
 # ─────────────────────────── main ───────────────────────────
 def run(args):
     sa.set_style()
@@ -556,10 +631,16 @@ def run(args):
     print(f"signal={'BUY' if A['sig'] == 1 else 'SELL' if A['sig'] == -1 else 'HOLD'} pos={A['pos']:.0f} act={A['act']} "
           f"Z={A['zl']:+.2f} price/MA60={A['pdist']:+.1%} t={A['tcur']:+.2f} N={A['ncur']} verdict={W['verdict']} "
           f"OOS sharpe={W['strat']['sharpe']:+.2f} vs bh={W['bh']['sharpe']:+.2f}")
-    paths = [fig_dashboard(A, est), fig_evidence(A)]
-    rows = signal_log(A)
-    if rows:
-        paths.append(fig_log(A, rows))
+    if args.sell_only:
+        rows_, tab_ = sell_stats(A)
+        for t in tab_:
+            print(f"SELL {t['lab']}: N={t['n']} price fell {t['frac']:.0%} (all days {t['base_dn']:.0%}) avg move {t['mean']:+.1%} median {t['med']:+.1%} p={t['pval']:.2f}")
+        paths = [fig_sell(A)]
+    else:
+        paths = [fig_dashboard(A, est), fig_evidence(A)]
+        rows = signal_log(A)
+        if rows:
+            paths.append(fig_log(A, rows))
     print("figures:", [str(x) for x in paths])
     token, chat = os.getenv("BOT_TOKEN"), os.getenv("CHAT_ID")
     if args.no_send or not (token and chat):
@@ -572,6 +653,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-send", action="store_true")
     ap.add_argument("--cache-only", action="store_true")
+    ap.add_argument("--sell-only", action="store_true", help="only the SELL-signal validation image")
     args = ap.parse_args()
     try:
         run(args)
