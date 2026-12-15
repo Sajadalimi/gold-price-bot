@@ -1,24 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-SA Invest · Ayar (عیار) Trading-Value Signal confirmed by Robust trend  (v4)
+SA Invest · Ayar (عیار) BUY / SELL signals on the price chart  (v5)
 
-oxtapus (TSETMC) -> Ayar trading value + price
-  1) trading-value signal : 3 MAs (5/15/60), % distance, activity Z -> state (3 activity x price vs MA60)
-                            -> BUY / SELL / HOLD from walk-forward evidence (thresholds fixed, no optimisation)
-  2) base-asset signal    : Robust trend of Ayar (Robust.mq5 v9.00 port, (c) Farid Helalat)
-                            + Swing (Swing.mq5 v4.0) shown as context
-  3) FILTER               : a trading-value BUY is accepted only if Robust is UP, a SELL only if Robust is DOWN;
-                            otherwise it is ignored (HOLD, keep the current position)
-  -> walk-forward validation vs buy & hold and vs Robust alone -> branded charts -> Telegram (images only)
+Final output: ONE branded image — Ayar price over time with BUY ▲ / SELL ▼ ticks. Nothing else.
+
+Signal logic (all thresholds fixed in advance, nothing is optimised):
+  1) Trading-value signal  : Ayar trading value -> 3 MAs (5/15/60), % distance, activity Z-score -> state
+                             (HOT/NORMAL/COLD x price above/below its MA60). For each state the agent looks at what
+                             Ayar did 10 sessions later (using ONLY returns already realised) -> BUY / SELL / HOLD.
+  2) Base-asset signal     : Robust trend of Ayar (Robust.mq5 v9.00 port, (c) Farid Helalat); Swing.mq5 port included.
+  3) Filter                : a trading-value BUY counts only while Robust is UP, a SELL only while Robust is DOWN.
+                             Everything else is ignored (HOLD).
+  Robust state is the "effective" one (one synthetic next bar), so it already reflects today's close.
 
   data/gold_trade_value.csv   cache (symbol,date,value,volume,close,est)
   ayar_common.py (optional)   fetch_ohlc(sym) -> (df[date,jdate,open,high,low,close], meta) for adjusted OHLC;
-                              without it Robust is approximated from cached closes
-  python gold_funds_agent.py [--no-send] [--cache-only] [--sell-only]
-
-Robust state at bar t only knows closes up to t-1 (the flip is seen on the next bar), so the agent uses the
-"effective" state built with one synthetic next bar: it already reflects today's close (act on the next bar).
+                              without it Robust is approximated from the cached closes
+  python gold_funds_agent.py [--no-send] [--cache-only]
 """
 import argparse
 import datetime as dt
@@ -27,7 +26,6 @@ import re
 import sys
 import traceback
 import warnings
-from math import comb
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -37,8 +35,8 @@ import jdatetime
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from matplotlib.collections import LineCollection
-from matplotlib.ticker import FuncFormatter, MaxNLocator
+from matplotlib.lines import Line2D
+from matplotlib.ticker import FuncFormatter, LogLocator, NullLocator
 
 import sa_common as sa
 
@@ -387,15 +385,6 @@ def activity(y):
     return ma, z5, z15, (z5 + z15) / 2
 
 
-def perf(r, pos):
-    if len(r) < 5:
-        return dict(ret=np.nan, sharpe=np.nan, dd=np.nan, tim=np.nan)
-    eq = np.cumprod(1 + r)
-    sd = r.std(ddof=1)
-    return dict(ret=float(eq[-1] - 1), sharpe=float(r.mean() / sd * np.sqrt(250)) if sd > 0 else 0.0,
-                dd=float((eq / np.maximum.accumulate(eq) - 1).min()), tim=float(np.mean(pos)))
-
-
 def cell_t(S1, S2, N, c, h=H):
     n = N[c]
     if n < 3:
@@ -429,8 +418,8 @@ def pos_from(sig):
 
 
 def walk_forward(df):
-    """Evidence at date t uses only forward returns already realised (obs i <= t-H).
-    Value signal is ACCEPTED only when it agrees with the Robust trend of the base asset."""
+    """Evidence at date t uses only forward returns already realised (obs i <= t-H) -> no look-ahead.
+    The trading-value signal is ACCEPTED only when it agrees with the Robust trend of the base asset."""
     n = len(df)
     z, pma, p, eff = df.z.values, df.pma.values, df.p.values, df.eff.values
     ok = np.isfinite(z) & np.isfinite(pma)
@@ -440,96 +429,43 @@ def walk_forward(df):
     f = np.full(n, np.nan)
     f[:-H] = p[H:] / p[:-H] - 1
     f = np.where(ok, f, np.nan)
-    r = np.r_[0.0, p[1:] / p[:-1] - 1]
-    S1, S2, N, HC = np.zeros(6), np.zeros(6), np.zeros(6), np.zeros(6)
+    S1, S2, N = np.zeros(6), np.zeros(6), np.zeros(6)
     raw = np.zeros(n, int)
-    tst = np.full(n, np.nan)
-    ncell = np.zeros(n, int)
     first = None
     for t in range(n):
         i = t - H
         if i >= 0 and np.isfinite(f[i]):
             c = cell[i]
-            S1[c] += f[i]; S2[c] += f[i] ** 2; N[c] += 1; HC[c] += f[i] > 0
+            S1[c] += f[i]; S2[c] += f[i] ** 2; N[c] += 1
         if cell[t] < 0 or N.sum() < START_OBS:
             continue
         if first is None:
             first = t
         c = cell[t]
-        ncell[t] = int(N[c])
         if N[c] < MIN_N:
             continue
         tv = cell_t(S1, S2, N, c)
-        tst[t] = tv
         if np.isfinite(tv):
             raw[t] = 1 if tv >= T_THR else -1 if tv <= -T_THR else 0
     if first is None:
         raise SystemExit(f"Not enough history (need ~{START_OBS + H + Z_MIN + 60} sessions)")
     sig = np.where(raw == eff, raw, 0)                          # <- alignment filter
-    pos = pos_from(sig)
-    ppos = np.r_[1.0, pos[:-1]]
-    sr = ppos * r - COST * np.abs(np.diff(np.r_[1.0, ppos]))
-    pos_r = pos_from(eff)                                       # Robust alone (baseline)
-    ppos_r = np.r_[1.0, pos_r[:-1]]
-    sr_r = ppos_r * r - COST * np.abs(np.diff(np.r_[1.0, ppos_r]))
-    e = first
-    s_, b_, rb_ = perf(sr[e:], ppos[e:]), perf(r[e:], np.ones(n - e)), perf(sr_r[e:], ppos_r[e:])
-    if s_["tim"] > .985:
-        ver, vc = "NO TRADES", sa.MUTED
-    elif s_["sharpe"] >= b_["sharpe"]:
-        ver, vc = "USEFUL", sa.CHEAP
-    elif s_["sharpe"] >= .7 * b_["sharpe"] and s_["dd"] > .7 * b_["dd"]:
-        ver, vc = "RISK FILTER", sa.AMBER
-    else:
-        ver, vc = "NO EDGE", sa.RICH
-    return dict(raw=raw, sig=sig, pos=pos, ppos=ppos, tst=tst, ncell=ncell, cell=cell, e=e, r=r, sr=sr, sr_r=sr_r,
-                st=(S1, S2, N, HC), strat=s_, bh=b_, rob=rb_, verdict=ver, vcol=vc,
-                conf=(int((sig[e:] != 0).sum()), int((raw[e:] != 0).sum())))
+    return dict(raw=raw, sig=sig, pos=pos_from(sig), e=first)
 
 
 def analyze(v, ohlc, info):
     eff, bands = robust_inputs(ohlc)
     p = ohlc.close
-    ma, z5, z15, z = activity(v)
+    _, _, _, z = activity(v)
     pma = p.rolling(PRICE_MA, min_periods=PRICE_MA).mean()
     df = pd.concat([v.rename("v"), p.rename("p"), z.rename("z"), pma.rename("pma")], axis=1).dropna(subset=["v", "p"])
-    for w in MAS:
-        df[f"ma{w}"] = ma[w].reindex(df.index)
     df["eff"] = eff.reindex(df.index).fillna(0).astype(int)
-    for c in bands.columns:
-        df[c] = bands[c].reindex(df.index)
+    df["swing"] = bands["swing"].reindex(df.index)
     if not np.isfinite(df.z.iloc[-1]):
         raise SystemExit(f"Not enough history for the z-score (need ~{60 + Z_MIN} sessions)")
-    W = walk_forward(df)
-    last = df.iloc[-1]
-    c = int(W["cell"][-1])
-    S1, S2, N, HC = W["st"]
-    ev = df.eff.values
-    flips = [t for t in range(1, len(ev)) if ev[t] != ev[t - 1] and ev[t - 1] != 0 and ev[t] != 0]
-    return dict(df=df, W=W, last=last, info=info, zl=float(last.z), act=ACT_NAME[c // 2], up=bool(c % 2), c=c,
-                pdist=float(last.p / last.pma - 1), eff=int(ev[-1]), flips=flips,
-                flip_now=bool(flips and flips[-1] == len(ev) - 1), swing=float(last.swing),
-                align="5 > 15 > 60" if last.ma5 > last.ma15 > last.ma60 else "5 < 15 < 60" if last.ma5 < last.ma15 < last.ma60 else "mixed MAs",
-                cmean=S1[c] / N[c] if N[c] else np.nan, allmean=S1.sum() / N.sum(), tcur=float(W["tst"][-1]),
-                ncur=int(W["ncell"][-1]), raw=int(W["raw"][-1]), sig=int(W["sig"][-1]), pos=float(W["pos"][-1]))
+    return dict(df=df, W=walk_forward(df), info=info)
 
 
-def signal_log(A):
-    W, df = A["W"], A["df"]
-    pos, p, idx = W["pos"], df.p.values, df.index
-    ch = [t for t in range(max(W["e"], 1), len(pos)) if pos[t] != pos[t - 1]]
-    rows = []
-    for k, t in enumerate(ch):
-        o = k + 1 == len(ch)
-        t2 = len(pos) - 1 if o else ch[k + 1]
-        mv = p[t2] / p[t] - 1
-        buy = pos[t] == 1
-        rows.append(dict(date=idx[t], sig="BUY" if buy else "SELL", price=p[t], held=t2 - t, move=mv, open=o,
-                         right=None if o else (mv > 0 if buy else mv < 0)))
-    return rows
-
-
-# ─────────────────────────── drawing helpers ───────────────────────────
 def jticks(ax, idx, step=2):
     pos, lab, last = [], [], None
     for i, d in enumerate(idx):
@@ -538,294 +474,56 @@ def jticks(ax, idx, step=2):
             pos.append(i); lab.append(f"{j.year}/{j.month:02d}"); last = (j.year, j.month)
     if len(pos) > 1 and pos[1] < 8:
         pos, lab = pos[1:], lab[1:]
-    step = max(step, int(np.ceil(len(pos) / 8)))
+    step = max(step, int(np.ceil(len(pos) / 9)))
     ax.set_xticks(pos[::step])
     ax.set_xticklabels(lab[::step], fontsize=9)
 
 
-def cards(ax, items):
-    ax.axis("off"); ax.grid(False); ax.set_facecolor(sa.BG); ax.set_xlim(0, 1); ax.set_ylim(0, 1)
-    n = len(items)
-    gap = .0187
-    w = (1 - gap * (n - 1)) / n
-    for i, (lab_, val, col, sub) in enumerate(items):
-        x0 = i * (w + gap)
-        ax.add_patch(plt.Rectangle((x0, .04), w, .92, fc=sa.PANEL, ec=sa.GRID, lw=1))
-        ax.text(x0 + w / 2, .80, lab_, ha="center", va="center", color=sa.MUTED, fontsize=9.5, fontweight="bold")
-        ax.text(x0 + w / 2, .47, val, ha="center", va="center", color=col, fontweight="bold",
-                fontsize=min(23, 23 * 8 / max(len(val), 1)))
-        ax.text(x0 + w / 2, .15, sub, ha="center", va="center", color=sa.MUTED, fontsize=9.5 if len(sub) < 28 else 8)
-
-
-def _segs(ax, x, y, col, palette, mask, lw):
-    for k_, color in palette.items():
-        segs = [[(x[k - 1], y[k - 1]), (x[k], y[k])] for k in range(1, len(x)) if mask[k] and mask[k - 1] and col[k] == k_]
-        if segs:
-            ax.add_collection(LineCollection(segs, colors=color, linewidths=lw, zorder=3))
-
-
-def sname_col(s):
-    return ("BUY", sa.CHEAP) if s == 1 else ("SELL", sa.RICH) if s == -1 else ("HOLD", sa.AMBER)
-
-
-def align_text(A):
-    if A["raw"] == 0:
-        return "no value signal"
-    return "confirmed by Robust" if A["raw"] == A["eff"] else f"blocked · Robust {TREND[A['eff']]}"
-
-
-# ─────────────────────────── figures ───────────────────────────
-def fig_dashboard(A, est):
+def signal_points(A):
+    """BUY = position goes cash -> long, SELL = long -> cash (the confirmed signal), from the first possible signal on."""
     df, W = A["df"], A["W"]
-    n = min(HIST_N, len(df))
-    d = df.iloc[-n:]
-    idx, x = d.index, np.arange(n)
-    ma = {w: d[f"ma{w}"].values for w in MAS}
-    t = d.v.values
-    zl = d.z.values
-    pr, pma = d.p.values, d.pma.values
-    pos = W["pos"][-n:]
-    off = len(df) - n
-    zc = {"HOT": sa.AMBER, "NORMAL": sa.FG, "COLD": sa.BLUE}[A["act"]]
-    sname, scol = sname_col(A["sig"])
-    rname, rcol = sname_col(A["raw"])
-    ssub = ("long Ayar" if A["sig"] == 1 else "exit to cash" if A["sig"] == -1 else ("stay long" if A["pos"] == 1 else "stay in cash")) + f" · {W['verdict']}"
-    ev, evc = ("THIN DATA", sa.MUTED) if A["ncur"] < MIN_N or not np.isfinite(A["tcur"]) else \
-        (("SIGNIFICANT", sa.CHEAP) if abs(A["tcur"]) >= 2 else ("WEAK", sa.AMBER) if abs(A["tcur"]) >= T_THR else ("NO EDGE", sa.MUTED))
-    fl = A["flips"]
-    rsub = f"NEW on today's close" if A["flip_now"] else (f"since {to_jalali_str(df.index[fl[-1]])}" if fl else "") + f" · Swing {A['swing']:.0f}"
-    fig, gs = sa.canvas("AYAR · TRADING VALUE SIGNAL + ROBUST FILTER", 6, 1, size=(14, 15.2), hratios=[.5, 1.4, .55, .7, .55, 1.3], hspace=.34,
-                        sub=f"Value signal accepted only when it agrees with the Robust trend · last session {fmt_bt(A['last'].v)} · {to_jalali_str(idx[-1])}")
-    cards(fig.add_subplot(gs[0, 0]), [
-        ("FINAL SIGNAL", sname, scol, ssub),
-        ("VALUE SIGNAL", rname, rcol, align_text(A)),
-        ("ROBUST TREND", TREND[A["eff"]] + (" ▲" if A["eff"] == 1 else " ▼" if A["eff"] == -1 else ""),
-         sa.CHEAP if A["eff"] == 1 else sa.RICH, rsub),
-        ("ACTIVITY", A["act"], zc, f"Z {A['zl']:+.2f} · MA {A['align']}"),
-        ("EVIDENCE", ev, evc, f"t = {P(A['tcur'], '{:+.1f}')} · N = {A['ncur']}")])
-
-    ax = fig.add_subplot(gs[1, 0])
-    ax.bar(x, t, width=.8, color=sa.MUTED, alpha=.28, linewidth=0)
-    ax.fill_between(x, ma[5], ma[60], where=ma[5] >= ma[60], color=sa.CHEAP, alpha=.13, interpolate=True)
-    ax.fill_between(x, ma[5], ma[60], where=ma[5] < ma[60], color=sa.RICH, alpha=.13, interpolate=True)
-    for w, c in ((5, sa.BLUE), (15, sa.AMBER), (60, PURPLE)):
-        ax.plot(x, ma[w], color=c, lw=2.3 if w == 60 else 1.8, label=f"MA {w}")
-        ax.text(n - 1 + n * .01, ma[w][-1], f"{w}", color=c, fontsize=9.5, va="center", fontweight="bold")
-    ax.set_xlim(-1, n - 1 + n * .045)
-    ax.set_ylim(0, max(np.nanmax(ma[5]), np.nanpercentile(t, 97)) * 1.12)
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: fmt_bt(v)))
-    ax.set_title("Ayar daily trading value with MA 5 / 15 / 60  (green band: MA5 above MA60 · red: below)", fontsize=11)
-    ax.legend(loc="upper left", ncol=3, fontsize=9)
-    ax.tick_params(labelbottom=False)
-
-    ax = fig.add_subplot(gs[2, 0], sharex=ax)
-    ax.axhline(0, color=sa.FG, lw=.8, alpha=.6)
-    ax.fill_between(x, ma[5] / ma[60] - 1, 0, color=sa.BLUE, alpha=.14)
-    ax.plot(x, ma[5] / ma[60] - 1, color=sa.BLUE, lw=1.7, label="MA5 vs MA60")
-    ax.plot(x, ma[15] / ma[60] - 1, color=sa.AMBER, lw=1.5, label="MA15 vs MA60")
-    ax.yaxis.set_major_locator(MaxNLocator(5))
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:+.0%}"))
-    ax.set_title("% distance of the short MAs from MA60", fontsize=11)
-    ax.legend(loc="upper right", ncol=2, fontsize=9)
-    ax.tick_params(labelbottom=False)
-
-    ax = fig.add_subplot(gs[3, 0], sharex=ax)
-    zc_ = np.clip(zl, -3.5, 3.5)
-    ax.axhspan(ACT_LO, ACT_HI, color=sa.MUTED, alpha=.10)
-    for v_ in (ACT_HI, ACT_LO):
-        ax.axhline(v_, color=sa.AMBER, lw=.8, ls=":")
-    ax.axhline(0, color=sa.FG, lw=.8, alpha=.6)
-    ax.plot(x, zc_, color=sa.FG, lw=1.5)
-    ax.fill_between(x, zc_, ACT_HI, where=zc_ > ACT_HI, color=sa.AMBER, alpha=.55, interpolate=True)
-    ax.fill_between(x, zc_, ACT_LO, where=zc_ < ACT_LO, color=sa.BLUE, alpha=.55, interpolate=True)
-    ax.scatter([x[-1]], [zc_[-1]], s=50, color=zc, edgecolor=sa.BG, zorder=5)
-    ax.annotate(f"{A['zl']:+.2f}", (x[-1], zc_[-1]), xytext=(-8, 9), textcoords="offset points", ha="right", color=sa.FG, fontweight="bold")
-    for yy, lbl in ((2.3, "HOT"), (0, "NORMAL"), (-2.3, "COLD")):
-        ax.text(.006, yy, lbl, transform=ax.get_yaxis_transform(), color=sa.MUTED, fontsize=8, va="center", alpha=.8)
-    ax.set_ylim(-3.5, 3.5)
-    ax.set_title("Activity Z-score = average of z(ln MA5/MA60) and z(ln MA15/MA60), 250-session window", fontsize=11)
-    ax.tick_params(labelbottom=False)
-
-    ax = fig.add_subplot(gs[4, 0], sharex=ax)
-    sw = d.swing.values
-    ax.plot(x, sw, color=sa.AMBER, lw=2)
-    for lvl in (60, 40):
-        ax.axhline(lvl, color=sa.MUTED, lw=1, ls="-.")
-    fin = sw[np.isfinite(sw)]
-    ax.set_ylim(min(fin.min(), 40) - 6, max(fin.max(), 60) + 6)
-    ax.set_title("Swing (Robust/Swing © Farid Helalat)", fontsize=11)
-    ax.tick_params(labelbottom=False)
-
-    ax = fig.add_subplot(gs[5, 0], sharex=ax)
-    lo, hi = np.nanmin(pr) * .96, np.nanmax(pr) * 1.04
-    live = np.arange(n) + off >= W["e"]
-    ax.fill_between(x, lo, hi, where=(pos == 1) & live, color=sa.CHEAP, alpha=.12, step="post")
-    ax.fill_between(x, lo, hi, where=(pos == 0) & live, color=sa.RICH, alpha=.12, step="post")
-    ax.plot(x, pr, color=sa.FG, lw=1.6, label="Ayar price")
-    m_ = (np.arange(n) + off >= 17) & (d.a0.values > 0)
-    pal = {0: sa.BLUE, 1: sa.RICH}
-    _segs(ax, x, d.a0.values, d.a1.values, pal, m_, 2.4)
-    _segs(ax, x, d.a4.values, d.a5.values, pal, m_, 2.4)
-    for k in range(1, n):
-        if live[k] and pos[k] != pos[k - 1]:
-            b = pos[k] == 1
-            ax.scatter([k], [pr[k]], marker="^" if b else "v", s=90, color=sa.CHEAP if b else sa.RICH, edgecolor=sa.BG, zorder=6)
-    ax.set_ylim(lo, hi)
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v / 1e3:,.0f}K"))
-    ax.set_title("Ayar price + Robust band (blue = up trend · red = down) · green = long, red = cash · ▲ buy ▼ sell", fontsize=11)
-    ax.legend(loc="upper left", fontsize=9)
-    jticks(ax, idx)
-    return sa.save(fig, "01_ayar_signal.png")
+    d = df.iloc[W["e"]:]
+    pos = W["pos"][W["e"]:]
+    buys = [k for k in range(1, len(d)) if pos[k] == 1 and pos[k - 1] == 0]
+    sells = [k for k in range(1, len(d)) if pos[k] == 0 and pos[k - 1] == 1]
+    return d, buys, sells
 
 
-def fig_evidence(A):
-    W = A["W"]
-    S1, S2, N, HC = W["st"]
-    s, b, rb = W["strat"], W["bh"], W["rob"]
-    n_oos = len(A["df"]) - W["e"]
-    kept, rawn = W["conf"]
-    fig, gs = sa.canvas("SIGNAL VALIDATION · WALK-FORWARD", 2, 2, size=(14, 8.4), ratios=[1, 1.15], hratios=[.34, 1.6], hspace=.25,
-                        sub=f"Value signal accepted only if Robust agrees: {kept} of {rawn} signal days kept · no optimisation · cost {COST:.1%} per switch · {n_oos} out-of-sample sessions")
-    cards(fig.add_subplot(gs[0, :]), [
-        ("RELIABILITY", W["verdict"], W["vcol"], "adds to Robust" if s["sharpe"] > rb["sharpe"] else "no gain vs Robust alone"),
-        ("OOS RETURN", P(s["ret"], "{:+.0%}"), sgn_col(s["ret"] - b["ret"]), f"B&H {P(b['ret'], '{:+.0%}')} · Robust {P(rb['ret'], '{:+.0%}')}"),
-        ("OOS SHARPE", P(s["sharpe"], "{:+.2f}"), sa.CHEAP if s["sharpe"] >= b["sharpe"] else sa.AMBER, f"B&H {P(b['sharpe'], '{:+.2f}')} · Robust {P(rb['sharpe'], '{:+.2f}')}"),
-        ("MAX DRAWDOWN", P(s["dd"], "{:.0%}"), sa.CHEAP if s["dd"] >= b["dd"] else sa.AMBER, f"B&H {P(b['dd'], '{:.0%}')} · Robust {P(rb['dd'], '{:.0%}')}"),
-        ("TIME IN MARKET", P(s["tim"], "{:.0%}"), sa.FG, f"Robust alone {P(rb['tim'], '{:.0%}')}")])
-
-    ax = fig.add_subplot(gs[1, 0])
-    ax.axis("off"); ax.grid(False); ax.set_facecolor(sa.BG); ax.set_xlim(0, 1); ax.set_ylim(0, 1)
-    x0, cw, ch = .22, .37, .27
-    ax.text(x0 + cw / 2, .96, "PRICE ABOVE MA60", ha="center", color=sa.MUTED, fontsize=9.5, fontweight="bold")
-    ax.text(x0 + cw * 1.5 + .02, .96, "PRICE BELOW MA60", ha="center", color=sa.MUTED, fontsize=9.5, fontweight="bold")
-    for ri, act in enumerate((2, 1, 0)):
-        y0 = .64 - ri * (ch + .03)
-        ax.text(.0, y0 + ch / 2, ACT_NAME[act], ha="left", va="center", color=sa.FG, fontsize=11, fontweight="bold")
-        for ci, up in enumerate((1, 0)):
-            c = act * 2 + up
-            xx = x0 + ci * (cw + .02)
-            n_ = N[c]
-            ax.add_patch(plt.Rectangle((xx, y0), cw, ch, fc=sa.PANEL, ec=sa.GRID, lw=1))
-            if n_ < MIN_N:
-                ax.text(xx + cw / 2, y0 + ch / 2, f"N = {int(n_)} < {MIN_N}", ha="center", va="center", color=sa.MUTED, fontsize=10)
-            else:
-                m, tv = S1[c] / n_, cell_t(S1, S2, N, c)
-                if np.isfinite(tv):
-                    ax.add_patch(plt.Rectangle((xx, y0), cw, ch, fc=sa.CHEAP if tv > 0 else sa.RICH, alpha=min(abs(tv) / 3, 1) * .4, lw=0))
-                ax.text(xx + cw / 2, y0 + ch * .68, P(m), ha="center", va="center", color=sgn_col(m), fontsize=16, fontweight="bold")
-                ax.text(xx + cw / 2, y0 + ch * .38, f"hit {HC[c] / n_:.0%} · N = {int(n_)}", ha="center", va="center", color=sa.FG, fontsize=9)
-                ax.text(xx + cw / 2, y0 + ch * .15, f"t = {P(tv, '{:+.1f}')}", ha="center", va="center", fontsize=9.5,
-                        color=sa.CHEAP if tv >= T_THR else sa.RICH if tv <= -T_THR else sa.MUTED)
-            if c == A["c"]:
-                ax.add_patch(plt.Rectangle((xx, y0), cw, ch, fc="none", ec=sa.FG, lw=2.2))
-    ax.text(.5, .01, f"Ayar mean {H}-session forward return per state · t vs all days ({P(A['allmean'])}) · white frame = today",
-            ha="center", color=sa.MUTED, fontsize=8.5)
-
-    ax = fig.add_subplot(gs[1, 1])
-    e = W["e"]
-    xs = np.arange(n_oos)
-    ax.plot(xs, np.cumprod(1 + W["r"][e:]) * 100, color=sa.MUTED, lw=1.7, label="Buy & hold")
-    ax.plot(xs, np.cumprod(1 + W["sr_r"][e:]) * 100, color=sa.AMBER, lw=1.7, label="Robust alone")
-    ax.plot(xs, np.cumprod(1 + W["sr"][e:]) * 100, color=sa.CHEAP, lw=2.3, label="Value signal + Robust filter")
-    ax.set_ylabel("Equity (start = 100)")
-    ax.legend(loc="upper left")
-    jticks(ax, A["df"].index[e:], step=3)
-    ax.set_title("Out-of-sample equity", fontsize=11)
-    return sa.save(fig, "02_validation.png")
+def fig_signals(A):
+    d, buys, sells = signal_points(A)
+    x = np.arange(len(d))
+    p = d.p.values
+    ev = sorted([(k, "BUY") for k in buys] + [(k, "SELL") for k in sells])
+    today = int(A["W"]["sig"][-1])
+    sub = f"Trading-value signal accepted only when confirmed by the Robust trend · {len(buys)} buys · {len(sells)} sells"
+    if ev:
+        sub += f" · last: {ev[-1][1]} {to_jalali_str(d.index[ev[-1][0]])}"
+    sub += f" · today: {'BUY' if today == 1 else 'SELL' if today == -1 else 'no new signal'}"
+    fig, gs = sa.canvas("AYAR · BUY / SELL SIGNALS", 1, 1, size=(14, 8.2), sub=sub)
+    ax = fig.add_subplot(gs[0, 0])
+    ax.plot(x, p, color=sa.FG, lw=1.8, zorder=3)
+    ax.set_yscale("log")
+    b, s = np.array(buys, dtype=int), np.array(sells, dtype=int)
+    ax.scatter(b, p[b] * .965, marker="^", s=120, color=sa.CHEAP, edgecolor=sa.BG, linewidths=.8, zorder=5)
+    ax.scatter(s, p[s] * 1.035, marker="v", s=120, color=sa.RICH, edgecolor=sa.BG, linewidths=.8, zorder=5)
+    if ev:
+        k, nm = ev[-1]
+        ax.text(.985, .04, f"LAST SIGNAL · {nm}\n{to_jalali_str(d.index[k])} · {p[k]:,.0f}", transform=ax.transAxes, ha="right", va="bottom",
+                fontsize=11, fontweight="bold", color=sa.CHEAP if nm == "BUY" else sa.RICH, linespacing=1.5,
+                bbox=dict(boxstyle="round,pad=0.5", facecolor=sa.PANEL, edgecolor=sa.GRID))
+    fmt = FuncFormatter(lambda v, _: f"{v / 1e3:,.0f}K")
+    ax.yaxis.set_major_locator(LogLocator(base=10, subs=(1.0, 2.0, 5.0)))
+    ax.yaxis.set_major_formatter(fmt)
+    ax.yaxis.set_minor_locator(NullLocator())
+    ax.set_xlim(-2, len(d) + 4)
+    ax.set_ylabel("Ayar price (log scale)")
+    ax.legend(handles=[Line2D([0], [0], marker="^", color="none", markerfacecolor=sa.CHEAP, markeredgecolor=sa.BG, ms=11, label="BUY"),
+                       Line2D([0], [0], marker="v", color="none", markerfacecolor=sa.RICH, markeredgecolor=sa.BG, ms=11, label="SELL")],
+              loc="upper left", fontsize=10)
+    jticks(ax, d.index, step=3)
+    return sa.save(fig, "ayar_signals.png")
 
 
-def fig_log(A, rows):
-    rows = rows[-12:][::-1]
-    done = [r for r in rows if r["right"] is not None]
-    hit = f"{np.mean([r['right'] for r in done]):.0%} of closed signals were right" if done else "no closed signals yet"
-    hdr = ["Date", "Signal", "Ayar price", "Sessions", "Price move after", "Result"]
-    cx = [.10, .26, .42, .58, .75, .91]
-    tab, cols = [], []
-    for r in rows:
-        res = "OPEN" if r["open"] else "RIGHT" if r["right"] else "WRONG"
-        tab.append([to_jalali_str(r["date"]), r["sig"], f"{r['price']:,.0f}", str(r["held"]), P(r["move"]), res])
-        cols.append([None, sa.CHEAP if r["sig"] == "BUY" else sa.RICH, None, None, None,
-                     sa.MUTED if r["open"] else sa.CHEAP if r["right"] else sa.RICH])
-    h = min(max(4.2, 1.9 + .42 * (len(tab) + 1)), 9)
-    fig, gs = sa.canvas("SIGNAL LOG · AYAR", 1, 1, size=(14, h),
-                        sub=f"Last {len(tab)} position changes (value signal confirmed by Robust, newest first) · move = price change until the next signal · {hit}")
-    sa.draw_table(fig.add_subplot(gs[0, 0]), hdr, tab, cx, cols, fs=11.5)
-    return sa.save(fig, "03_signal_log.png")
-
-
-# ─────────────────────────── SELL validation ───────────────────────────
-def binom_sf(k, n, p0):
-    return sum(comb(n, i) * p0 ** i * (1 - p0) ** (n - i) for i in range(k, n + 1))
-
-
-def sell_stats(A):
-    """Every SELL = position switch long -> cash (out-of-sample, Robust-confirmed). 'Correct' = price lower afterwards."""
-    W, df = A["W"], A["df"]
-    pos, p, idx, e = W["pos"], df.p.values, df.index, W["e"]
-    n = len(p)
-    rng = range(max(e, 1), n)
-    ev = [t for t in rng if pos[t] == 0 and pos[t - 1] == 1]
-    buys = [t for t in rng if pos[t] == 1 and pos[t - 1] == 0]
-    rows = []
-    for t in ev:
-        nb = next((b for b in buys if b > t), None)
-        t2 = n - 1 if nb is None else nb
-        r = dict(date=idx[t], open=nb is None, until=p[t2] / p[t] - 1)
-        for h in (5, 10, 20):
-            r[f"m{h}"] = p[t + h] / p[t] - 1 if t + h < n else np.nan
-        rows.append(r)
-    out = []
-    for key, lab, h in (("m5", "5D", 5), ("m10", "10D", 10), ("m20", "20D", 20), ("until", "To next BUY", None)):
-        v = np.array([r[key] for r in rows if np.isfinite(r[key]) and not (key == "until" and r["open"])])
-        if h:
-            allv = p[e + h:] / p[e:-h] - 1
-            base_dn, base_m = float((allv < 0).mean()), float(allv.mean())
-        else:
-            base_dn = base_m = np.nan
-        k = int((v < 0).sum())
-        out.append(dict(lab=lab, n=len(v), frac=k / len(v) if len(v) else np.nan, mean=float(v.mean()) if len(v) else np.nan,
-                        med=float(np.median(v)) if len(v) else np.nan, base_dn=base_dn, base_m=base_m,
-                        pval=binom_sf(k, len(v), base_dn) if len(v) and np.isfinite(base_dn) else np.nan))
-    return rows, out
-
-
-def fig_sell(A):
-    rows, tab = sell_stats(A)
-    if not rows:
-        raise SystemExit("No SELL switches in the out-of-sample period")
-    t10, tu = tab[1], tab[3]
-    reliable = t10["n"] >= 10 and np.isfinite(t10["pval"]) and t10["pval"] < .10 and t10["mean"] < 0
-    ver, vc = ("THIN DATA", sa.MUTED) if t10["n"] < 10 else (("RELIABLE", sa.CHEAP) if reliable else ("NOT RELIABLE", sa.RICH))
-    fig, gs = sa.canvas("SELL SIGNAL VALIDATION · AYAR", 2, 2, size=(14, 8.2), ratios=[1.2, 1], hratios=[.34, 1.6], hspace=.45,
-                        sub=f"{len(rows)} SELL switches out-of-sample (Robust-confirmed) · correct = Ayar price lower afterwards · vs base rate of ALL days")
-    cards(fig.add_subplot(gs[0, :]), [
-        ("SELL EVENTS", str(len(rows)), sa.FG, f"{tu['n']} closed · {len(rows) - tu['n']} open"),
-        ("PRICE LOWER AFTER 10D", P(t10["frac"], "{:.0%}"), sa.CHEAP if t10["frac"] > t10["base_dn"] else sa.RICH, f"all days {P(t10['base_dn'], '{:.0%}')}"),
-        ("AVG MOVE AFTER 10D", P(t10["mean"]), sa.CHEAP if t10["mean"] < 0 else sa.RICH, f"all days {P(t10['base_m'])}"),
-        ("UNTIL NEXT BUY", P(tu["frac"], "{:.0%}"), sa.CHEAP if tu["frac"] >= .5 else sa.RICH, f"correct · avg move {P(tu['mean'])}"),
-        ("SELL RELIABILITY", ver, vc, f"p = {P(t10['pval'], '{:.2f}')} vs base rate")])
-    ax = fig.add_subplot(gs[1, 0])
-    for i, r in enumerate(rows):
-        ax.bar(i, r["until"], color=sa.CHEAP if r["until"] < 0 else sa.RICH, alpha=.45 if r["open"] else .95, linewidth=0)
-    ax.axhline(0, color=sa.FG, lw=.8, alpha=.6)
-    ax.set_xticks(np.arange(len(rows)))
-    ax.set_xticklabels([to_jalali_str(r["date"])[2:] for r in rows], rotation=60, ha="right", fontsize=8)
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:+.0%}"))
-    ax.set_title("Price move after each SELL until next BUY  (green = fell = correct)", fontsize=10.5, loc="left")
-    ax = fig.add_subplot(gs[1, 1])
-    hdr = ["Horizon", "N", "Price fell", "Avg move", "Median", "All days", "p-value"]
-    cx = [.12, .27, .39, .52, .65, .79, .94]
-    body, cols = [], []
-    for t in tab:
-        body.append([t["lab"], str(t["n"]), P(t["frac"], "{:.0%}"), P(t["mean"]), P(t["med"]), P(t["base_dn"], "{:.0%}"), P(t["pval"], "{:.2f}")])
-        cols.append([None, None, None if not np.isfinite(t["base_dn"]) else (sa.CHEAP if t["frac"] > t["base_dn"] else sa.RICH),
-                     sa.CHEAP if t["mean"] < 0 else sa.RICH, sa.CHEAP if t["med"] < 0 else sa.RICH, None,
-                     sa.CHEAP if np.isfinite(t["pval"]) and t["pval"] < .1 else None])
-    sa.draw_table(ax, hdr, body, cx, cols, fs=10)
-    return sa.save(fig, "04_sell_validation.png")
-
-
-# ─────────────────────────── main ───────────────────────────
 def run(args):
     sa.set_style()
     data = refresh(load_cache(), args.cache_only)
@@ -835,40 +533,26 @@ def run(args):
     ohlc, info = load_ohlc(args.cache_only, p_cache)
     A = analyze(v, ohlc, info)
     last = A["df"].index[-1]
-    sa.set_footer(f"{sa.BRAND_NAME} · Ayar Value Signal + Robust · TSETMC via oxtapus · data to {to_jalali_str(last)}"
+    sa.set_footer(f"{sa.BRAND_NAME} · Ayar Signals · TSETMC via oxtapus · data to {to_jalali_str(last)}"
                   f"{' · adjusted prices' if info['adjusted'] else ''}{'' if info['has_hl'] else ' · Robust from closes'}"
                   f"{' · value≈price×volume' if est else ''} · {dt.date.today().isoformat()}")
     W = A["W"]
-    kept, rawn = W["conf"]
-    print(f"final={'BUY' if A['sig'] == 1 else 'SELL' if A['sig'] == -1 else 'HOLD'} value_raw={'BUY' if A['raw'] == 1 else 'SELL' if A['raw'] == -1 else 'HOLD'} "
-          f"robust={TREND[A['eff']]}{' (new today)' if A['flip_now'] else ''} swing={A['swing']:.0f} act={A['act']} Z={A['zl']:+.2f} "
-          f"verdict={W['verdict']} | OOS sharpe: combo={W['strat']['sharpe']:+.2f} robust_only={W['rob']['sharpe']:+.2f} bh={W['bh']['sharpe']:+.2f} "
-          f"| confirmed {kept}/{rawn} signal days")
-    if args.sell_only:
-        rows_, tab_ = sell_stats(A)
-        for t in tab_:
-            print(f"SELL {t['lab']}: N={t['n']} price fell {t['frac']:.0%} (all days {t['base_dn']:.0%}) avg move {t['mean']:+.1%} median {t['med']:+.1%} p={t['pval']:.2f}")
-        paths = [fig_sell(A)]
-    else:
-        paths = [fig_dashboard(A, est), fig_evidence(A)]
-        rows = signal_log(A)
-        if rows:
-            paths.append(fig_log(A, rows))
-        if sell_stats(A)[0]:
-            paths.append(fig_sell(A))
-    print("figures:", [str(x) for x in paths])
+    d, buys, sells = signal_points(A)
+    print(f"buys={len(buys)} sells={len(sells)} today: value={int(W['raw'][-1])} final={int(W['sig'][-1])} robust={TREND[int(A['df'].eff.iloc[-1])]} "
+          f"swing={A['df'].swing.iloc[-1]:.0f} adjusted={info['adjusted']} has_hl={info['has_hl']}")
+    path = fig_signals(A)
+    print("figure:", path)
     token, chat = os.getenv("BOT_TOKEN"), os.getenv("CHAT_ID")
     if args.no_send or not (token and chat):
         print("Telegram skipped")
         return
-    sa.tg_album(token, chat, paths, f"{sa.BRAND_NAME} · Ayar Signal · {to_jalali_str(last)}")
+    sa.tg_album(token, chat, [path], f"{sa.BRAND_NAME} · Ayar Signals · {to_jalali_str(last)}")
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-send", action="store_true")
     ap.add_argument("--cache-only", action="store_true")
-    ap.add_argument("--sell-only", action="store_true", help="only the SELL-signal validation image")
     args = ap.parse_args()
     try:
         run(args)
