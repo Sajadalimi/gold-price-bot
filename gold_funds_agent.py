@@ -8,7 +8,7 @@ oxtapus (TSETMC) -> Ayar daily trading value + price -> 3 MAs (5/15/60) of tradi
 -> walk-forward validation vs buy & hold -> branded charts -> Telegram (images only).
 
   data/gold_trade_value.csv   cache (symbol,date,value,volume,close,est) - committed back by the workflow
-  python gold_funds_agent.py [--no-send] [--cache-only]
+  python gold_funds_agent.py [--no-send] [--cache-only] [--sell-only]   (default: 4 images incl. SELL validation)
 
 Signal (all thresholds fixed in advance, nothing is optimised):
   Activity  : Z = mean( z(ln MA5/MA60), z(ln MA15/MA60) ) of Ayar trading value, 250-session z-score
@@ -641,6 +641,8 @@ def run(args):
         rows = signal_log(A)
         if rows:
             paths.append(fig_log(A, rows))
+        if sell_stats(A)[0]:
+            paths.append(fig_sell(A))
     print("figures:", [str(x) for x in paths])
     token, chat = os.getenv("BOT_TOKEN"), os.getenv("CHAT_ID")
     if args.no_send or not (token and chat):
