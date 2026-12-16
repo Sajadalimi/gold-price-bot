@@ -83,3 +83,12 @@ requests
 arabic-reshaper
 python-bidi
 yfinance
+pandas
+numpy
+scipy
+openpyxl
+cvxpy
+matplotlib>=3.8
+requests
+arabic-reshaper
+python-bidi
