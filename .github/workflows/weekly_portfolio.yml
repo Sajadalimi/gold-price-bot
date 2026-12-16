@@ -2,7 +2,7 @@ name: Weekly stock portfolio (SA Invest)
 
 on:
   push:
-    paths: ["data/*.xlsx"]     # every week: upload the 2 new Excel files into data/
+    paths: ["data/*.xlsx"]
   workflow_dispatch: {}
 
 jobs:
