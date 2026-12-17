@@ -124,29 +124,52 @@ def _adjust(g):
     return g
 
 
-def fetch_history(symbols, days=1000, chunk=15):
-    """Return {symbol: DataFrame(date, open, high, low, close)}; empty dict if the source is unreachable."""
+def fetch_history(symbols, days=1000, budget_sec=300, workers=4, probe="فولاد"):
+    """Daily OHLC via oxtapus. Fails FAST: one probe symbol first; if it fails the reason is printed and
+    the Robust confirmation falls back to the Excel estimate (no more hour-long waits)."""
+    import os, time
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    for k, v in (("OXTAPUS_RETRY_MAX_ATTEMPTS", "2"), ("OXTAPUS_RETRY_TOTAL_DELAY_BUDGET", "6"),
+                 ("OXTAPUS_READ_TIMEOUT", "15"), ("OXTAPUS_CONNECT_TIMEOUT", "5")):
+        os.environ.setdefault(k, v)
     try:
-        from oxtapus import tsetmc
+        from oxtapus.api.client import Client
     except Exception as e:
         print("oxtapus not available:", e)
         return {}
     end = date.today(); start = end - timedelta(days=days)
-    frames = []
-    syms = list(dict.fromkeys(symbols))
-    for i in range(0, len(syms), chunk):
-        part = syms[i:i + chunk]
-        try:
-            frames.append(tsetmc.daily_prices(part, start=start, end=end, adjusted=False).to_pandas())
-        except Exception:
-            for s in part:                                         # fall back to one-by-one
-                try:
-                    frames.append(tsetmc.daily_prices([s], start=start, end=end, adjusted=False).to_pandas())
-                except Exception as e:
-                    print("history failed:", s, str(e)[:80])
-    if not frames:
+
+    def one(s):
+        with Client() as c:
+            r = c.market.fetch_daily_prices([s], start, end)
+        if r.data.is_empty():
+            why = "; ".join(f"{f.error_type}: {str(f.message)[:160]}" for f in r.failures) or "empty result"
+            raise RuntimeError(why)
+        return r.data.to_pandas()
+
+    t0 = time.time()
+    try:
+        frames = [one(probe)]
+        print(f"history probe OK ({probe}) in {time.time() - t0:.1f}s")
+    except Exception as e:
+        print(f"history probe FAILED ({probe}) -> skipping history. reason: {str(e)[:300]}")
         return {}
-    raw = pd.concat(frames, ignore_index=True)
+    syms = [x for x in dict.fromkeys(symbols) if x != probe]
+    fails, first_err = 0, None
+    ex = ThreadPoolExecutor(max_workers=workers)
+    futs = {ex.submit(one, s): s for s in syms}
+    try:
+        for f in as_completed(futs, timeout=budget_sec):
+            try:
+                frames.append(f.result())
+            except Exception as e:
+                fails += 1
+                first_err = first_err or f"{futs[f]}: {str(e)[:200]}"
+    except Exception:
+        print(f"history time budget ({budget_sec}s) exceeded")
+    ex.shutdown(wait=False, cancel_futures=True)
+    print(f"history: {len(frames)} ok, {fails} failed, {time.time() - t0:.0f}s" + (f" | first error -> {first_err}" if first_err else ""))
+    raw = pd.concat([f for f in frames if f is not None and len(f)], ignore_index=True)
     raw["sym"] = raw["symbol"].map(_norm)
     out = {}
     for sym, g in raw.groupby("sym"):
