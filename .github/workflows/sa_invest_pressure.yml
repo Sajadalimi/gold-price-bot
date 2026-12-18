@@ -1,0 +1,30 @@
+name: SA Invest Pressure Agent
+
+on:
+  schedule:
+    # Sat–Wed (Tehran market days), 11:30 UTC = 15:00 Tehran (after market close)
+    - cron: "30 11 * * 0-3,6"
+  workflow_dispatch:
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Run agent
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python sa_invest_pressure_agent.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: charts
+          path: out/*.png
+          if-no-files-found: ignore
