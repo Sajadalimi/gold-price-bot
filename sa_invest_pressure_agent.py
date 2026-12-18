@@ -54,14 +54,12 @@ def synthetic(n=1400, seed=7):
     return pd.DataFrame({"o": o, "h": h, "l": l, "c": c, "v": v}, index=idx)
 
 
-def load_data():
-    if "--demo" in sys.argv:
-        return synthetic()
-    import oxtapus as ox
-    raw = ox.tsetmc.daily_prices(symbols=[SYMBOL], start=START_DATE, progress=False)
+def _norm(txt):
+    return str(txt).replace("ي", "ی").replace("ك", "ک").replace("\u200c", "").strip()
+
+
+def _frame_to_ohlcv(raw):
     d = pd.DataFrame(raw.to_dict(as_series=False))
-    if d.empty:
-        raise RuntimeError("No data returned for symbol")
     d["trading_date"] = pd.to_datetime(d["trading_date"])
     # last traded price is the true 'close' for CLV; fall back to TSETMC closing price
     c = d["last_price"].where(d["last_price"] > 0, d["close_price"])
@@ -75,6 +73,49 @@ def load_data():
     out = out[~out.index.duplicated(keep="last")].sort_index()
     out["o"] = out["o"].fillna(out["c"].shift(1)).fillna(out["c"])
     return out
+
+
+def load_data():
+    if "--demo" in sys.argv:
+        return synthetic()
+    from oxtapus import Client, Settings
+    kw = dict(connect_timeout=20, read_timeout=90, retry_max_attempts=6, retry_base_delay=1.0,
+              retry_max_delay=20, retry_total_delay_budget=150, requests_per_second=1, concurrency=1,
+              progress=False)
+    if os.getenv("PROXY_URL"):                      # optional: route through an Iranian proxy
+        kw["proxy"] = os.getenv("PROXY_URL")
+    with Client(Settings(**kw)) as client:
+        ident = os.getenv("INSTRUMENT_CODE") or SYMBOL   # numeric TSETMC code bypasses symbol search
+        res = client.market.fetch_daily_prices([ident], start=START_DATE)
+        if not res.data.is_empty():
+            return _frame_to_ohlcv(res.data)
+        for f in res.failures:                       # show the real reason in the Actions log
+            print(f"[oxtapus failure] item={f.item} type={f.error_type} retries={f.retry_count} msg={f.message}")
+        # Fallback: symbol may be ambiguous -> try every exact search match, keep the most active one
+        found = client.instruments.search(SYMBOL).data
+        print("[search result]", found.select([c for c in ("symbol", "instrument_name", "tsetmc_instrument_code")
+                                               if c in found.columns]).head(10))
+        cand = found.filter(pl_col_norm(found) == _norm(SYMBOL)) if not found.is_empty() else found
+        if cand.is_empty():
+            cand = found.head(5)
+        best = None
+        for code in cand["tsetmc_instrument_code"].to_list():
+            r = client.market.fetch_daily_prices([str(code)], start=START_DATE)
+            if r.data.is_empty():
+                continue
+            df = _frame_to_ohlcv(r.data)
+            key = (df.index[-1], len(df))
+            if best is None or key > best[0]:
+                best = (key, df, code)
+        if best is None:
+            raise RuntimeError("Could not fetch Ayar data; see [oxtapus failure] lines above")
+        print(f"[using instrument code] {best[2]}")
+        return best[1]
+
+
+def pl_col_norm(frame):
+    import polars as pl
+    return frame["symbol"].map_elements(_norm, return_dtype=pl.String)
 
 
 # ───────────────────────── INDICATOR + CONFIRMATIONS ───────────────────────
