@@ -3,6 +3,11 @@ SA Invest | Regression-Driven Probabilistic Portfolio Optimizer (1-month horizon
 =======================================================================================
 File: portfolio_optimizer_agent.py   (workflow: .github/workflows/portfolio_optimizer.yml)
 
+v2.1: FIXED-INCOME FUNDS (asset 'FI') added as the 5th portfolio asset: risk-free, FI_MONTHLY (default 3%/month,
+env FI_MONTHLY) with a tiny NAV noise (FI_VOL).  Weight 0..100% like every other asset.  Risk-parity style models
+(ERC, HRP, Max-Diversification) are solved on the risky assets only (otherwise a near-zero-vol asset absorbs
+everything); all other models see FI directly.  Black-Litterman gets a high-confidence view FI = FI_MONTHLY.
+
 What changed in v2
 ------------------
  1) NO weight limits: every asset can take 0..100% (long-only, fully invested).
@@ -105,16 +110,19 @@ K_EFF = 6.0                  # shrink: weight of analog mean = n_eff / (n_eff + 
 BRAND = "SA Invest"
 LOGO_PATH = os.getenv("LOGO_PATH", "assets/sainvest_logo.png")
 
-FI_MONTHLY = 0.03            # monthly benchmark / risk-free hurdle (assumption) - NOT a portfolio asset
+FI_MONTHLY = float(os.getenv("FI_MONTHLY", "0.03"))   # fixed-income funds: risk-free monthly return (user assumption)
+FI_VOL = float(os.getenv("FI_VOL", "0.0015"))          # tiny monthly NAV noise (keeps the covariance matrix invertible)
 DATA_START = pd.Timestamp("2021-03-21")   # 1400/01/01 Jalali
 
 MARKET = ["TEPIX", "Gold18", "USD"]          # Iranian-market assets (data from 1400)
 ASSETS = MARKET + ["Oil"]                   # Oil = Brent, analysed only since the start of the 2026 war
 ASSET_EN = {"TEPIX": "TEPIX (Stock Index)", "Gold18": "Gold 18k (gram)", "USD": "USD (Free Market)",
-            "Oil": "Oil (Brent, Toman terms)"}
-COLORS = {"TEPIX": "#38B6FF", "Gold18": "#F5C242", "USD": "#34D399", "Oil": "#F472B6"}
-N = len(ASSETS)
-IDX = {a: i for i, a in enumerate(ASSETS)}
+            "Oil": "Oil (Brent, Toman terms)", "FI": "Fixed-Income Funds"}
+COLORS = {"TEPIX": "#38B6FF", "Gold18": "#F5C242", "USD": "#34D399", "Oil": "#F472B6", "FI": "#A78BFA"}
+ALLOC = ASSETS + ["FI"]                     # allocation universe (risky assets + fixed-income funds)
+N = len(ALLOC)
+NR = len(ASSETS)                            # number of risky assets
+IDX = {a: i for i, a in enumerate(ALLOC)}
 # NO per-asset caps (long-only, fully invested)
 CAPS = np.ones(N)
 
@@ -1317,7 +1325,8 @@ def simulate(px, mu_log, mu_sd, oil):
     lp_o = mu_o[:, None] / H + (Z[idx] @ beta + e_o[idx_o]) * sigma_o_now
     cum_o = lp_o.cumsum(axis=1)
     end_o = cum_o[:, -1] + (cum[:, -1, 2] if OIL_IN_TOMAN else 0.0)
-    out = np.column_stack([spot[:, 0], spot[:, 1], spot[:, 2], np.exp(end_o) - 1])
+    fi = FI_MONTHLY + FI_VOL * rng.standard_normal(N_SIMS)          # fixed-income funds: risk-free carry
+    out = np.column_stack([spot[:, 0], spot[:, 1], spot[:, 2], np.exp(end_o) - 1, fi])
     return out, sigma_now, {}
 
 
@@ -1332,12 +1341,15 @@ W0 = np.full(N, 1.0 / N)
 def project(w):
     w = np.clip(np.asarray(w, float), 0, None)
     s = w.sum()
-    return w / s if s > 1e-12 else W0.copy()
+    return w / s if s > 1e-12 else np.full(len(w), 1.0 / len(w))
 
 
-def _solve(f, jac=None, bounds=BOUNDS, maxiter=300):
-    r = sco.minimize(f, W0, jac=jac, method="SLSQP", bounds=bounds, constraints=CONS, options={"maxiter": maxiter})
-    return project(r.x if r.success else W0)
+def _solve(f, jac=None, bounds=None, maxiter=300, n=None):
+    n = n or N
+    w0 = np.full(n, 1.0 / n)
+    bounds = bounds or [(0.0, 1.0)] * n
+    r = sco.minimize(f, w0, jac=jac, method="SLSQP", bounds=bounds, constraints=CONS, options={"maxiter": maxiter})
+    return project(r.x if r.success else w0)
 
 
 def max_sharpe(mu, cov, rf):
@@ -1361,12 +1373,14 @@ def resampled_msr(sims, rf, n_res=120, sub=600, seed=11):
 
 
 def erc(cov):
+    n = len(cov)
+    w0 = np.full(n, 1.0 / n)
     c = float(np.mean(np.diag(cov)))
 
     def f(w):
-        return 0.5 * w @ cov @ w - (c / N) * np.sum(np.log(np.maximum(w, 1e-9)))
-    r = sco.minimize(f, W0, method="SLSQP", bounds=[(1e-6, 1.0)] * N, constraints=CONS, options={"maxiter": 400})
-    return project(r.x if r.success else W0)
+        return 0.5 * w @ cov @ w - (c / n) * np.sum(np.log(np.maximum(w, 1e-9)))
+    r = sco.minimize(f, w0, method="SLSQP", bounds=[(1e-6, 1.0)] * n, constraints=CONS, options={"maxiter": 400})
+    return project(r.x if r.success else w0)
 
 
 def hrp(cov):
@@ -1392,7 +1406,7 @@ def hrp(cov):
             alpha = 1 - va / (va + vb)
             w[a] *= alpha
             w[b] *= 1 - alpha
-    out = np.zeros(N)
+    out = np.zeros(len(cov))
     out[w.index.values] = w.values
     return project(out / out.sum())
 
@@ -1413,7 +1427,14 @@ def mean_cvar(sims, beta=0.95, lam=0.6, S=3000, seed=5):
 
 def max_div(cov):
     sd = np.sqrt(np.diag(cov))
-    return _solve(lambda w: -(w @ sd) / math.sqrt(max(w @ cov @ w, 1e-14)))
+    return _solve(lambda w: -(w @ sd) / math.sqrt(max(w @ cov @ w, 1e-14)), n=len(cov))
+
+
+def on_risky(fn, cov):
+    """Solve a risk-based model on the risky assets only; fixed-income funds get 0 in that model."""
+    w = np.zeros(N)
+    w[:NR] = fn(cov[:NR, :NR])
+    return w
 
 
 def kelly_half(sims, S=8000, seed=9):
@@ -1474,8 +1495,10 @@ def valuation_tilt(vals, mv, sims, rf):
     sd = sims.std(0) + 1e-9
     raw = np.zeros(N)
     for a in ASSETS:
-        tilt = math.exp(-vals[a]["score"]) * (1.0 + max(mv[a]["mu"], 0.0) / max(mv[a]["sigma_H"], 1e-6))
+        edge = max(mv[a]["mu"] - rf, 0.0)          # only the expected return ABOVE the fixed-income hurdle counts
+        tilt = math.exp(-vals[a]["score"]) * (1.0 + edge / max(mv[a]["sigma_H"], 1e-6))
         raw[IDX[a]] = tilt / sd[IDX[a]]
+    raw[IDX["FI"]] = 1.0 / float(np.median(sd[:NR]))   # neutral anchor for the risk-free asset
     return project(raw)
 
 
@@ -1488,7 +1511,7 @@ def black_litterman(sims, view_mu, conf, rel, w_prior, rf, tau=0.05, sr_prior=0.
     pi = rf + delta * cov @ w_prior
     P = np.eye(N)
     Q = np.array(view_mu, float)
-    c = np.array([conf[a] for a in ASSETS], float)
+    c = np.array([conf[a] for a in ALLOC], float)
     rows, qs, cs = [P], [Q], [c]
     for a in ("TEPIX", "Gold18"):
         row = np.zeros((1, N))
@@ -1580,7 +1603,7 @@ def chart_portfolio(w, fs, mu_assets, liq, path):
     ax = fig.add_axes([0.03, 0.34, 0.45, 0.54])
     ax.set_facecolor(BG)
     ax.grid(False)
-    keep = [(a, x) for a, x in sorted(zip(ASSETS, w), key=lambda t: -t[1]) if x > 0.005]
+    keep = [(a, x) for a, x in sorted(zip(ALLOC, w), key=lambda t: -t[1]) if x > 0.005]
     ax.pie([x for _, x in keep], colors=[COLORS[a] for a, _ in keep], startangle=90, counterclock=False,
            wedgeprops=dict(width=0.40, edgecolor=BG, linewidth=2.5),
            labels=[f"{x * 100:.0f}%" if x >= 0.04 else "" for _, x in keep], labeldistance=1.08,
@@ -1593,11 +1616,11 @@ def chart_portfolio(w, fs, mu_assets, liq, path):
     axc.axis("off")
     cw, ch, gx, gy = 0.46, 0.46, 0.03, 0.08
     card(axc, 0.015, ch + gy, cw, ch, "EXPECTED RETURN (1M)", pct(fs["mean"]), GREEN if fs["mean"] >= 0 else RED,
-         sub=f"benchmark {pct(FI_MONTHLY, 0)}/month")
+         sub=f"FI funds {pct(FI_MONTHLY, 0)}/month")
     card(axc, cw + gx, ch + gy, cw, ch, "MEDIAN OUTCOME (1M)", pct(fs["q50"]), ACCENT, sub="50th percentile")
     card(axc, 0.015, 0.0, cw, ch, "LIKELY RANGE (P10 / P90)", f"{fs['q10'] * 100:+.0f}% / {fs['q90'] * 100:+.0f}%", FG,
          sub=f"VaR95 {pct(-fs['var95'], 0)}")
-    card(axc, cw + gx, 0.0, cw, ch, "PROB. BEATING BENCHMARK", f"{fs['p_beat_fi'] * 100:.0f}%", GOLD,
+    card(axc, cw + gx, 0.0, cw, ch, "PROB. BEATING FI FUNDS", f"{fs['p_beat_fi'] * 100:.0f}%", GOLD,
          sub=f"prob. of loss {fs['p_loss'] * 100:.0f}%")
 
     axt = fig.add_axes([0.03, 0.10, 0.94, 0.22])
@@ -1626,7 +1649,7 @@ def chart_portfolio(w, fs, mu_assets, liq, path):
             if r == len(rows):
                 cell.set_facecolor(PANEL)
                 cell.set_text_props(color=GREEN if fs["mean"] >= 0 else RED, fontweight="bold")
-    fig.text(0.5, 0.012, "Model-based statistical output, not investment advice. The monthly benchmark return is an input assumption. Oil = Brent (USD) x USD/Toman.",
+    fig.text(0.5, 0.012, "Model-based statistical output, not investment advice. Fixed-income funds return (monthly) is an input assumption. Oil = Brent (USD) x USD/Toman.",
              ha="center", fontsize=8, color=MUTED)
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -1788,7 +1811,7 @@ def chart_frontier(mu, cov, methods, front, path):
     if len(front):
         ax.plot(front[:, 0] * 100, front[:, 1] * 100, color=GOLD, lw=2.6, label="Efficient frontier")
     sd = np.sqrt(np.diag(cov))
-    for i, a in enumerate(ASSETS):
+    for i, a in enumerate(ALLOC):
         ax.scatter(sd[i] * 100, mu[i] * 100, s=130, color=COLORS[a], edgecolor="white", zorder=5)
         ax.annotate(a, (sd[i] * 100, mu[i] * 100), xytext=(6, 6), textcoords="offset points", fontsize=9)
     mk = {"resampled_msr": "^", "black_litterman": "o", "mean_cvar": "s", "kelly_half": "h", "erc": "D",
@@ -1805,7 +1828,7 @@ def chart_frontier(mu, cov, methods, front, path):
     ax = fig.add_subplot(gs[0, 1])
     order = list(ENSEMBLE.keys()) + ["final"]
     bottom = np.zeros(len(order))
-    for i, a in enumerate(ASSETS):
+    for i, a in enumerate(ALLOC):
         vals = np.array([methods[m][i] for m in order]) * 100
         ax.bar([METHOD_LABEL[m] for m in order], vals, bottom=bottom, color=COLORS[a], label=a, edgecolor=BG)
         bottom += vals
@@ -2019,8 +2042,9 @@ def main():
     mu = sims.mean(0)
     cov = np.cov(sims.T) + 1e-9 * np.eye(N)
 
-    w_erc = erc(cov)
+    w_erc = on_risky(erc, cov)
     conf = {a: float(np.clip(0.15 + 0.65 * mv[a]["agree"], 0.2, 0.8)) for a in ASSETS}
+    conf["FI"] = 0.95
     w_bl, mu_bl, pi_prior = black_litterman(sims, mu, conf, rel, w_erc, FI_MONTHLY)
 
     methods = {
@@ -2033,8 +2057,8 @@ def main():
         "mv_skew": mv_skew(sims, FI_MONTHLY),
         "val_tilt": valuation_tilt(vals, mv, sims, FI_MONTHLY),
         "erc": w_erc,
-        "hrp": hrp(cov),
-        "max_div": max_div(cov),
+        "hrp": on_risky(hrp, cov),
+        "max_div": on_risky(max_div, cov),
         "min_var": min_var(cov),
     }
     final = project(sum(ENSEMBLE[m] * methods[m] for m in ENSEMBLE))
@@ -2049,7 +2073,7 @@ def main():
     chart_models(mv, cal, rel, vals, "pf_models.png")
     chart_frontier(mu, cov, methods, front, "pf_frontier.png")
 
-    for a, x in sorted(zip(ASSETS, final), key=lambda t: -t[1]):
+    for a, x in sorted(zip(ALLOC, final), key=lambda t: -t[1]):
         print(f"  {a:12s} {x * 100:5.1f}%   exp 1M {mu[IDX[a]] * 100:+.1f}%")
     print(f"Portfolio expected 1M return {fs['mean'] * 100:+.1f}% | median {fs['q50'] * 100:+.1f}% | "
           f"VaR95 {fs['var95'] * 100:.1f}% | P(beat benchmark) {fs['p_beat_fi'] * 100:.0f}%")
