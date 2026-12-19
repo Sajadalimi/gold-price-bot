@@ -1,24 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-SA Invest | TEPIX in USD  -  Log-Linear Trend & +-1/+-2 sigma Bands (quarterly)
-==============================================================================
+SA Invest | TEPIX in USD (Daily)  -  Log-Linear Trend & +-1/+-2 sigma Bands
+==========================================================================
 File     : tepix_usd_trend_agent.py   (repo root)
 Workflow : .github/workflows/tepix_usd_trend_agent.yml  (weekly cron)
 
-Idea     : ratio = TEPIX / USD(Toman)   -> relative advantage of Iranian equities vs the dollar.
-           Quarterly (Jalali) last-close series, ln(ratio) = a + b*t, residual sigma,
+Idea     : ratio = TEPIX / USD(Toman), DAILY series from 1400/01/01 (2021-03-21).
+           ln(ratio) = a + b*t (t = calendar days), residual sigma,
            bands = trend * exp(k*sigma), k = -2,-1,+1,+2, Z-score and SD targets.
 
-Data     : TEPIX  -> TSETMC (GetIndexB2History) + local cache
-           USD    -> TGJU price_dollar_rl (Rial -> Toman), + local cache
-           Optional seed (older years / quarterly history you already have):
-           data/tepix_usd_seed.csv   columns: quarter,ratio   e.g. 1372Q1,2.5
-           (seed rows are used only for quarters that the live data does not cover)
-
-Output   : ONE image -> Telegram. No caption, no extra text.  SA Invest logo + name on the image.
-ENV      : BOT_TOKEN, CHAT_ID   (same secrets as the other agents)
-Logo     : assets/logo.png  (text mark if missing)
+Data     : TEPIX -> TSETMC / TGJU / algotik (merged)   USD -> TGJU / algotik (merged), local cache in data/
+Output   : ONE image -> Telegram. No caption. SA Invest logo + name on the image.
+ENV      : BOT_TOKEN, CHAT_ID   |  Logo: assets/logo.png (text mark if missing)
 """
 import os
 import re
@@ -165,23 +159,33 @@ def _tsetmc_close():
     return s[s > 0]
 
 
-def _first_good(label, sources):
-    """Try sources in order; return the one with the newest last date (min rows enforced)."""
+def _first_good(label, sources, norm=lambda x: x):
+    """Query every source, normalise units, and merge: newest source wins on overlaps,
+    older sources fill earlier dates (longest possible history)."""
     cands, errs = [], []
     for name, fn in sources:
         try:
-            s = fn()
-            if len(s) < MIN_ROWS:
-                raise ValueError(f"only {len(s)} rows")
-            cands.append((s.index[-1], len(s), name, s))
-            print(f"[{label}] {name}: last={s.index[-1]:%Y-%m-%d} rows={len(s)}")
+            x = norm(fn())
+            if len(x) < MIN_ROWS:
+                raise ValueError(f"only {len(x)} rows")
+            cands.append((x.index[-1], len(x), name, x))
+            print(f"[{label}] {name}: {x.index[0]:%Y-%m-%d} -> {x.index[-1]:%Y-%m-%d} rows={len(x)}")
         except Exception as e:  # noqa: BLE001
             errs.append(f"{name}: {type(e).__name__}: {str(e)[:100]}")
             print(f"[{label}] {name} failed: {errs[-1]}")
     if not cands:
         return None, errs
     cands.sort(key=lambda t: (t[0], t[1]), reverse=True)
-    return cands[0][3], errs
+    out = cands[0][3]
+    for c in cands[1:]:
+        out = out.combine_first(c[3])
+    out = out.sort_index()
+    print(f"[{label}] merged: {out.index[0]:%Y-%m-%d} -> {out.index[-1]:%Y-%m-%d} rows={len(out)}")
+    return out, errs
+
+
+def _to_toman(x):
+    return x / 10.0 if float(x.iloc[-1]) > 1_000_000 else x               # Rial -> Toman
 
 
 def fetch_tepix():
@@ -204,51 +208,47 @@ def fetch_usd_toman():
     cache = _cache_read("usd_daily.csv")
     sources = [(f"tgju:{TGJU_USD_SLUG}", lambda: _tgju_close(TGJU_USD_SLUG)),
                ("algotik", lambda: _algotik_close("dollar"))]
-    live, errs = _first_good("USD", sources)
+    live, errs = _first_good("USD", sources, norm=_to_toman)
     if live is None:
         if cache is None:
             raise RuntimeError("USD: all sources failed\n" + "\n".join(errs))
         print("[USD] live failed -> cache only")
         return cache
-    live = live / 10.0 if float(live.iloc[-1]) > 1_000_000 else live      # Rial -> Toman
     s = _merge(cache, live)
     _cache_write("usd_daily.csv", s)
     return s
 
 
-def quarterly_ratio():
+START_DATE = pd.Timestamp("2021-03-21")          # 1400/01/01
+
+
+def jstr(ts):
+    jy, jm, jd = g2j(ts.year, ts.month, ts.day)
+    return f"{jy}/{jm:02d}/{jd:02d}"
+
+
+def daily_ratio():
     tepix, usd = fetch_tepix(), fetch_usd_toman()
     d = pd.concat([tepix.rename("t"), usd.rename("u")], axis=1).dropna()
-    d["ratio"] = d["t"] / d["u"]
-    keys = [jquarter(ts) for ts in d.index]
-    d["k"] = [qlabel(*k) for k in keys]
-    d["ord"] = [y * 4 + q for y, q in keys]
-    q = d.groupby("k").agg(ratio=("ratio", "last"), ord=("ord", "first"))
-    live_last = d.index[-1]
-
-    if SEED_FILE.exists():                       # older quarters not covered by live data
-        try:
-            sd = pd.read_csv(SEED_FILE)
-            sd["ord"] = sd["quarter"].str[:4].astype(int) * 4 + sd["quarter"].str[-1].astype(int)
-            sd = sd[~sd["quarter"].isin(q.index)].set_index("quarter")[["ratio", "ord"]]
-            q = pd.concat([sd, q])
-        except Exception as e:  # noqa: BLE001
-            print(f"seed ignored: {e}")
-    q = q.sort_values("ord")
-    q = q[q["ratio"] > 0]
-    return q, live_last
+    d = d[d.index >= START_DATE]
+    ratio = (d["t"] / d["u"]).rename("ratio")
+    ratio = ratio[ratio > 0]
+    print(f"[ratio] {jstr(ratio.index[0])} -> {jstr(ratio.index[-1])}  days={len(ratio)}")
+    return ratio
 
 
 # ============================== MODEL =======================================
-def model(q):
-    t = np.arange(len(q), dtype=float)
-    y = np.log(q["ratio"].values)
+def model(r):
+    dates = r.index
+    t = np.asarray((dates - dates[0]).days, dtype=float)
+    y = np.log(r.values)
     b, a = np.polyfit(t, y, 1)
     fit = a + b * t
     res = y - fit
     sigma = float(res.std(ddof=2))
     r2 = float(1 - (res ** 2).sum() / ((y - y.mean()) ** 2).sum())
     trend = np.exp(fit)
+    q = r.to_frame("ratio")
     cur, tr_now = float(q["ratio"].iloc[-1]), float(trend[-1])
     z = float(np.log(cur / tr_now) / sigma)
     if z <= -2:
@@ -262,8 +262,8 @@ def model(q):
     else:
         status = "Extreme"
     return dict(t=t, y=q["ratio"].values, trend=trend, sigma=sigma, r2=r2,
-                cagr=float(np.exp(b * 4) - 1), cur=cur, tr_now=tr_now, z=z, status=status,
-                n=len(q), first=q.index[0], last=q.index[-1])
+                cagr=float(np.exp(b * 365.25) - 1), cur=cur, tr_now=tr_now, z=z, status=status,
+                n=len(q), first=jstr(dates[0]), last=jstr(dates[-1]), dates=dates)
 
 
 # ============================== CHART =======================================
@@ -304,24 +304,29 @@ def build_chart(M, path=OUT_PNG):
     ax.plot(t, tr * np.exp(-s), color=C1D, lw=1.1, ls=":")
     ax.plot(t, tr * np.exp(-2 * s), color=C2D, lw=1.1, ls="--")
     ax.plot(t, tr, color=TREND, lw=2.2)
-    ax.plot(t, M["y"], color=GOLD, lw=2.0)
+    ax.plot(t, M["y"], color=GOLD, lw=1.6)
 
     ax.set_yscale("log")
     ax.yaxis.set_major_locator(LogLocator(base=10))
     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"$10^{{{int(round(np.log10(v)))}}}$"))
     ax.yaxis.set_minor_formatter(NullFormatter())
     ax.grid(True, which="both", color=GRID, lw=0.7)
-    ax.set_xlim(-2, M["n"] + 0.5)
+    ax.set_xlim(-8, float(t[-1]) + 20)
     ax.set_ylim(float((tr * np.exp(-2 * s)).min()) * 0.45, float((tr * np.exp(2 * s)).max()) * 1.15)
-    ticks = [i for i in range(0, M["n"], 8)]
+    ticks, labs, prev = [], [], None
+    for i, ts in enumerate(M["dates"]):
+        jy, jm, _ = g2j(ts.year, ts.month, ts.day)
+        if (jy, jm) != prev and jm in (1, 4, 7, 10):
+            ticks.append(t[i]); labs.append(f"{jy}/{jm:02d}")
+        prev = (jy, jm)
     ax.set_xticks(ticks)
-    ax.set_xticklabels([M["labels"][i] for i in ticks], rotation=40, ha="right", fontsize=8.5, color=INK)
-    ax.set_xlabel("Persian Year & Quarter", color=INK, fontweight="bold", fontsize=10)
+    ax.set_xticklabels(labs, rotation=40, ha="right", fontsize=8.5, color=INK)
+    ax.set_xlabel("Persian Date (Year/Month)", color=INK, fontweight="bold", fontsize=10)
     ax.set_ylabel("TEPIX in USD (Index / USD Toman)", color=INK, fontweight="bold", fontsize=10)
     for sp in ax.spines.values():
         sp.set_color(INK); sp.set_linewidth(0.8)
 
-    fig.text(0.065, 0.945, f"TEPIX in USD: Log-Linear Trend & ±1σ/±2σ Bands (Up to {M['last']})",
+    fig.text(0.065, 0.945, f"TEPIX in USD (Daily): Log-Linear Trend & ±1σ/±2σ Bands  |  {M['first']} to {M['last']}",
              fontsize=14.5, fontweight="bold", color=INK, ha="left", va="center")
 
     st = [("TEPIX USD STATISTICS", None),
@@ -331,8 +336,8 @@ def build_chart(M, path=OUT_PNG):
           ("R-Squared:", f"{M['r2']:.4f}"),
           ("Annual CAGR:", f"{M['cagr'] * 100:.2f}%"),
           ("Residual Std (σ):", f"{s:.4f}"),
-          ("Data Points:", f"{M['n']} Quarters"),
-          ("Span:", f"{M['first']} to {M['last']}"),
+          ("Data Points:", f"{M['n']} Days"),
+          ("Span:", f"{M['first']} - {M['last']}"),
           None,
           ("VALUATION / Z-SCORE", None),
           ("Z-Score:", f"{M['z']:+.2f}"),
@@ -343,21 +348,30 @@ def build_chart(M, path=OUT_PNG):
           ("+1σ:", f"{M['tr_now'] * np.exp(s):.2f}"),
           ("-1σ:", f"{M['tr_now'] * np.exp(-s):.2f}"),
           ("-2σ Deep Value:", f"{M['tr_now'] * np.exp(-2 * s):.2f}")]
-    bx0, by0, bw, bh = 0.012, 0.015, 0.235, 0.50
-    box = FancyBboxPatch((bx0, by0), bw, bh, boxstyle="round,pad=0.008,rounding_size=0.015",
-                         fc=BOX_BG, ec=BOX_EC, lw=1.3, transform=ax.transAxes, zorder=8)
-    ax.add_patch(box)
-    # place box top-left: shift upward
-    box.set_y(1 - bh - 0.02)
-    y = 1 - 0.02 - 0.03
+    bw, bh = 0.27, 0.50
+    ymin, ymax = ax.get_ylim()
+    xmin, xmax = ax.get_xlim()
+    fx = (t - xmin) / (xmax - xmin)
+    fy = (np.log(M["y"]) - np.log(ymin)) / (np.log(ymax) - np.log(ymin))
+    best = None
+    for name, x0, y0 in (("UL", 0.012, 1 - bh - 0.02), ("LL", 0.012, 0.02),
+                         ("UR", 1 - bw - 0.012, 1 - bh - 0.02), ("LR", 1 - bw - 0.012, 0.02)):
+        hit = int(((fx > x0 - 0.01) & (fx < x0 + bw + 0.01) & (fy > y0 - 0.02) & (fy < y0 + bh + 0.02)).sum())
+        if best is None or hit < best[0]:
+            best = (hit, x0, y0)
+    _, bx0, by0 = best
+    ax.add_patch(FancyBboxPatch((bx0, by0), bw, bh, boxstyle="round,pad=0.008,rounding_size=0.015",
+                                fc=BOX_BG, ec=BOX_EC, lw=1.3, transform=ax.transAxes, zorder=8))
+    tx0 = bx0 + 0.013
+    y = by0 + bh - 0.03
     step = bh / (len(st) + 0.6)
     for item in st:
         if item is None:
-            ax.plot([0.025, bx0 + bw - 0.012], [y + step * 0.5] * 2, transform=ax.transAxes, color="#8a7a55",
+            ax.plot([tx0, bx0 + bw - 0.012], [y + step * 0.5] * 2, transform=ax.transAxes, color="#8a7a55",
                     lw=0.6, zorder=9)
         else:
             k, v = item
-            ax.text(0.025, y, k, transform=ax.transAxes, fontsize=7.0, family="monospace",
+            ax.text(tx0, y, k, transform=ax.transAxes, fontsize=7.0, family="monospace",
                     fontweight="bold", color=INK, va="center", zorder=9)
             if v is not None:
                 ax.text(bx0 + bw - 0.015, y, v, transform=ax.transAxes, fontsize=7.0, family="monospace",
@@ -382,10 +396,7 @@ def tg_photo(path):
 def main():
     if not BOT_TOKEN or not CHAT_ID:
         raise RuntimeError("BOT_TOKEN / CHAT_ID are not set")
-    q, _ = quarterly_ratio()
-    M = model(q)
-    M["labels"] = list(q.index)
-    M["first"], M["last"] = q.index[0], q.index[-1]
+    M = model(daily_ratio())
     print(f"n={M['n']} R2={M['r2']:.4f} sigma={M['sigma']:.4f} z={M['z']:+.2f} {M['status']}")
     tg_photo(build_chart(M))
     print("Sent.")
