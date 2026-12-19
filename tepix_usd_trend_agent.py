@@ -21,6 +21,7 @@ ENV      : BOT_TOKEN, CHAT_ID   (same secrets as the other agents)
 Logo     : assets/logo.png  (text mark if missing)
 """
 import os
+import re
 import sys
 import time
 import warnings
@@ -111,77 +112,108 @@ def _merge(cache, live):
     return s[~s.index.duplicated(keep="last")].sort_index()
 
 
+TEPIX_SLUGS = [x for x in [os.environ.get("TGJU_TEPIX_SLUG", "").strip()] if x] or \
+    ["tse_index", "tepix", "tedpix", "bourse", "tse"]
+MIN_ROWS = 500
+
+
+def _tgju_close(slug):
+    """Daily close series from the TGJU table API (values as TGJU gives them)."""
+    url = f"https://api.tgju.org/v1/market/indicator/summary-table-data/{slug}"
+    hdr = {"User-Agent": UA, "Accept": "application/json", "Referer": "https://www.tgju.org/"}
+    rows, start = [], 0
+    while True:
+        r = requests.get(url, params={"lang": "fa", "order_dir": "asc", "start": start, "length": 2000,
+                                      "convert_to_ad": 1, "_": int(time.time() * 1000)},
+                         headers=hdr, timeout=25)
+        r.raise_for_status()
+        js = r.json()
+        data = js.get("data") or []
+        rows += data
+        start += len(data)
+        if not data or start >= int(js.get("recordsFiltered") or js.get("recordsTotal") or 0):
+            break
+    rec = {}
+    for row in rows:
+        cells = [re.sub(r"<[^>]+>", "", str(c)).replace(",", "").replace("٬", "").strip() for c in row]
+        d = next((c for c in cells if len(c) == 10 and c[:2] in ("19", "20") and c[4] == "/"), None)
+        if d is None or len(cells) < 4:
+            continue
+        try:
+            rec[pd.Timestamp(d.replace("/", "-"))] = float(cells[3])      # close
+        except ValueError:
+            pass
+    s = pd.Series(rec, dtype=float).sort_index()
+    return s[s > 0]
+
+
+def _algotik_close(name):
+    import algotik_tse as att
+    df = att.get_currency(name=name, limit=6000, date_format="gregorian", ascending=True, progress=False).copy()
+    idx = pd.DatetimeIndex(pd.to_datetime(df.index)).normalize()
+    s = pd.Series(pd.to_numeric(df["Close"], errors="coerce").values, index=idx).dropna()
+    return s[s > 0]
+
+
+def _tsetmc_close():
+    url = f"https://cdn.tsetmc.com/api/Index/GetIndexB2History/{TSETMC_INDEX_CODE}"
+    r = requests.get(url, headers={"User-Agent": UA, "Accept": "application/json"}, timeout=(10, 30))
+    r.raise_for_status()
+    raw = pd.DataFrame(r.json()["indexB2"])
+    s = pd.Series(pd.to_numeric(raw["xNivInuClMresIbs"], errors="coerce").values,
+                  index=pd.to_datetime(raw["dEven"].astype(str), format="%Y%m%d")).dropna()
+    return s[s > 0]
+
+
+def _first_good(label, sources):
+    """Try sources in order; return the one with the newest last date (min rows enforced)."""
+    cands, errs = [], []
+    for name, fn in sources:
+        try:
+            s = fn()
+            if len(s) < MIN_ROWS:
+                raise ValueError(f"only {len(s)} rows")
+            cands.append((s.index[-1], len(s), name, s))
+            print(f"[{label}] {name}: last={s.index[-1]:%Y-%m-%d} rows={len(s)}")
+        except Exception as e:  # noqa: BLE001
+            errs.append(f"{name}: {type(e).__name__}: {str(e)[:100]}")
+            print(f"[{label}] {name} failed: {errs[-1]}")
+    if not cands:
+        return None, errs
+    cands.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return cands[0][3], errs
+
+
 def fetch_tepix():
     cache = _cache_read("tepix_daily.csv")
-    url = f"https://cdn.tsetmc.com/api/Index/GetIndexB2History/{TSETMC_INDEX_CODE}"
-    err = None
-    for i in range(3):
-        try:
-            r = requests.get(url, headers={"User-Agent": UA, "Accept": "application/json"}, timeout=40)
-            r.raise_for_status()
-            raw = pd.DataFrame(r.json()["indexB2"])
-            s = pd.Series(pd.to_numeric(raw["xNivInuClMresIbs"], errors="coerce").values,
-                          index=pd.to_datetime(raw["dEven"].astype(str), format="%Y%m%d"))
-            s = s[s > 0].dropna()
-            if len(s) < 500:
-                raise ValueError(f"too few rows: {len(s)}")
-            s = _merge(cache, s)
-            _cache_write("tepix_daily.csv", s)
-            return s
-        except Exception as e:  # noqa: BLE001
-            err = e
-            time.sleep(3 * (i + 1))
-    if cache is None:
-        raise RuntimeError(f"TEPIX fetch failed: {err}")
-    print(f"TEPIX live failed, using cache ({err})")
-    return cache
+    sources = [("tsetmc", _tsetmc_close)]
+    sources += [(f"tgju:{sl}", (lambda sl=sl: _tgju_close(sl))) for sl in TEPIX_SLUGS]
+    sources += [("algotik", lambda: _algotik_close("tepix"))]
+    live, errs = _first_good("TEPIX", sources)
+    if live is None:
+        if cache is None:
+            raise RuntimeError("TEPIX: all sources failed\n" + "\n".join(errs))
+        print("[TEPIX] live failed -> cache only")
+        return cache
+    s = _merge(cache, live)
+    _cache_write("tepix_daily.csv", s)
+    return s
 
 
 def fetch_usd_toman():
     cache = _cache_read("usd_daily.csv")
-    url = f"https://api.tgju.org/v1/market/indicator/summary-table-data/{TGJU_USD_SLUG}"
-    hdr = {"User-Agent": UA, "Accept": "application/json", "Referer": "https://www.tgju.org/"}
-    err = None
-    for i in range(3):
-        try:
-            rows, start = [], 0
-            while True:
-                r = requests.get(url, params={"lang": "fa", "order_dir": "asc", "start": start, "length": 2000,
-                                              "convert_to_ad": 1, "_": int(time.time() * 1000)},
-                                 headers=hdr, timeout=40)
-                r.raise_for_status()
-                js = r.json()
-                data = js.get("data") or []
-                rows += data
-                start += len(data)
-                if not data or start >= int(js.get("recordsFiltered") or js.get("recordsTotal") or 0):
-                    break
-            rec = {}
-            for row in rows:
-                cells = [str(c).replace(",", "").replace("٬", "").strip() for c in row]
-                cells = [pd.Series(c).str.replace(r"<[^>]+>", "", regex=True).iloc[0] for c in cells]
-                d = next((c for c in cells if len(c) == 10 and c[:2] in ("19", "20") and c[4] == "/"), None)
-                if d is None:
-                    continue
-                try:
-                    rec[pd.Timestamp(d.replace("/", "-"))] = float(cells[3])   # close
-                except ValueError:
-                    pass
-            s = pd.Series(rec).sort_index()
-            s = s[s > 0]
-            if len(s) < 500:
-                raise ValueError(f"too few rows: {len(s)}")
-            s = s / 10.0 if float(s.iloc[-1]) > 1_000_000 else s            # Rial -> Toman
-            s = _merge(cache, s)
-            _cache_write("usd_daily.csv", s)
-            return s
-        except Exception as e:  # noqa: BLE001
-            err = e
-            time.sleep(3 * (i + 1))
-    if cache is None:
-        raise RuntimeError(f"USD fetch failed: {err}")
-    print(f"USD live failed, using cache ({err})")
-    return cache
+    sources = [(f"tgju:{TGJU_USD_SLUG}", lambda: _tgju_close(TGJU_USD_SLUG)),
+               ("algotik", lambda: _algotik_close("dollar"))]
+    live, errs = _first_good("USD", sources)
+    if live is None:
+        if cache is None:
+            raise RuntimeError("USD: all sources failed\n" + "\n".join(errs))
+        print("[USD] live failed -> cache only")
+        return cache
+    live = live / 10.0 if float(live.iloc[-1]) > 1_000_000 else live      # Rial -> Toman
+    s = _merge(cache, live)
+    _cache_write("usd_daily.csv", s)
+    return s
 
 
 def quarterly_ratio():
