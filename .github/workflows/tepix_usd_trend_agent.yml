@@ -1,0 +1,43 @@
+name: TEPIX USD Trend Agent
+
+on:
+  schedule:
+    # Every Saturday 06:30 UTC (10:00 Tehran)
+    - cron: "30 6 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tepix-usd-trend
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install numpy pandas requests matplotlib
+
+      - name: Run agent
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          TGJU_USD_SLUG: ${{ vars.TGJU_USD_SLUG }}
+        run: python tepix_usd_trend_agent.py
+
+      - name: Commit data cache
+        run: |
+          git config user.name "sainvest-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add data/tepix_daily.csv data/usd_daily.csv || true
+          git diff --cached --quiet || (git commit -m "update TEPIX/USD cache" && git push)
