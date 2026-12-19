@@ -1,0 +1,17 @@
+name: SA Invest Pressure Daily
+on:
+  schedule:
+    - cron: "30 5 * * *"      # 09:00 Tehran, after the previous Brent / TGJU daily bars are closed
+  workflow_dispatch: {}
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install -r requirements_pressure.txt
+      - run: python sa_invest_pressure_daily_agent.py
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
