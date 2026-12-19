@@ -26,7 +26,7 @@ jobs:
           cache: pip
 
       - name: Install dependencies
-        run: pip install numpy pandas requests matplotlib
+        run: pip install numpy pandas requests matplotlib algotik_tse
 
       - name: Run agent
         env:
