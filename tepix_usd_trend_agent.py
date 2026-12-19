@@ -11,7 +11,7 @@ Idea     : ratio = TEPIX / USD(Toman), DAILY series from 1400/01/01 (2021-03-21)
            bands = trend * exp(k*sigma), k = -2,-1,+1,+2, Z-score and SD targets.
 
 Data     : TEPIX -> TSETMC / TGJU / algotik (merged)   USD -> TGJU / algotik (merged), local cache in data/
-Output   : ONE image -> Telegram. No caption. SA Invest logo + name on the image.
+Output   : ONE image -> Telegram + a short 2-3 line Persian caption. SA Invest logo + name on the image.
 ENV      : BOT_TOKEN, CHAT_ID   |  Logo: assets/logo.png (text mark if missing)
 """
 import os
@@ -297,13 +297,14 @@ def build_chart(M, path=OUT_PNG):
     ax = fig.add_axes([0.065, 0.12, 0.915, 0.74], facecolor=PANEL)
     t, s = M["t"], M["sigma"]
     tr = M["trend"]
-    ax.fill_between(t, tr * np.exp(-s), tr * np.exp(s), color="#d9c9a0", alpha=0.28, lw=0)
-    ax.fill_between(t, tr * np.exp(-2 * s), tr * np.exp(2 * s), color="#e9e0c8", alpha=0.18, lw=0)
-    ax.plot(t, tr * np.exp(2 * s), color=C2U, lw=1.1, ls="--")
-    ax.plot(t, tr * np.exp(s), color=C1U, lw=1.1, ls=":")
-    ax.plot(t, tr * np.exp(-s), color=C1D, lw=1.1, ls=":")
-    ax.plot(t, tr * np.exp(-2 * s), color=C2D, lw=1.1, ls="--")
-    ax.plot(t, tr, color=TREND, lw=2.2)
+    ax.fill_between(t, tr * np.exp(s), tr * np.exp(2 * s), color=C2U, alpha=0.10, lw=0)
+    ax.fill_between(t, tr * np.exp(-2 * s), tr * np.exp(-s), color=C2D, alpha=0.10, lw=0)
+    ax.fill_between(t, tr * np.exp(-s), tr * np.exp(s), color="#d9c9a0", alpha=0.35, lw=0)
+    ax.plot(t, tr * np.exp(2 * s), color=C2U, lw=1.4, ls="--", label="+2σ")
+    ax.plot(t, tr * np.exp(s), color=C1U, lw=1.2, ls=":", label="+1σ")
+    ax.plot(t, tr * np.exp(-s), color=C1D, lw=1.2, ls=":", label="-1σ")
+    ax.plot(t, tr * np.exp(-2 * s), color=C2D, lw=1.4, ls="--", label="-2σ")
+    ax.plot(t, tr, color=TREND, lw=2.2, label="Trend")
     ax.plot(t, M["y"], color=GOLD, lw=1.6)
 
     ax.set_yscale("log")
@@ -384,10 +385,24 @@ def build_chart(M, path=OUT_PNG):
 
 
 # ============================== TELEGRAM (image only) =======================
-def tg_photo(path):
+STATUS_FA = {"Deep Value": "بسیار ارزان (زیر ۲- انحراف معیار)",
+             "Undervalued": "ارزان‌تر از روند بلندمدت",
+             "Fair Value": "نزدیک به روند بلندمدت",
+             "Overvalued": "گران‌تر از روند بلندمدت",
+             "Extreme": "بسیار گران (بالای ۲+ انحراف معیار)"}
+
+
+def caption(M):
+    return (f"📊 <b>شاخص کل به دلار (روزانه)</b> | Z-Score: <b>{M['z']:+.2f}</b>\n"
+            f"{STATUS_FA[M['status']]}\n"
+            f"روند لگاریتمی از ۱۴۰۰ با باندهای ±۱ و ±۲ انحراف معیار")
+
+
+def tg_photo(path, cap=""):
     with open(path, "rb") as f:
         r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-                          data={"chat_id": CHAT_ID}, files={"photo": f}, timeout=60)
+                          data={"chat_id": CHAT_ID, "caption": cap[:1024], "parse_mode": "HTML"},
+                          files={"photo": f}, timeout=60)
     if r.status_code != 200:
         print("Telegram error:", r.text)
     r.raise_for_status()
@@ -398,7 +413,7 @@ def main():
         raise RuntimeError("BOT_TOKEN / CHAT_ID are not set")
     M = model(daily_ratio())
     print(f"n={M['n']} R2={M['r2']:.4f} sigma={M['sigma']:.4f} z={M['z']:+.2f} {M['status']}")
-    tg_photo(build_chart(M))
+    tg_photo(build_chart(M), caption(M))
     print("Sent.")
 
 
