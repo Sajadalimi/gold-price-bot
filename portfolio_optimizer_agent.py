@@ -3,6 +3,7 @@ SA Invest | Regression-Driven Probabilistic Portfolio Optimizer (1-month horizon
 =======================================================================================
 File: portfolio_optimizer_agent.py   (workflow: .github/workflows/portfolio_optimizer.yml)
 
+v2.4: per-asset risk-contribution cap REMOVED (risk share is only displayed; risk_cap() kept but unused).
 v2.3: calendar-based back-test (30-day rebalances, FI accrues per calendar day, data gaps handled), back-test windows
       BT_WINDOWS (6 and 12 months), forecast diagnostics image (IC / hit-rate / bias per model & asset), per-asset
       forecast scale k (shrinks models that did not forecast an asset well), risk-contribution cap RC_CAP (default 45%).
@@ -127,6 +128,7 @@ BT_BAND = float(os.getenv("BT_BAND", "0.05"))       # no-trade band: skip rebala
 BT_SIMS = int(os.getenv("BT_SIMS", "3000"))         # scenario paths per back-test rebalance
 BT_WINDOWS = [BT_MONTHS] + [k for k in sorted({int(x) for x in os.getenv("BT_WINDOWS", "6,12").split(",") if x.strip()}) if k != BT_MONTHS]
 RC_CAP = float(os.getenv("RC_CAP", "0.45"))          # max share of portfolio RISK any single risky asset may carry
+DATA_ASOF = {"d": None}                              # last market-data date, stamped on every image
 OIL_CACHE = {}                                      # full (pre-war included) oil frame, used only by the back-test
 XAU_WEIGHT = 0.20                                   # weight of the global-gold view in Gold18 consensus
 PRING_WEIGHT = 0.40                                 # weight of the Pring-stage view in gold / oil consensus
@@ -1891,6 +1893,11 @@ def brand_header(fig, title, y0=0.935):
                  fontweight="bold", zorder=6)
     fig.text(x_txt, y0 + 0.013, BRAND, ha="left", va="center", color=FG, fontsize=17, fontweight="bold")
     fig.text(0.978, y0 + 0.013, title, ha="right", va="center", color=ACCENT, fontsize=13, fontweight="bold")
+    d_ = DATA_ASOF["d"]
+    if d_ is not None:
+        stale = (datetime.now(TEHRAN).date() - d_.date()).days > 5
+        fig.text(0.978, y0 - 0.006, f"market data as of {d_:%Y-%m-%d}" + ("  (STALE?)" if stale else ""),
+                 ha="right", va="center", color=AMBER if stale else MUTED, fontsize=7.5)
     fig.add_artist(Line2D([0.02, 0.978], [y0 - 0.014] * 2, transform=fig.transFigure, color=GRID, lw=1.2))
 
 
@@ -1959,7 +1966,7 @@ def chart_portfolio(w, fs, mu_assets, liq, path, rc=None):
             if r == len(rows):
                 cell.set_facecolor(PANEL)
                 cell.set_text_props(color=GREEN if fs["mean"] >= 0 else RED, fontweight="bold")
-    fig.text(0.5, 0.012, "Model-based statistical output, not investment advice. Fixed-income funds return (monthly) is an input assumption. Oil = Brent (USD) x USD/Toman. Risk share per asset capped at " + f"{RC_CAP * 100:.0f}%.",
+    fig.text(0.5, 0.012, "Model-based statistical output, not investment advice. Fixed-income funds return (monthly) is an input assumption. Oil = Brent (USD) x USD/Toman.",
              ha="center", fontsize=8, color=MUTED)
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -2313,7 +2320,7 @@ def chart_backtest(bt, path):
                 ax.text(xi - 0.27, vi + (0.3 if vi >= 0 else -0.3), f"{vi:+.1f}", ha="center", va="bottom" if vi >= 0 else "top", fontsize=8)
     ax.axhline(0, color=MUTED, lw=0.8)
     ax.set_xticks(x)
-    ax.set_xticklabels(labs, fontsize=8)
+    ax.set_xticklabels(labs, fontsize=7, rotation=45, ha="right")
     ax.set_title("Monthly period return (%)", fontsize=11, fontweight="bold", loc="left")
     ax.legend(frameon=False, fontsize=7.5)
 
@@ -2326,7 +2333,7 @@ def chart_backtest(bt, path):
         bot += W[:, i]
     ax.set_ylim(0, 100)
     ax.set_title("Portfolio weights at each rebalance (%)", fontsize=11, fontweight="bold", loc="left")
-    ax.tick_params(axis="x", labelsize=8)
+    ax.tick_params(axis="x", labelsize=7, rotation=45)
     ax.legend(frameon=False, fontsize=7, ncol=5, loc="upper center", bbox_to_anchor=(0.5, -0.12))
 
     axt = fig.add_subplot(gs[2, :])
@@ -2525,7 +2532,8 @@ def run_pipeline(px, oil_df, contracts, cal, ext, kara, n_sims=None, fast=False,
         "grid_score": grid_score(sims, FI_MONTHLY, S=2500 if fast else 4000),
     }
     final = project(sum(ENSEMBLE[m] * methods[m] for m in ENSEMBLE))
-    final, rc = risk_cap(final, cov)
+    _rc = risk_contrib(final, cov)[:NR]                      # risk share per risky asset (display only, NO cap)
+    rc = np.append(_rc / _rc.sum() if _rc.sum() > 1e-12 else _rc, 0.0)
     methods["final"] = final
     fs = portfolio_stats(final, sims)
     front = np.zeros((0, 2)) if fast else frontier(mu, cov)
@@ -2663,6 +2671,9 @@ def backtest(px, oil_df, kara, ext_data, K=None):
 def main():
     px = demo_market() if DEMO else load_market()
     px = px[px.index >= DATA_START]
+    DATA_ASOF["d"] = px.index[-1]
+    lag = (datetime.now(TEHRAN).date() - px.index[-1].date()).days
+    print(f"Market data last date: {px.index[-1].date()} ({lag} days old)" + ("  <-- STALE, check data source" if lag > 5 else ""))
     oil_df, contracts = demo_oil() if DEMO else load_oil()
     kara = demo_kara(px.index) if DEMO else fetch_kara()
     ext_data = demo_ext_data() if DEMO else load_ext_data()
