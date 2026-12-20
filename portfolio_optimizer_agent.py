@@ -3,6 +3,10 @@ SA Invest | Regression-Driven Probabilistic Portfolio Optimizer (1-month horizon
 =======================================================================================
 File: portfolio_optimizer_agent.py   (workflow: .github/workflows/portfolio_optimizer.yml)
 
+v2.5: (1) regime-dependent model weights: strong trend -> trend models (Kalman, HMM, momentum, drift) up, valuation
+      models (exp-trend+analog, 200d-MA) down (valuation acts as a filter, not a driver);  (2) IC-gated forecast scale k
+      (IC<=0 -> k=0.1);  (3) low-skill assets fall back to their LONG-RUN DRIFT (ANCHOR_SHRINK x EWMA drift, hl=500)
+      instead of zero:  mu = k*consensus + (1-k)*anchor.
 v2.4: per-asset risk-contribution cap REMOVED (risk share is only displayed; risk_cap() kept but unused).
 v2.3: calendar-based back-test (30-day rebalances, FI accrues per calendar day, data gaps handled), back-test windows
       BT_WINDOWS (6 and 12 months), forecast diagnostics image (IC / hit-rate / bias per model & asset), per-asset
@@ -127,6 +131,9 @@ BT_COST = float(os.getenv("BT_COST", "0.003"))      # cost per unit of traded no
 BT_BAND = float(os.getenv("BT_BAND", "0.05"))       # no-trade band: skip rebalance if max |dw| < band
 BT_SIMS = int(os.getenv("BT_SIMS", "3000"))         # scenario paths per back-test rebalance
 BT_WINDOWS = [BT_MONTHS] + [k for k in sorted({int(x) for x in os.getenv("BT_WINDOWS", "6,12").split(",") if x.strip()}) if k != BT_MONTHS]
+ANCHOR_SHRINK = float(os.getenv("ANCHOR_SHRINK", "0.5"))   # fraction of the long-run drift used as the fallback return
+TREND_MODELS = ("kalman", "hmm", "mom", "drift")
+VALUE_MODELS = ("reg", "ma200")
 RC_CAP = float(os.getenv("RC_CAP", "0.45"))          # max share of portfolio RISK any single risky asset may carry
 DATA_ASOF = {"d": None}                              # last market-data date, stamped on every image
 OIL_CACHE = {}                                      # full (pre-war included) oil frame, used only by the back-test
@@ -341,6 +348,10 @@ _NAMES_CACHE = {}
 
 def get_series(asset):
     tried = []
+    best = []          # every usable series found; the FRESHEST one wins if none is fresh enough
+
+    def _fresh(x):
+        return (datetime.now(TEHRAN).date() - x.index[-1].date()).days <= 4
 
     def direct():
         env = os.getenv(f"TGJU_{asset.upper()}_SLUG") or os.getenv(f"{asset.upper()}_SLUG")
@@ -348,8 +359,10 @@ def get_series(asset):
             try:
                 s = try_tgju_direct(slug)
                 if s is not None and len(s) >= MIN_ROWS:
-                    print(f"{asset}: tgju.org direct slug '{slug}' -> {len(s)} rows")
-                    return s
+                    print(f"{asset}: tgju.org direct slug '{slug}' -> {len(s)} rows, last {s.index[-1].date()}")
+                    best.append(s)
+                    if _fresh(s):
+                        return s
                 tried.append(f"tgju:{slug}")
                 print(f"{asset}: tgju direct '{slug}' -> no/short data")
             except Exception as e:  # noqa
@@ -368,8 +381,10 @@ def get_series(asset):
             try:
                 s = try_algotik(slug)
                 if s is not None and len(s) >= MIN_ROWS:
-                    print(f"{asset}: algotik_tse slug '{slug}' -> {len(s)} rows")
-                    return s
+                    print(f"{asset}: algotik_tse slug '{slug}' -> {len(s)} rows, last {s.index[-1].date()}")
+                    best.append(s)
+                    if _fresh(s):
+                        return s
             except Exception as e:  # noqa
                 tried.append(f"algotik:{slug}")
                 print(f"{asset}: algotik slug '{slug}' failed: {str(e)[:90]}")
@@ -383,21 +398,32 @@ def get_series(asset):
     print(f"{asset}: trying oxtapus...")
     s = try_oxtapus(OX_SYMBOLS.get(asset, []))
     if s is not None:
-        return s
+        best.append(s)
+        if _fresh(s):
+            return s
     if asset in NAVASAN_ITEM:
         try:
             s = try_navasan(NAVASAN_ITEM[asset])
             if s is not None and len(s) >= MIN_ROWS:
-                print(f"{asset}: Navasan '{NAVASAN_ITEM[asset]}' -> {len(s)} rows")
-                return s
+                print(f"{asset}: Navasan '{NAVASAN_ITEM[asset]}' -> {len(s)} rows, last {s.index[-1].date()}")
+                best.append(s)
+                if _fresh(s):
+                    return s
         except Exception as e:  # noqa
             print(f"{asset}: navasan failed: {e}")
+    if best:
+        s = max(best, key=lambda x: x.index[-1])
+        print(f"{asset}: no fresh source; using the freshest found (last {s.index[-1].date()})")
+        return s
     raise RuntimeError(f"No data for {asset}. Tried: {tried}. Set TGJU_{asset.upper()}_SLUG to the slug in the "
                        f"tgju.org/profile/<slug> page URL.")
 
 
 def load_market():
-    px = pd.concat({a: get_series(a) for a in MARKET}, axis=1, join="inner").dropna()
+    raw = {a: get_series(a) for a in MARKET}
+    for a, x in raw.items():
+        print(f"  last row {a}: {x.index[-1].date()}")
+    px = pd.concat(raw, axis=1, join="inner").dropna()
     px = px[px.index >= DATA_START]          # only data from 1400/01/01 onward
     if len(px) < MIN_ROWS:
         raise RuntimeError(f"Aligned history too short: {len(px)} rows")
@@ -678,9 +704,9 @@ def calib_diag(recs, beta, wd):
         cons = sum(wd[m] * fm[m] for m in MODELS)
         slope = float(cons @ real / max(cons @ cons, 1e-12))
         n = len(rr)
-        k = float(np.clip((n * max(slope, 0.0) + 10 * 1.0) / (n + 10), 0.3, 1.0))   # never amplify a forecast
-        if ic(cons, real) < 0:
-            k = min(k, 0.5)                                                         # negative IC -> halve
+        k_slope = (n * max(slope, 0.0) + 10 * 1.0) / (n + 10)           # shrunk calibration slope (never > 1)
+        k_ic = float(np.clip(ic(cons, real) / 0.15, 0.0, 1.0)) if ic(cons, real) == ic(cons, real) else 0.0
+        k = float(np.clip(min(k_slope, 0.1 + 0.9 * k_ic), 0.1, 1.0))      # IC<=0 -> 0.1 ; IC>=0.15 -> slope-limited
         out["assets"][a] = {"n": n, "cons": cons, "real": real, "ic": ic(cons, real),
                             "hit": float((np.sign(cons) == np.sign(real)).mean()),
                             "bias": float(cons.mean() - real.mean()), "rmse": float(np.sqrt(np.mean((cons - real) ** 2))),
@@ -752,15 +778,24 @@ def multi_model_view(series, cal, vb=None, ext=None):
         fc = {m: cal["beta"][m] * f[m] for m in MODELS}
         w = np.array([cal["w"][m] for m in MODELS])
         v = np.array([fc[m] for m in MODELS])
+        L_ = min(126, len(y) - 1)
+        tstat = (y[-1] - y[-1 - L_]) / (sigH / math.sqrt(H) * math.sqrt(L_) + 1e-12)
+        g = float(np.clip(abs(tstat) - 1.0, -1.0, 1.0))                  # >0: strong trend regime, <0: range regime
+        mult = np.array([1 + 0.5 * g if m in TREND_MODELS else 1 - 0.5 * g if m in VALUE_MODELS else 1.0 for m in MODELS])
+        w = w * mult
+        w = w / w.sum()
         if short and vb is not None:
             mu_vb = float(np.clip(vb["signal"] * 0.5 * sigH, -0.35, 0.35))     # half a sigma per unit of VB signal
             fc["vb"] = mu_vb
             f["vb"] = mu_vb
             w = np.append(w * (1 - VB_WEIGHT), VB_WEIGHT)
             v = np.append(v, mu_vb)
-        mu = float(np.clip(cal.get("asset_k", {}).get(a, 1.0) * (w @ v), -0.35, 0.35))
+        k_a = cal.get("asset_k", {}).get(a, 1.0)
+        anchor = float(ANCHOR_SHRINK * drift_forecast(r, hl=500)) if not short else 0.0
+        mu = float(np.clip(k_a * (w @ v) + (1 - k_a) * anchor, -0.35, 0.35))
         disp = float(math.sqrt(w @ (v - mu) ** 2))
         agree = float(w[np.sign(v) == np.sign(mu)].sum()) if mu != 0 else 0.5
+        print(f"  {a}: trend t-stat {tstat:+.2f} -> regime g={g:+.2f} | k={k_a:.2f} anchor={anchor:+.2%}")
         out[a] = {"raw": f, "cal": fc, "mu": mu, "disp": disp, "agree": agree, "sigma_H": sigH,
                   "mu_sd": float(math.sqrt(disp ** 2 + (0.2 * sigH) ** 2)),
                   "p_stress": p_now, "p_stress_h": p_h, "vol_ratio": vol_ratio}
