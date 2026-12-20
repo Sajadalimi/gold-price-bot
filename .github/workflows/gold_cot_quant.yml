@@ -1,31 +1,28 @@
-name: Gold COT Quant Analysis to Telegram
+name: Gold COT Quant Forecast
 
 on:
   schedule:
-    # قبلاً 30 6 که دقیقاً با gold_cot_weekly.yml و gold_etf_flows_weekly.yml تداخل داشت
-    - cron: "24 6 * * 0"
-  workflow_dispatch: {}
-
-concurrency:
-  group: ${{ github.workflow }}
-  cancel-in-progress: false
+    - cron: "30 8 * * 6"     # every Saturday 08:30 UTC (CFTC publishes Friday 15:30 ET)
+  workflow_dispatch:
 
 jobs:
-  send-analysis:
+  run:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Run script
+          cache: pip
+      - name: Restore COT cache
+        uses: actions/cache@v4
+        with:
+          path: cache
+          key: gold-cot-${{ github.run_id }}
+          restore-keys: gold-cot-
+      - run: pip install -r requirements_gold_cot.txt
+      - name: Run agent
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
