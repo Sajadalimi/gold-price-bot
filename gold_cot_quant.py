@@ -55,7 +55,7 @@ warnings.filterwarnings("ignore")
 # ─────────────────────────────── CONFIG ────────────────────────────────────
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHAT_ID = os.getenv("CHAT_ID")
-START_YEAR = int(os.getenv("COT_START_YEAR", "2010"))
+START_YEAR = int(os.getenv("COT_START_YEAR", "2007"))
 LOOKBACK_W = 156            # 3y window for COT Index / z-score
 MIN_TRAIN = 260             # ~5y minimum training sample before the first OOS forecast
 LAMS = [20, 100, 400, 1500, 6000]
@@ -105,7 +105,10 @@ def load_cot_real():
     years = list(range(START_YEAR, now_y + 1))
     if CACHE.exists():
         cached = pd.read_csv(CACHE, parse_dates=["_date"])
-        years = [now_y - 1, now_y]
+        if cached["_date"].min().year <= START_YEAR + 1:      # cache covers the full history -> refresh recent years only
+            years = [now_y - 1, now_y]
+        else:                                                  # older cache (shorter history) -> rebuild everything
+            cached = None
     frames = []
     for y in years:
         try:
@@ -161,7 +164,7 @@ def load_prices_real():
 
 def demo_data():
     rng = np.random.default_rng(7)
-    dates = pd.date_range("2011-01-04", "2026-12-15", freq="W-TUE")
+    dates = pd.date_range("2007-01-02", "2026-12-15", freq="W-TUE")
     n = len(dates)
     lat = np.zeros(n)
     for i in range(1, n):
@@ -180,7 +183,7 @@ def demo_data():
         d[f"{k}_net"] = net
     for nm, v in [("conc4l", 24), ("conc4s", 39), ("conc8l", 33), ("conc8s", 57)]:
         d[nm] = v + rng.normal(0, 1, n)
-    days = pd.bdate_range("2010-06-01", "2026-12-18")
+    days = pd.bdate_range("2006-06-01", "2026-12-18")
     ret = rng.normal(0.0003, 0.0095, len(days))
     wk = pd.Series(lat, index=dates).reindex(days, method="ffill").fillna(0).values
     ret += -0.0006 * (wk - np.roll(wk, 5))   # tiny contrarian effect
@@ -261,7 +264,7 @@ def build_dataset(cot, px):
     for i in range(len(D)):                                                     # past-only seasonal mean (no look-ahead)
         j = np.arange(0, max(i - EMBARGO + 1, 0))
         j = j[(mth[j] == mth[i]) & ~np.isnan(ysv[j])]
-        if len(j) >= 20:
+        if len(j) >= 12:
             season[i] = ysv[j].mean()
     D["season"] = season
     return D
@@ -801,15 +804,69 @@ GROUP_SHORT = {"Managed Money": "MM", "Swap Dealers": "Swap", "Producers": "Prod
                "Seasonality": "Season"}
 
 
+MONTH_FA = ["ژانویه", "فوریه", "مارس", "آوریل", "مه", "ژوئن", "ژوئیه", "اوت", "سپتامبر", "اکتبر", "نوامبر", "دسامبر"]
+NAME_FA = {k: lab for k, lab, _ in CATS}
+NAME_FA.update(com="کامرشال‌ها", ls="سفته‌بازان بزرگ")
+
+
+def season_info(D, last_date):
+    """Average weekly return (%) of gold in the calendar month of the forecast week (history)."""
+    dd = D.dropna(subset=["y"])
+    m = (last_date + pd.Timedelta(days=10)).month
+    sel = dd[[(d + pd.Timedelta(days=3)).month == m for d in dd.index]]
+    return (float(sel["y"].mean() * 100) if len(sel) else 0.0), m
+
+
+def summary_lines(D, V, F, last_date, px_date, lt=str):
+    """Professional short Persian outlook: probable direction + reasons (used in the image and in the Telegram caption)."""
+    L = D.iloc[-1]
+    dir_fa = {"bull": "صعودی", "bear": "نزولی", "flat": "خنثی"}[F["direction"]]
+    if F["conf"] == 1 and F["direction"] != "flat":
+        dir_fa = "تمایل " + dir_fa
+    conf_fa = {1: "پایین", 2: "متوسط", 3: "بالا"}[F["conf"]]
+    p0, sig, q = F["p0"], F["sig"], F["q"]
+    lo = p0 * np.exp(F["mu"] + sig * q["lo80"])
+    hi = p0 * np.exp(F["mu"] + sig * q["hi80"])
+    p_up = lt("%.0f%%" % (F["p_up"] * 100))
+    rng = lt("{:,.0f}–{:,.0f}".format(lo, hi))
+    l1 = "جهت‌گیری محتمل هفته آینده: %s | احتمال صعود %s | بازه ۸۰٪ قیمت %s دلار" % (dir_fa, p_up, rng)
+    top = sorted(F["gc"].items(), key=lambda kv: -abs(kv[1]))[:2]
+    parts = []
+    for k, v in top:
+        nm = GROUP_FA.get(k, k)
+        if nm == "Open Interest":
+            nm = lt(nm)
+        side = "نزولی" if v < 0 else "صعودی"
+        parts.append("%s (%s %s)" % (nm, side, lt("%+.2f%%" % v)))
+    l2 = "دلیل اصلی: فشار %s؛ %d مدل از ۳ مدل هم‌جهت‌اند." % (" و ".join(parts), F["agree"])
+    mm_long = lt("%.1f%%" % (L["mm_long"] / L["oi"] * 100))
+    ci = lt("COT Index")
+    m6, m36 = lt("%.0f" % L["mm_idx6"]), lt("%.0f" % L["mm_idx"])
+    c6, c36 = lt("%.0f" % L["com_idx6"]), lt("%.0f" % L["com_idx"])
+    l3 = "ساختار پوزیشن: صندوق‌ها %s از OI، %s ۶ ماهه %s | ۳۶ ماهه %s؛ کامرشال‌ها %s | %s" % (mm_long, ci, m6, m36, c6, c36)
+    ext = []
+    for k in ("com", "ls", "prod", "swap", "mm", "other", "nonrep"):
+        v = L[k + "_idx"]
+        if v >= 80 or v <= 20:
+            ext.append("%s %s (%s)" % (NAME_FA[k], "بالا" if v >= 80 else "پایین", lt("%.0f" % v)))
+    sv, sm = season_info(D, last_date)
+    ext_txt = "، ".join(ext[:3]) if ext else "هیچ دسته‌ای در محدوده‌ی حدی نیست"
+    l4 = "سطح حدی: %s | فصلی‌بودن %s: میانگین هفتگی %s" % (ext_txt, MONTH_FA[sm - 1], lt("%+.2f%%" % sv))
+    ic_s, p_s = lt("%+.2f" % V["ic"]), lt("p=%.2f" % V["ic_p"])
+    hit_s = lt("%.0f%%" % (V["hit"] * 100))
+    l5 = "اعتبار مدل %s: همبستگی رتبه‌ای %s (%s) و دقت جهت %s؛ دیدگاه احتمالی است، نه قطعی." % (conf_fa, ic_s, p_s, hit_s)
+    return [l1, l2, l3, l4, l5]
+
+
 def img_dashboard(D, V, F, px, last_date):
     """ONE professional image: data date, positioning, buy-side table, category behaviour, forecast, validation, summary."""
     L, P, P4 = D.iloc[-1], D.iloc[-2], D.iloc[-5]
     px_date = px.index[-1]
     price = float(px.iloc[-1]); wk = (price / float(px.iloc[-6]) - 1) * 100
     oi_chg1 = (L["oi"] / P["oi"] - 1) * 100; oi_chg4 = (L["oi"] / D["oi"].iloc[-5] - 1) * 100
-    fig, gs = sa.canvas("GOLD · COT QUANT DASHBOARD", 8, 2,
+    fig, gs = sa.canvas("GOLD · COT QUANT DASHBOARD", 9, 2,
                         sub=fa(f"آخرین داده {ltr('COT:')} {ltr(f'{last_date:%Y-%m-%d}')}   |   قیمت تا {ltr(f'{px_date:%Y-%m-%d}')}   |   {ltr('CFTC + COMEX')}"),
-                        size=(11.5, 21.5), hratios=[.40, 1.1, .95, .88, .88, 1.05, .9, 1.05], hspace=.55, left=.085)
+                        size=(11.5, 23.5), hratios=[.40, 1.1, .85, .95, .88, .88, 1.05, .9, 1.05], hspace=.55, left=.085)
     gs.update(right=.93)
     p0, sig, mu = F["p0"], F["sig"], F["mu"]
     # 0) KPI row
@@ -833,10 +890,23 @@ def img_dashboard(D, V, F, px, last_date):
     ax2.grid(False); ax2.spines["right"].set_visible(True); ax2.spines["right"].set_color(GRID)
     ax.set_zorder(ax2.get_zorder() + 1); ax.patch.set_visible(False)
     ax.set_title("Gold price (gold) vs Open Interest (blue) · 3Y", loc="left"); style_dates(ax, 4)
-    ax.annotate(f"\\${price:,.0f}", (pxx.index[-1], price), xytext=(-6, 18), textcoords="offset points", color=GOLD,
-                fontsize=10, fontweight="bold", ha="right")
+    ax.annotate(f"\\${price:,.0f}", (pxx.index[-1], price), xytext=(-6, 26), textcoords="offset points", color=GOLD,
+                fontsize=10, fontweight="bold", ha="right", bbox=dict(boxstyle="round,pad=0.25", fc=BG, ec=GOLD, lw=.8))
+    # 1b) Open Interest over time (full history, 3Y mean +/- 1 sigma)
+    ax = fig.add_subplot(gs[2, :]); oik = D["oi"] / 1e3
+    ma, sdv = oik.rolling(LOOKBACK_W, min_periods=52).mean(), oik.rolling(LOOKBACK_W, min_periods=52).std()
+    ax.fill_between(D.index, ma - sdv, ma + sdv, color=BLUE, alpha=.12, lw=0)
+    ax.plot(D.index, ma, color=MUTED, lw=1, ls="--", label="3Y mean ±1σ")
+    ax.plot(D.index, oik, color=BLUE, lw=1.5, label="Open Interest")
+    ax.scatter([D.index[-1]], [oik.iloc[-1]], color=GOLD, s=40, zorder=5)
+    oi_pct = (oik.tail(LOOKBACK_W) <= oik.iloc[-1]).mean() * 100
+    ax.annotate("%s k · pct %.0f%%" % (format(oik.iloc[-1], ",.0f"), oi_pct), (D.index[-1], oik.iloc[-1]), xytext=(-8, 16),
+                textcoords="offset points", color=GOLD, fontsize=9, fontweight="bold", ha="right",
+                bbox=dict(boxstyle="round,pad=0.25", fc=BG, ec=GOLD, lw=.8))
+    ax.xaxis.set_major_locator(matplotlib.dates.YearLocator(2)); ax.xaxis.set_major_formatter(matplotlib.dates.DateFormatter("%Y"))
+    ax.set_title("Open Interest over time (k contracts)", loc="left"); ax.legend(loc="upper left", ncol=2, fontsize=8)
     # 2) buy-side table
-    ax = fig.add_subplot(gs[2, :])
+    ax = fig.add_subplot(gs[3, :])
     hdr = ["Category", "Long", "Long %OI", "ΔLong 1W", "Long z", "Net", "Idx 6M", "Idx 36M"]
     colx = [.12, .28, .38, .49, .60, .71, .82, .93]
     rows, cols = [], []
@@ -850,7 +920,7 @@ def img_dashboard(D, V, F, px, last_date):
     sa.draw_table(ax, hdr, rows, colx, colors=cols, fs=10.2)
     ax.set_title("Buy-side map by category (COT Index: 6M / 36M)", loc="left")
     # 3) MarketBulls methods: Legacy view, share of OI, seasonality
-    sub = gs[3, :].subgridspec(1, 3, wspace=.38)
+    sub = gs[4, :].subgridspec(1, 3, wspace=.38)
     ax = fig.add_subplot(sub[0, 0]); leg = [("Comm.", "com"), ("L.Spec", "ls"), ("Small", "nonrep")]; xl = np.arange(3)
     ax.bar(xl - .2, [L[f"{k}_idx6"] for _, k in leg], .38, color=AMBER, label="6M")
     ax.bar(xl + .2, [L[f"{k}_idx"] for _, k in leg], .38, color=BLUE, label="36M")
@@ -874,12 +944,12 @@ def img_dashboard(D, V, F, px, last_date):
     ax.set_title("Seasonality (avg wk ret %)", loc="left", fontsize=10)
     # 3) category behaviour
     B = cat_behavior(D); names = [b["k"].upper() for b in B]
-    ax = fig.add_subplot(gs[4, 0]); v = [b["contemp"] for b in B]
+    ax = fig.add_subplot(gs[5, 0]); v = [b["contemp"] for b in B]
     ax.bar(names, v, color=[CHEAP if x > 0 else RICH for x in v], alpha=.9); ax.margins(y=.35)
     for i, x in enumerate(v):
         ax.text(i, x + (.02 if x >= 0 else -.02), f"{x:+.2f}", ha="center", va="bottom" if x >= 0 else "top", color=FG, fontsize=9)
     ax.axhline(0, color=FG, lw=.7); ax.set_title("Same-week: corr(Δnet, gold return)", loc="left")
-    ax = fig.add_subplot(gs[4, 1]); xs = np.arange(len(B))
+    ax = fig.add_subplot(gs[5, 1]); xs = np.arange(len(B))
     for off, key, pk, lab, c in [(-.2, "ic", "p", "Net z", BLUE), (.2, "icl", "pl", "Long z", GOLD)]:
         vals = [b[key] for b in B]
         ax.bar(xs + off, vals, .38, color=c, alpha=.9, label=lab)
@@ -890,7 +960,7 @@ def img_dashboard(D, V, F, px, last_date):
     ax.margins(y=.45); ax.set_xticks(xs); ax.set_xticklabels(names); ax.axhline(0, color=FG, lw=.7)
     ax.set_title("Next-week rank IC (*p<.05)", loc="left"); ax.legend(loc="lower right", ncol=2, fontsize=8)
     # 4) forecast fan + card
-    ax = fig.add_subplot(gs[5, 0]); hist = px.tail(120)
+    ax = fig.add_subplot(gs[6, 0]); hist = px.tail(120)
     ax.plot(hist.index, hist.values, color=GOLD, lw=1.7)
     xs_ = pd.date_range(hist.index[-1], periods=8, freq="D"); sp = np.linspace(0, 1, len(xs_))
     for (a, b), al in [(("lo95", "hi95"), .12), (("lo80", "hi80"), .20), (("lo50", "hi50"), .32)]:
@@ -902,12 +972,14 @@ def img_dashboard(D, V, F, px, last_date):
                 fontweight="bold", va="center")
     ax.set_xlim(hist.index[-80], xs_[-1] + pd.Timedelta(days=14))
     ax.set_title("Next-week fan (50/80/95%)", loc="left"); style_dates(ax, 1)
-    ax = fig.add_subplot(gs[5, 1]); ax.set_xlim(0, 1); ax.set_ylim(0, 1); ax.axis("off"); ax.grid(False)
+    ax = fig.add_subplot(gs[6, 1]); ax.set_xlim(0, 1); ax.set_ylim(0, 1); ax.axis("off"); ax.grid(False)
     ax.add_patch(FancyBboxPatch((0, 0), 1, 1, boxstyle="round,pad=0,rounding_size=.03", transform=ax.transAxes,
                                 fc=PANEL, ec=GRID, lw=1))
     dtxt, dcol = {"bull": ("BULLISH", CHEAP), "bear": ("BEARISH", RICH), "flat": ("NEUTRAL", AMBER)}[F["direction"]]
+    if F["conf"] == 1 and F["direction"] != "flat":
+        dtxt = "LEAN " + dtxt.split()[-1]              # no statistically proven skill -> say "lean", not a call
     ax.text(.5, .94, "CALIBRATED VIEW", ha="center", va="center", color=MUTED, fontsize=8.5)
-    ax.text(.5, .81, dtxt, ha="center", va="center", color=dcol, fontsize=22, fontweight="bold")
+    ax.text(.5, .81, dtxt, ha="center", va="center", color=dcol, fontsize=22 if len(dtxt) < 9 else 19, fontweight="bold")
     rl = {"bull": "Bullish", "bear": "Bearish"}[F["raw_dir"]]
     items = [("Raw COT lean", f"{rl} {F['raw_pct']:+.2f}%"), ("Target (Fri)", f"\\${tgt:,.0f}"),
              ("P(up)", f"{F['p_up'] * 100:.0f}%"),
@@ -921,14 +993,14 @@ def img_dashboard(D, V, F, px, last_date):
     ax.text(.93, .09, {1: "LOW", 2: "MEDIUM", 3: "HIGH"}[F["conf"]], color={1: RICH, 2: AMBER, 3: CHEAP}[F["conf"]],
             fontsize=12, fontweight="bold", va="center", ha="right")
     # 5) drivers + scorecard
-    ax = fig.add_subplot(gs[6, 0]); gcs = sorted(F["gc"].items(), key=lambda kv: kv[1])
+    ax = fig.add_subplot(gs[7, 0]); gcs = sorted(F["gc"].items(), key=lambda kv: kv[1])
     vals = np.array([v_ for _, v_ in gcs])
     ax.barh([GROUP_SHORT[k] for k, _ in gcs], vals, color=[CHEAP if x > 0 else RICH for x in vals], alpha=.9)
     for i, x in enumerate(vals):
         ax.text(x + (.002 if x >= 0 else -.002), i, f"{x:+.3f}%", va="center", ha="left" if x >= 0 else "right", color=FG, fontsize=8.5)
     ax.axvline(0, color=FG, lw=.7); lim = max(abs(vals).max() * 1.6, .01); ax.set_xlim(-lim, lim)
     ax.set_title("Who pushes next week (raw signal)", loc="left")
-    ax = fig.add_subplot(gs[6, 1]); ok = lambda c: CHEAP if c else AMBER
+    ax = fig.add_subplot(gs[7, 1]); ok = lambda c: CHEAP if c else AMBER
     rows = [["Rank IC", f"{V['ic']:+.3f}", f"p={V['ic_p']:.2f}"], ["Hit-rate", f"{V['hit'] * 100:.1f}%", f"p={V['hit_p']:.2f}"],
             ["IC last 52w", f"{V['ic52']:+.3f}", "recent"], ["Sharpe L/S | B&H", f"{V['sharpe']:.2f}", f"{V['sh_bh']:.2f}"],
             ["OOS weeks", f"{V['n']}", "walk-fwd"]]
@@ -937,36 +1009,18 @@ def img_dashboard(D, V, F, px, last_date):
     sa.draw_table(ax, ["Out-of-sample", "Value", "Note"], rows, [.30, .64, .88], colors=cols, fs=10)
     ax.set_title("Model validation", loc="left")
     # 6) summary
-    ax = fig.add_subplot(gs[7, :]); ax.set_xlim(0, 1); ax.set_ylim(0, 1); ax.axis("off"); ax.grid(False)
+    ax = fig.add_subplot(gs[8, :]); ax.set_xlim(0, 1); ax.set_ylim(0, 1); ax.axis("off"); ax.grid(False)
     ax.add_patch(FancyBboxPatch((0, 0), 1, 1, boxstyle="round,pad=0,rounding_size=.03", transform=ax.transAxes,
                                 fc=PANEL, ec=BLUE, lw=1.2))
-    top = max(F["gc"].items(), key=lambda kv: abs(kv[1]))[0]
-    dir_fa = {"bull": "صعودی", "bear": "نزولی", "flat": "خنثی"}[F["direction"]]
-    raw_fa = "صعودی" if F["raw_dir"] == "bull" else "نزولی"
-    conf_fa = {1: "پایین", 2: "متوسط", 3: "بالا"}[F["conf"]]
-    d_l, d_p = ltr(f"{last_date:%Y-%m-%d}"), ltr(f"{px_date:%Y-%m-%d}")
-    mm_l = ltr(f"Long = {L['mm_long'] / L['oi'] * 100:.1f}% OI")
-    mm_z = ltr(f"z = {L['mm_lz']:+.2f}")
-    mm_i = ltr(f"COT Index = {L['mm_idx']:.0f}")
-    raw_s, p_s, ic_s = ltr(f"{F['raw_pct']:+.2f}%"), ltr(f"{F['p_up'] * 100:.0f}%"), ltr(f"{V['ic']:+.2f}")
-    top_s = GROUP_FA[top] if top != "Open Interest" else ltr("Open Interest")
-    i6m, i36m = ltr(f"{L['mm_idx6']:.0f}"), ltr(f"{L['mm_idx']:.0f}")
-    c6m, c36m = ltr(f"{L['com_idx6']:.0f}"), ltr(f"{L['com_idx']:.0f}")
-    lines = [
-        f"آخرین داده {ltr('COT')} مربوط به {d_l} (سه‌شنبه) است؛ قیمت تا {d_p} لحاظ شده.",
-        f"خریداران صندوقی: {mm_l} | {mm_z} | {mm_i}",
-        f"سیگنال خام {ltr('COT')} {raw_fa} ({raw_s}) | دیدگاه کالیبره‌شده {dir_fa} | احتمال صعود {p_s}",
-        f"{ltr('COT Index')} صندوق‌ها: ۶ ماهه {i6m} | ۳۶ ماهه {i36m}؛ کامرشال‌ها: {c6m} | {c36m}",
-        f"بیشترین فشار هفته آینده از سمت {top_s} است؛ اعتبار مدل {conf_fa} (همبستگی رتبه‌ای {ic_s}).",
-    ]
-    ax.text(.985, .90, fa("خلاصه تحلیل"), ha="right", va="center", color=GOLD, fontsize=12, fontweight="bold")
+    lines = summary_lines(D, V, F, last_date, px_date, ltr)
+    ax.text(.985, .90, fa(f"خلاصه تحلیل و جهت‌گیری هفته آینده · داده {ltr('COT')} تا {ltr(f'{last_date:%Y-%m-%d}')}"), ha="right", va="center", color=GOLD, fontsize=11.5, fontweight="bold")
     for i, ln in enumerate(lines):
         ax.text(.985, .77 - i * .13, fa("• " + ln), ha="right", va="center", color=FG, fontsize=9.8)
     ax.text(.985, .06, fa(f"تحلیل آماری بر پایه داده‌های عمومی {ltr('CFTC')} است؛ {ltr('COT')} ابزار زمان‌بندی ورود نیست و توصیه سرمایه‌گذاری محسوب نمی‌شود."), ha="right",
             va="center", color=MUTED, fontsize=8.2)
     path = Path("out") / "gold_cot_dashboard.png"
     path.parent.mkdir(exist_ok=True)
-    fig.savefig(path, dpi=115)
+    fig.savefig(path, dpi=105)
     plt.close(fig)
     return path
 
@@ -1006,7 +1060,9 @@ def main():
     print({k: (round(v, 4) if isinstance(v, float) else v) for k, v in F.items() if not isinstance(v, (dict, np.ndarray))})
     print(f"IC={V['ic']:+.3f} (p={V['ic_p']:.3f}) hit={V['hit']:.3f} R2={V['r2']:+.4f} n={V['n']}")
     if BOT_TOKEN and CHAT_ID and not demo:
-        ok = send_photo(BOT_TOKEN, CHAT_ID, dash, f"SA Invest · Gold COT Quant · آخرین داده: {last_date:%Y-%m-%d}")
+        cap = (f"SA Invest · Gold COT Quant · آخرین داده COT: {last_date:%Y-%m-%d}\n\n" +
+               "\n".join("• " + t for t in summary_lines(D, V, F, last_date, px.index[-1])))
+        ok = send_photo(BOT_TOKEN, CHAT_ID, dash, cap[:1020])
         print("sent to Telegram" if ok else "telegram failed")
     else:
         print("image:", dash)
