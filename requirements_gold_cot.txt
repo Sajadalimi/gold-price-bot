@@ -1,0 +1,9 @@
+cot_reports
+yfinance
+pandas
+numpy
+scipy
+matplotlib
+requests
+arabic-reshaper
+python-bidi
