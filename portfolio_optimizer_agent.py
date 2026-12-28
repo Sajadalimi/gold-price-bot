@@ -67,7 +67,7 @@ Offline test:  python portfolio_optimizer_agent.py --demo     (synthetic data, n
 
 NOTE: FI_MONTHLY is a USER ASSUMPTION, not market data.
 """
-
+import tse_cache  # noqa
 import os
 import re
 import sys
