@@ -1,0 +1,41 @@
+name: Fetch market data
+on:
+  schedule:
+    - cron: "0 11 * * 6,0-3"   # 14:30 Tehran, Sat-Wed
+  workflow_dispatch:
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "iran-brokers-mcp==0.2.3" "mcp==2.4.1"
+      - run: python fetch_brokers.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tse
+          path: data/tse/
+  save:
+    needs: fetch
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: tse
+          path: data/tse
+      - run: |
+          git config user.name tse-bot
+          git config user.email tse-bot@users.noreply.github.com
+          git add -f data/tse
+          git diff --cached --quiet || (git commit -m "update market data" && git push)
