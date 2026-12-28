@@ -19,6 +19,7 @@ What v2 fixes (why v1 looked poor on a fast-trending fund):
 Data: oxtapus ox.tsetmc.daily_prices(['عیار']) -> algotik_tse.get_history -> finpy_tse -> TGJU.
 Set DRY_RUN=1 to skip Telegram.  No channel handle at the end of messages (standing rule).
 """
+import tse_cache  # noqa
 import os
 import re
 import math
