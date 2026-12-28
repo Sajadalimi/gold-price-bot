@@ -1,4 +1,5 @@
 """Ayar gold fund: weekly candlestick + log-linear trend/sigma bands + deviation scenarios -> Telegram."""
+import tse_cache  # noqa
 import os, io
 import numpy as np, pandas as pd
 import matplotlib
