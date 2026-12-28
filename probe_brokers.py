@@ -1,4 +1,4 @@
-"""Find the fund ISINs for عیار / کارا and print a sample of their daily history."""
+"""Probe عیار / کارا on both brokers, with retries."""
 import asyncio
 import json
 
@@ -15,25 +15,41 @@ async def main():
     async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
         await s.initialize()
 
-        async def call(name, args):
-            res = await s.call_tool(name, args)
-            return "".join(getattr(c, "text", "") for c in res.content)
+        async def call(name, args, tries=4):
+            for i in range(1, tries + 1):
+                res = await s.call_tool(name, args)
+                text = "".join(getattr(c, "text", "") for c in res.content)
+                failed = getattr(res, "is_error", getattr(res, "isError", False))
+                if not failed and '"error"' not in text[:200]:
+                    return text
+                print(f"try {i}/{tries} {name} {args['source']}: {text[:200]}")
+                if i < tries:
+                    await asyncio.sleep(10 * i)
+            return None
 
-        for symbol in ("عیار", "کارا"):
-            text = await call("br_search", {"query": symbol, "kind": "fund", "source": "mofid", "limit": 50})
-            print(f"\n== SEARCH {symbol}\n{text[:1500]}")
-            try:
-                rows = json.loads(text)["mofid"]["results"]
-            except (ValueError, KeyError):
-                continue
-            isin = next((x["isin"] for x in rows if norm(x["symbol"]) == symbol), None)
-            if not isin:
-                print("exact symbol not found")
-                continue
-            hist = await call("br_history", {"symbol": isin, "days": 3650, "limit": 500, "adjusted": True})
-            print(f"== HISTORY {symbol} {isin} len={len(hist)}")
-            print("HEAD:", hist[:1200])
-            print("TAIL:", hist[-800:])
+        for source in ("mofid", "agah"):
+            for symbol in ("عیار", "کارا"):
+                text = await call("br_search", {"query": symbol, "kind": "fund", "source": source, "limit": 50})
+                if text is None:
+                    continue
+                print(f"\n== SEARCH {source} {symbol}\n{text[:1500]}")
+                try:
+                    rows = json.loads(text)[source]["results"]
+                except (ValueError, KeyError):
+                    continue
+                hit = next(
+                    (x for x in rows if symbol in (norm(x.get("symbol", "")), norm(x.get("name", "")))),
+                    None,
+                )
+                if hit is None:
+                    print("exact symbol not found")
+                    continue
+                key = hit.get("isin") or hit.get("id")
+                hist = await call("br_history", {"symbol": key, "source": source, "days": 3650, "limit": 500})
+                if hist:
+                    print(f"== HISTORY {source} {symbol} {key} len={len(hist)}")
+                    print("HEAD:", hist[:1200])
+                    print("TAIL:", hist[-800:])
 
 
 asyncio.run(main())
