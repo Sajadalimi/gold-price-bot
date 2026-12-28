@@ -20,7 +20,7 @@ Added on top of the original:
 
 Env vars: BOT_TOKEN, CHAT_ID   (optional: GOLD_SLUGS, FIXED_SLUGS, LOOKBACK_DAYS, DRY_RUN)
 """
-
+import tse_cache  # noqa
 import os
 import sys
 import logging
