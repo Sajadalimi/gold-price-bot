@@ -7,7 +7,7 @@ ayar_common.py — shared helpers for the SAINVEST_ Ayar agents
   * non-overlapping forward-return statistics (honest sample size)
   * chart helpers + Telegram sender
 """
-
+import tse_cache  # noqa
 import os
 import math
 import logging
