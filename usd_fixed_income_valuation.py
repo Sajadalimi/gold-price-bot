@@ -27,7 +27,7 @@ mean-reversion → Monte Carlo → backtest) با این ارتقاها:
 ENV: BOT_TOKEN, CHAT_ID
 اجرای آزمایشی بدون اینترنت/ارسال:  python usd_fixed_income_valuation.py --demo
 """
-
+import tse_cache  # noqa
 import os
 import sys
 import warnings
