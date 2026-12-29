@@ -15,6 +15,8 @@ Usage:  python xau_vb_chan_agent.py              # fetch data, build images, sen
 import os
 import sys
 import argparse
+import time
+import tempfile
 import warnings
 import numpy as np
 import pandas as pd
@@ -60,6 +62,23 @@ TXT, GREEN, RED, BLUE, GREY = "#E8EEF7", "#3DDC97", "#FF5C5C", "#5DA9FF", "#8FA3
 # ----------------------------------------------------------------------------
 # Data
 # ----------------------------------------------------------------------------
+def yf_close(ticker, tries=4):
+    """One ticker at a time (no threads): avoids yfinance SQLite 'database is locked'."""
+    import yfinance as yf
+    for i in range(tries):
+        try:
+            r = yf.download(ticker, start=CFG["start"], auto_adjust=True, progress=False, threads=False)["Close"]
+            c = (r.iloc[:, 0] if isinstance(r, pd.DataFrame) else r).dropna()
+            if len(c) >= CFG["fv_lookback"]:
+                c.index = pd.to_datetime(c.index).tz_localize(None)
+                return c
+            print(f"{ticker}: only {len(c)} rows (attempt {i + 1}/{tries})")
+        except Exception as e:
+            print(f"{ticker}: {e} (attempt {i + 1}/{tries})")
+        time.sleep(5 * (i + 1))
+    raise RuntimeError(f"Download failed for {ticker} after {tries} attempts")
+
+
 def load_data(synthetic=False):
     if synthetic:
         rng = np.random.default_rng(7)
@@ -75,8 +94,8 @@ def load_data(synthetic=False):
         return pd.DataFrame({"gold": gold, "USD": usd, "Miners": gdx, "Infl": tip, "gvz": gvz}, index=idx)
     import io
     import yfinance as yf
-    tick = [CFG["gvz"]] + list(CFG["factors"].values())
-    raw = yf.download(tick, start=CFG["start"], auto_adjust=True, progress=False)["Close"]
+    yf.set_tz_cache_location(tempfile.mkdtemp())   # fresh cache for each run
+    raw = pd.DataFrame({t: yf_close(t) for t in [CFG["gvz"]] + list(CFG["factors"].values())}).sort_index()
 
     g, src = None, None
     try:   # spot gold from Stooq (no futures-roll jumps; VB 5.2 roll warning)
@@ -89,16 +108,15 @@ def load_data(synthetic=False):
     except Exception:
         pass
     if g is None:
-        r2 = yf.download(CFG["gold_fallback"], start=CFG["start"], auto_adjust=True, progress=False)["Close"]
-        g = (r2.iloc[:, 0] if isinstance(r2, pd.DataFrame) else r2).dropna()
+        g = yf_close(CFG["gold_fallback"])
         src = "Yahoo GC=F (continuous futures, small roll jumps possible)"
     print("gold source:", src)
-    raw = raw.copy()
-    raw.index = pd.to_datetime(raw.index).tz_localize(None)
     g.index = pd.to_datetime(g.index).tz_localize(None)
     df = pd.DataFrame({"gold": g.reindex(raw.index.union(g.index)), "gvz": raw[CFG["gvz"]],
                        **{k: raw[v] for k, v in CFG["factors"].items()}})
     df = df.dropna(subset=["gold"]).ffill().dropna()
+    if len(df) < CFG["fv_lookback"] + CFG["kelly_win"]:
+        raise RuntimeError(f"Not enough aligned data: {len(df)} rows")
     return df
 
 
