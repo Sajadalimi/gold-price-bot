@@ -211,7 +211,10 @@ def chart(key, label, d, res):
 
 
 def send(path, text):
-    token, chat = os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"]
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip().strip("\"'").removeprefix("bot")
+    chat = os.getenv("TELEGRAM_CHAT_ID", "").strip().strip("\"'")
+    if not token or not chat:
+        raise RuntimeError("Telegram secrets are empty: check names in repo Settings > Secrets")
     with open(path, "rb") as fh:
         r = requests.post(f"https://api.telegram.org/bot{token}/sendPhoto",
                           data={"chat_id": chat, "caption": text[:1024]}, files={"photo": fh}, timeout=90)
